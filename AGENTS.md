@@ -18,16 +18,15 @@ For a page without a bundler, replace `VERSION` with the exact package version y
 </script>
 ```
 
-- Pin the exact version. The loading guarantees and [placement options](#memory-and-speed) below require a build with `device_map` in its `index.d.ts`. The published `0.0.1-preview.1` could resolve `from_pretrained` while weights were still downloading.
 - It is an ES module for browsers with WebGPU. Recommend Chrome or Edge. Serve the page over HTTPS or from `localhost`.
 - It runs in the browser only. In a framework that renders on a server (such as Next.js, Nuxt or SvelteKit), load it in client-only code, for example with `await import("@huggingface/diffusers")` in an event handler.
 - For the best performance, users enable `chrome://flags/#enable-unsafe-webgpu` and relaunch the browser. Without the flag, everything works, just slower. Tell users about it; code can't set it.
 
 ## Rules
 
-1. **Use only supported repository IDs.** This release loads a curated set of repositories. `SUPPORTED_MODELS` (exported) lists every one, by ID: pipelines (`kind: "pipeline"`, with the allowed `gguf` file names for GGUF repositories), LoRAs (`kind: "lora"`) and tiny autoencoders (`kind: "vae"`). Any other ID throws an error that lists the supported ones. Don't invent IDs or file names.
-2. **Check before downloading.** `await Pipeline.checkAvailability(id)` resolves to `{ ok, reason }` without reading weights, and never throws. Show `reason` to the user when `ok` is false.
-3. **Load on a user action and await readiness.** Models are several gigabytes. Show [progress](#progress-and-cancellation) while loading. Mark the pipeline ready only after `await Pipeline.from_pretrained(...)` succeeds. A component can reach 100% while others are still loading.
+1. **Choose a supported repository.** `SUPPORTED_MODELS` lists repository IDs for pipelines (`kind: "pipeline"`), LoRAs (`kind: "lora"`) and tiny autoencoders (`kind: "vae"`). For GGUF models, choose `gguf_file` from the repository's `gguf` list.
+2. **Check before downloading.** `await Pipeline.checkAvailability(id)` returns `{ ok, reason }` without reading weights. Show `reason` to the user when `ok` is false.
+3. **Load on a user action.** Models are several gigabytes. Show [progress](#progress-and-cancellation) while loading and enable generation once `Pipeline.from_pretrained(...)` resolves.
 4. **Run one call at a time per pipeline.** `await` each call before starting the next. Disable the button or queue requests in your app.
 5. **Free the GPU.** Call `await pipe.dispose()` when a pipeline is no longer needed, and before loading another large one.
 6. **Never hard-code, bundle or store a Hugging Face token.** A gated model (Ideogram 4.6) needs the user's own token, passed as `from_pretrained`'s `token`. Ask for it at runtime (for example, in a password field), and don't write it to `localStorage`, cookies, logs or your source. The library sends it to the Hugging Face Hub only.
@@ -110,7 +109,7 @@ This page checks the device and loads the model on a click, shows progress and r
 
 ## Recipes
 
-Most recipes follow the [launch post](https://huggingface.co/blog/diffusersjs)'s examples. Each is seeded: a seeded `Generator` draws the same noise as PyTorch, so the result is the same every run. They assume page elements named `img`, `video`, `audio`, `input` and `tokenInput`, and a `picture` read as in the [Qwen-Image recipe](#qwen-image-21).
+The recipes use a seeded `Generator` for reproducible initial noise. They assume page elements named `img`, `video`, `audio`, `input` and `tokenInput`, and a `picture` read as in the [Qwen-Image recipe](#qwen-image-21).
 
 ### Text-to-image (Bonsai Image)
 
@@ -329,9 +328,9 @@ Section tags such as `[Verse]` and `[Chorus]` structure the lyrics. `vocal_langu
 
 ## Progress and cancellation
 
-- **Loading** — Every pipeline waits for all selected weights before `from_pretrained` resolves, regardless of placement. A failed weight read rejects the promise. Show the error and offer a retry.
-  - `progress_callback` reports progress per component. Even `phase: "loaded"` refers to one component. For byte progress use `loaded` and `total` when present. Bonsai Image also reports tensor counts using `processed`.
-  - The browser can reuse cached ranges across visits and interrupted downloads. Reads from local storage can report `fromCache: true`. The same callback can fire again during generation when a component uploads from the cache. Keep these events separate from generation progress.
+- **Loading** — `from_pretrained` resolves when all selected weights are ready for the [chosen placement](#memory-and-speed).
+  - `progress_callback` reports progress per component. A `phase: "loaded"` event marks completion for that component only. Use `loaded` and `total` for byte progress when available. Bonsai Image also reports tensor counts in `processed`.
+  - The browser can reuse cached ranges across visits and resume interrupted downloads. Local reads may report `fromCache: true`. Keep these events separate from generation progress because components can upload from the cache during inference.
 - **Generating** — A call's `progress_callback(stage, step, total)` reports each stage as it starts and each denoising step as `("denoise", step, total)`.
   - For Bonsai, display `step` as received on `"denoise"`. It counts completed GPU steps starting at 1. The zero-based `callback_on_step_end` can run as soon as a step is submitted, before the GPU finishes it. Request latents only if you need to inspect or change them.
 - **Cancelling**
@@ -348,7 +347,7 @@ Section tags such as `[Verse]` and `[Chorus]` structure the lyrics. `vocal_langu
 | Defer uploads or use only some components | Pass `device_map: "cpu"`. | The loader prepares all selected weights locally without uploading them to the GPU. Each component uploads on first use and stays resident. |
 | Reduce peak GPU memory and free space between calls | Pass `device_map: "cpu"`, then call `pipe.enable_model_cpu_offload()` before generation. | Each stage releases its weights after use. Reusing a component requires another local upload, even within the same call. |
 
-In WebGPU tests under Node with cached image models, **offloading substantially reduced peak GPU memory** and usually made repeat calls slower. CPU placement alone generally reached the same peak as the default once all components ran.
+**Offloading typically lowers peak GPU memory at the cost of slower repeat calls.** With `"cpu"` placement alone, GPU memory use grows as components load and can reach the same peak as the default once every component has run.
 
 Compare **load time plus the first call** and measure repeat calls separately. With cached weights, `"cpu"` can make `from_pretrained` much faster by moving uploads into the first call. Either placement can still compile kernels on first use. The download size in the [model table](#models) is a poor estimate of peak GPU memory.
 
@@ -392,7 +391,7 @@ pipe.enable_model_cpu_offload();
 
 - **Initial load.** Enabling offload after a default WebGPU load can release resident weights, but the whole model must fit during loading. Offload stays enabled for the lifetime of the pipeline. Supply replacement components directly to `from_pretrained` to skip their defaults.
 - **Local storage.** With `"cpu"`, the browser verifies the selected weights in IndexedDB before returning. It can initialize WebGPU without uploading weights or keeping a full copy in JavaScript memory. The default path streams weights directly to the GPU and can keep some data, such as packed embeddings, on the host.
-- **Cache failures.** Insufficient storage can prevent a `"cpu"` load. A default WebGPU load can succeed without a complete cache, in which case enabling offload can fail. If the browser evicts required weights, the next local read fails instead of downloading them again. Separate kernels, adapters and replacement components may still need downloads.
+- **Cache requirements.** CPU placement and offloading need enough IndexedDB space for the selected weights. The default WebGPU placement can stream weights without a complete cache. If the browser evicts weights, dispose of the pipeline and reload it to restore them. Kernels, adapters and replacement components may require separate downloads.
 - **During generation.** Leave room for the largest active component, any exclusions, intermediate tensors and outputs. Smaller images, fewer frames, shorter audio or a smaller GGUF quantization can help.
 
 ## More features
@@ -409,22 +408,8 @@ pipe.enable_model_cpu_offload();
   - The tiny autoencoder `madebyollin/taeqi2_1` (`AutoencoderTiny.from_pretrained`) makes this cheap.
 - **First-block cache (Wan):** `pipe.transformer.enable_cache(new FirstBlockCacheConfig({ threshold: 0.05 }))` skips work in steps that change little.
 
-## Troubleshooting
-
-| Symptom | Fix |
-| --- | --- |
-| `<id> is not a supported pipeline; supported: ...` | Use an ID from `SUPPORTED_MODELS`. |
-| `unsupported gguf_file` | Use a file name from that repository's `gguf` list in `SUPPORTED_MODELS`. |
-| `checkAvailability` returns `ok: false` | Show `reason`: usually no WebGPU, or a GPU without the features the model needs. Suggest Chrome or Edge. |
-| `Call load_components() before generating` | Reload a disposed wrapper with `await pipe.load_components()` or create a new pipeline. |
-| `<repo> is gated: accept its terms on the Hub, then pass an access token ...` | The user accepts the model's license on the Hub and enters a token that can read it, passed as `token`. |
-| Out of GPU memory | Dispose unused pipelines. Reload with `device_map: "cpu"` and [enable offload](#choosing-a-placement) before generation. Reduce the output size or use a smaller quantization if a single stage still exceeds available memory. |
-| GPU device lost | Dispose the old pipeline and create a new one with a fresh device. If memory pressure caused the loss, enable offload as above. |
-| Local storage unavailable or weights missing from the cache | Check IndexedDB access and available storage. Dispose the affected pipeline and reload it to restore missing weights. |
-| Slow generation | Suggest the `chrome://flags/#enable-unsafe-webgpu` flag, a smaller size, or a few-step LoRA. |
-
 ## Links
 
-- Launch post: https://huggingface.co/blog/diffusersjs
-- Demo: https://huggingface.co/spaces/webgpu-kernels/diffusers.js
-- Issues and feature requests: https://github.com/huggingface/diffusers.js/issues
+- [Introduction to Diffusers.js](https://huggingface.co/blog/diffusersjs)
+- [Demo](https://huggingface.co/spaces/webgpu-kernels/diffusers.js)
+- [Diffusers.js on GitHub](https://github.com/huggingface/diffusers.js)
