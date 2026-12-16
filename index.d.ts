@@ -339,6 +339,13 @@ export interface SupportedVae {
 
 export type SupportedModel = SupportedPipelineModel | SupportedLora | SupportedVae;
 
+/** Unlike Diffusers, this returns a URL to use as the folder path of picked files, since browsers have no
+ *  file paths. For one file, append its name. */
+export declare function createLocalUrl(files: Iterable<File> | Readonly<Record<string, Blob>>): string;
+
+/** Release the files of a `createLocalUrl` URL. Call it after `pipe.dispose()`: calls read weights too. */
+export declare function revokeLocalUrl(url: string): void;
+
 /** The Hub repos `from_pretrained`, `load_lora_weights` and `AutoencoderTiny.from_pretrained` accept, by repo id. */
 export declare const SUPPORTED_MODELS: Readonly<Record<string, SupportedModel>>;
 

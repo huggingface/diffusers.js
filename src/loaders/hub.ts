@@ -288,7 +288,7 @@ export async function resolveLora(path: string, pipeline: SupportedPipeline,
 /** Split a LoRA file or snapshot into a root and a file, preserving signed queries. */
 export function resolveLoraFile(path: string, weightName?: string): { root: string; file: string } {
   const url = URL_LIKE.test(path) ? new URL(path) : undefined;
-  const trimmed = (url ? url.origin + url.pathname : path).replace(/[\\/]+$/, "");
+  const trimmed = (url ? `${url.protocol}//${url.host}${url.pathname}` : path).replace(/[\\/]+$/, "");
   if (trimmed.endsWith(".safetensors")) {
     const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
     const file = trimmed.slice(cut + 1);

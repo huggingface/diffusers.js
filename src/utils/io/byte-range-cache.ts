@@ -3,6 +3,7 @@
 
 import { errorMessage, toArrayBuffer } from "./bytes.ts";
 import { probeRemoteResource } from "./http-byte-source.ts";
+import { isLocalUrl } from "./local-files.ts";
 import type { ResourceReadOptions } from "./resource-url.ts";
 import type { ByteRangeOptions, ByteSource } from "./byte-source.ts";
 import { DirectByteReadUnavailableError } from "./direct-byte-destination.ts";
@@ -348,7 +349,7 @@ export async function openWeightCache<T extends { size: number; resourceIdentity
 ): Promise<{ cache: ByteRangeCache | null; cacheKey: string; meta: T | null }> {
   const { cacheKey = String(url) } = options;
   const disabled = { cache: null, cacheKey, meta: null };
-  if (options.cache === false || options.source) return disabled;
+  if (options.cache === false || options.source || isLocalUrl(url)) return disabled;
   try {
     const cache = options.chunkCache ?? defaultByteRangeCache(options.cacheName ?? defaultName);
     if (!cache) return disabled;
