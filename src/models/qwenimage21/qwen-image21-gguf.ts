@@ -79,6 +79,12 @@ export function validateQwenImage21Gguf(source: GGUFTensorIndex, component: Comp
   return mapped;
 }
 
+export function qwenTextGgufMap(source: GGUFTensorIndex, text: Qwen3VLTextConfig) {
+  return validateQwenImage21Gguf(source, "text_encoder", {
+    [QWEN3_VL_TEXT_EMBEDDING]: [text.vocab_size, text.hidden_size], ...qwen3VLDecoderShapes(text),
+  });
+}
+
 /** Loads source blocks into compact GPU packs; only scalar weights stay dense. The text encoder's
  *  embedding table stays packed in host memory. */
 export function loadQwenKernelGguf(context: KernelContext, path: string, component: Component,
@@ -87,10 +93,7 @@ export function loadQwenKernelGguf(context: KernelContext, path: string, compone
     if (component === "transformer") {
       return validateQwenImage21Gguf(source, component, qwenImage21TransformerWeightShapes(config as QwenImage21TransformerConfig));
     }
-    const text = config as Qwen3VLTextConfig;
-    const mapped = validateQwenImage21Gguf(source, component, {
-      [QWEN3_VL_TEXT_EMBEDDING]: [text.vocab_size, text.hidden_size], ...qwen3VLDecoderShapes(text),
-    });
+    const mapped = qwenTextGgufMap(source, config as Qwen3VLTextConfig);
     mapped.delete(sourceName(component, QWEN3_VL_TEXT_EMBEDDING));
     return mapped;
   }, { reads });

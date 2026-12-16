@@ -14,9 +14,10 @@ import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flo
 import { AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
 import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
 import { QWEN3_VL_BASE_EMBEDDING } from "../../models/text_encoders/qwen3.ts";
-import { loadQwen3VLNf4, Qwen3VLModel } from "../../models/text_encoders/qwen3_vl.ts";
+import { nf4WeightNames } from "../../quantizers/bnb/nf4.ts";
+import { loadQwen3VLNf4, qwen3VLNf4Plan, Qwen3VLModel } from "../../models/text_encoders/qwen3_vl.ts";
 import {
-  createIdeogram46Transformer, ideogram46LoraShapes, Ideogram46Transformer2DModel, loadIdeogram46Transformer,
+  createIdeogram46Transformer, ideogram46LoraShapes, Ideogram46Transformer2DModel, loadIdeogram46Transformer, transformerPlan,
 } from "../../models/transformers/transformer_ideogram4_6.ts";
 import { AutoencoderKLFlux2Gpu } from "../../models/autoencoders/autoencoder_kl_flux2_gpu.ts";
 
@@ -159,7 +160,13 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
   readonly #lora = new LoraAdapters<LoraAdapter>();
 
   readonly #text = this.textEncoder(
-    reads => loadBf16Embeddings({ ...this.text_encoder.source, reads }, QWEN3_VL_BASE_EMBEDDING, this.text_encoder.config.text_config),
+    reads => {
+      const { source, config: { text_config } } = this.text_encoder;
+      const select = (names: readonly string[]) => [
+        QWEN3_VL_BASE_EMBEDDING, ...nf4WeightNames(qwen3VLNf4Plan(text_config, TEXT_DEPTH), names),
+      ];
+      return loadBf16Embeddings({ ...source, reads, select }, QWEN3_VL_BASE_EMBEDDING, text_config);
+    },
     (context, reads) => loadQwen3VLNf4(context, { ...this.text_encoder.source, reads }, this.text_encoder.config.text_config, TEXT_DEPTH));
   readonly #transformer = this.component("transformer", (context, reads) =>
     loadIdeogram46Transformer(context, { ...this.transformer.source, reads }, this.transformer.config));
@@ -215,7 +222,9 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
     const pipe = new Ideogram46Pipeline(components, config, options);
     return pipe.attach(async () => {
       await pipe.#text.preload();
-      await pipe.#transformer.preload(pipe.transformer.source);
+      await pipe.#transformer.preload({
+        ...pipe.transformer.source, select: names => nf4WeightNames(transformerPlan(pipe.transformer.config), names),
+      });
       await pipe.#vae.preload(reads => AutoencoderKLFlux2Gpu.prepare(pipe.device, pipe.vae, reads, { patchLayout: "channels_last" }));
     });
   }

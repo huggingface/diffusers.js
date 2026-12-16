@@ -4,7 +4,7 @@ import { pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { roundToBf16 } from "../../utils/math/torch-rng.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
-import { AutoencoderTiny, AutoencoderTinyCoder } from "../../models/autoencoders/autoencoder-tiny.ts";
+import { AutoencoderTiny, AutoencoderTinyCoder, tinyDecoderWeights } from "../../models/autoencoders/autoencoder-tiny.ts";
 import { replacedLatents, type DenoisingOptions } from "../callable.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../streamed-pipeline.ts";
 import { packTokens, resolveGenerator, type Generator } from "../../utils/generator.ts";
@@ -15,10 +15,10 @@ import { checkStreamedPipelineAvailability, type PipelineAvailability } from "..
 import { GGUFQuantizationConfig } from "../../quantizers/quantization.ts";
 import { LoraAdapters } from "../../loaders/lora-adapters.ts";
 import { ResidentLayerGroups } from "../../loaders/resident-weights.ts";
-import { loadBf16Embeddings, loadGgufEmbeddings } from "../../loaders/embedding-table.ts";
-import { QWEN3_VL_TEXT_EMBEDDING } from "../../models/text_encoders/qwen3.ts";
+import { loadGgufEmbeddings } from "../../loaders/embedding-table.ts";
 import {
-  encodeQwen3VLTextStreamed, loadQwen3VLLayers, qwen3VLMropePositions, Qwen3VLForConditionalGeneration, Qwen3VLProcessor, Qwen3VLTextEncoder,
+  encodeQwen3VLTextStreamed, loadQwen3VLEmbeddings, loadQwen3VLLayers, qwen3VLMropePositions, qwen3VLVisionWeights,
+  Qwen3VLForConditionalGeneration, Qwen3VLProcessor, Qwen3VLTextEncoder,
   type Qwen3VLTextConfig, type Qwen3VLTextPrompt,
 } from "../../models/text_encoders/qwen3_vl.ts";
 import { QwenImage21Transformer } from "../../models/qwenimage21/qwen-image21-transformer.ts";
@@ -41,7 +41,7 @@ import {
 import { tokenizeQwenImage21Prompt, type QwenImage21TokenizedPrompt } from "./qwen-image21-prompt.ts";
 import { makeQwenImage21Schedule } from "./qwen-image21-scheduler.ts";
 import { readComponentWeights } from "../../loaders/component-weights.ts";
-import { loadQwenKernelGguf } from "../../models/qwenimage21/qwen-image21-gguf.ts";
+import { loadQwenKernelGguf, qwenTextGgufMap, validateQwenImage21Gguf } from "../../models/qwenimage21/qwen-image21-gguf.ts";
 import { destroyGgufWeights, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
 
@@ -209,7 +209,7 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
   #tinyFile = "";
   // With GGUF language weights, only the vision tower comes from safetensors.
   get #visionFiles() {
-    return { ...this.text_encoder.source, exclude: (name: string) => !name.startsWith("model.visual.") };
+    return { ...this.text_encoder.source, select: qwen3VLVisionWeights };
   }
 
   readonly #residentVision = this.component("text_encoder", (context, reads) =>
@@ -313,13 +313,20 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
     return pipe.attach(() => pipe.#preload());
   }
 
+  // Decoder-only checkpoints support text to image. A partial encoder must still fail.
+  #vaeEncoderShapes(vae: AutoencoderKLQwenImage21, names: readonly string[]) {
+    if (!this.#vision) return;
+    if (names.some(name => name.startsWith("encoder."))) return qwenImage21VaeEncoderWeightShapes(vae.config);
+    this.#decoderOnly = vae;
+  }
+
   async #preload(): Promise<void> {
     const loadText = async (reads: ReadCounter) => {
       const files = { ...this.text_encoder.source, reads }, c = this.#textConfig;
       const gguf = files.gguf_file;
       this.embeddings = gguf
-        ? await loadGgufEmbeddings(gguf, c.vocab_size, c.hidden_size, reads)
-        : await loadBf16Embeddings(files, QWEN3_VL_TEXT_EMBEDDING, c);
+        ? await loadGgufEmbeddings(gguf, c.vocab_size, c.hidden_size, reads, source => [...qwenTextGgufMap(source, c).keys()])
+        : await loadQwen3VLEmbeddings(files, c, { vision: !!this.#vision });
       if (this.cpuPlacement) {
         // GGUF replaces only the language layers. Prepare the vision tower from the snapshot.
         if (gguf && this.#vision) await readComponentWeights({ ...this.#visionFiles, reads }, "text_encoder", async () => {});
@@ -332,11 +339,22 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
     const vae = this.#vae;
     if (this.cpuPlacement) {
       await this.prepare("text_encoder", loadText);
-      await this.prepare("transformer", this.transformer.source);
-      if (vae instanceof AutoencoderTiny) await this.prepare("vae", vae.source);
-      else await this.prepare("vae", reads => readComponentWeights({ ...vae.source, reads }, "vae", async source => {
-        if (this.#vision && !source.names().some(name => name.startsWith("encoder."))) this.#decoderOnly = vae;
-      }));
+      const { source, config } = this.transformer;
+      const shapes = qwenImage21TransformerWeightShapes(config);
+      await this.prepare("transformer", "gguf" in source
+        ? { ...source, selectGguf: gguf => [...validateQwenImage21Gguf(gguf, "transformer", shapes).keys()] }
+        : { ...source, select: () => Object.keys(shapes) });
+      if (vae instanceof AutoencoderTiny) {
+        await this.prepare("vae", { ...vae.source, select: this.#vision ? undefined : tinyDecoderWeights });
+      } else {
+        await this.prepare("vae", {
+          ...vae.source,
+          select: names => [
+            ...Object.keys(qwenImage21VaeDecoderWeightShapes(vae.config)),
+            ...Object.keys(this.#vaeEncoderShapes(vae, names) ?? {}),
+          ],
+        });
+      }
       return;
     }
     await this.stream("text_encoder", loadText);
@@ -347,12 +365,9 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
     else {
       await this.stream("vae", reads =>
         readComponentWeights({ ...vae.source, reads }, "vae", async source => {
-          // Decoder-only checkpoints support text to image. A partial encoder must still fail.
-          if (this.#vision && source.names().some(name => name.startsWith("encoder."))) {
-            await this.#residentVaeEncoder.use(async () =>
-              loadVaeKernels(await this.newContext(), source, qwenImage21VaeEncoderWeightShapes(vae.config)));
-          } else if (this.#vision) {
-            this.#decoderOnly = vae;
+          const encoder = this.#vaeEncoderShapes(vae, source.names());
+          if (encoder) {
+            await this.#residentVaeEncoder.use(async () => loadVaeKernels(await this.newContext(), source, encoder));
           }
           await this.#residentVae.use(async () =>
             loadVaeKernels(await this.newContext(), source, qwenImage21VaeDecoderWeightShapes(vae.config)));
@@ -417,18 +432,18 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
   disable_lora(): void { this.#lora.enabled = false; }
   enable_lora(): void { this.#lora.enabled = true; }
 
-  /** A tiny autoencoder's weights (one small file, both halves) and its graphs, kept for the
-   *  next use until another file takes the slot. */
+  /** A preview can use the same file as the full VAE while loading only its decoder. */
   #useTiny(vae: AutoencoderTiny): Promise<AutoencoderTinyCoder> {
-    const file = `${vae.source.root}/${vae.source.file}`;
+    const decodeOnly = vae !== this.#vae || !this.#vision;
+    const file = `${decodeOnly ? "decoder" : "full"}:${vae.source.root}/${vae.source.file}`;
     if (file !== this.#tinyFile) {
       this.#residentTiny.release();
       this.#tinyFile = file;
     }
     return this.#residentTiny.use(async () => {
       // A preview VAE explicitly supplied to decode_latents is outside the pipeline checkpoint.
-      if (vae !== this.#vae) return AutoencoderTinyCoder.load(await this.newContext(), vae);
-      return this.stream("vae", async reads => AutoencoderTinyCoder.load(await this.newContext(), vae, reads));
+      const load = async (reads?: ReadCounter) => AutoencoderTinyCoder.load(await this.newContext(), vae, reads, decodeOnly);
+      return vae === this.#vae ? this.stream("vae", load) : load();
     });
   }
 

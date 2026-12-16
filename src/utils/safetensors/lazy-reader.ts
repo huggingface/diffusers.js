@@ -5,7 +5,7 @@ import {
 } from "./metadata.ts";
 import type { RangeEntry } from "../io/chunking.ts";
 import { prepareLocalWeights } from "../io/local-weights.ts";
-import { readCachedWeightRange, readWeightRange, streamRangeChunks } from "../io/stream-range-chunks.ts";
+import { readCachedWeightRange, streamRangeChunks } from "../io/stream-range-chunks.ts";
 import type { ReadCounter } from "../io/counted-reads.ts";
 import type { TensorByteSource, WeightChunk, WeightSource, WeightSourceStreamOptions } from "../weights/stream.ts";
 import type { ByteRangeOptions, ByteSource } from "../io/byte-source.ts";
@@ -102,8 +102,7 @@ export class LazySafeTensors implements WeightSource, TensorByteSource {
     if (!Number.isSafeInteger(begin) || !Number.isSafeInteger(end) || begin < 0 || end < begin || end > length) {
       throw new SafeTensorsError(`Byte range [${begin}, ${end}) is outside tensor ${name} (${length} bytes)`);
     }
-    const absBegin = this.#dataStart + info.dataOffsets[0];
-    return readWeightRange(this.#source, absBegin + begin, absBegin + end, options);
+    return this.#read(info.dataOffsets[0] + begin, info.dataOffsets[0] + end, options);
   }
 
   async batchBytes(names: readonly string[], options?: ByteRangeOptions): Promise<Map<string, Uint8Array>> {

@@ -36,7 +36,7 @@ export async function prepareLocalWeights(
   // before the next range is admitted against the download budget.
   const ranges: Span[] = [];
   const { maxBytes } = DEFAULT_CHUNK_LIMITS;
-  for (const chunk of packIntoChunks(entries, DEFAULT_CHUNK_LIMITS)) {
+  for (const chunk of packIntoChunks(entries, { maxBytes, maxGap: 0 })) {
     for (let begin = chunk.begin; begin < chunk.end; begin += maxBytes) {
       ranges.push({ begin, end: Math.min(chunk.end, begin + maxBytes) });
     }
@@ -46,21 +46,28 @@ export async function prepareLocalWeights(
     signal?.throwIfAborted();
     if (hit?.length === end - begin) return;
     const bytes = await readWeightRange(counted, begin, end, { signal });
-    const stored = await source.writeTensor(begin, end, bytes);
-    signal?.throwIfAborted();
-    if (stored === false) throw new Error(`Could not save weights to local storage for ${url} [${begin}, ${end}). Check available storage and reload.`);
-    // A committed IndexedDB Blob can still be unreadable.
-    await cachedWeightBytes(source, begin, end);
+    // An unreadable Blob marks this range for ArrayBuffer storage. Repair it
+    // once from the bytes still in flight, without retrying a failed write.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const stored = await source.writeTensor(begin, end, bytes);
+      signal?.throwIfAborted();
+      if (stored === false) throw new Error(`Could not save weights to local storage for ${url} [${begin}, ${end}). Check available storage and reload.`);
+      if ((await source.readTensor(begin, end))?.length === bytes.length) return;
+      signal?.throwIfAborted();
+    }
+    throw unavailable(source, begin, end);
   }, signal);
   signal?.throwIfAborted();
   return localCacheSource(source, ranges);
 }
 
+function unavailable(source: ByteSource, begin: number, end: number): Error {
+  return new Error(`Weights unavailable in local storage for ${source.url} [${begin}, ${end}). Check available storage and reload.`);
+}
+
 async function cachedWeightBytes(source: ByteSource, begin: number, end: number): Promise<Uint8Array> {
   const bytes = await source.readTensor(begin, end);
-  if (bytes?.length !== end - begin) {
-    throw new Error(`Weights unavailable in local storage for ${source.url} [${begin}, ${end}). Check available storage and reload.`);
-  }
+  if (bytes?.length !== end - begin) throw unavailable(source, begin, end);
   return bytes;
 }
 

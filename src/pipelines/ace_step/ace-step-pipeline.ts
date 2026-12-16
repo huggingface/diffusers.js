@@ -7,11 +7,14 @@ import { RawAudio } from "../../utils/raw-audio.ts";
 import { loadComponents, readPipelineSnapshot } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
+import { weightsFromShapes } from "../../loaders/component-weights.ts";
 import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
-import { encodeQwen3, loadQwen3 } from "../../models/ace_step/qwen3-text-encoder.ts";
-import { encodeAceStepConditions, loadAceStepConditionEncoder, readAceStepSilenceLatent } from "../../models/ace_step/ace-step-condition-encoder.ts";
-import { createAceStepDenoiser, loadAceStepTransformer } from "../../models/ace_step/ace-step-transformer.ts";
-import { decodeOobleck, loadAutoencoderOobleckDecoder, oobleckHopLength } from "../../models/ace_step/autoencoder-oobleck.ts";
+import { encodeQwen3, loadQwen3, qwen3WeightShapes } from "../../models/ace_step/qwen3-text-encoder.ts";
+import {
+  aceStepConditionEncoderWeightShapes, encodeAceStepConditions, loadAceStepConditionEncoder, readAceStepSilenceLatent, SILENCE,
+} from "../../models/ace_step/ace-step-condition-encoder.ts";
+import { aceStepTransformerWeightShapes, createAceStepDenoiser, loadAceStepTransformer } from "../../models/ace_step/ace-step-transformer.ts";
+import { autoencoderOobleckDecoderShapes, decodeOobleck, loadAutoencoderOobleckDecoder, oobleckHopLength } from "../../models/ace_step/autoencoder-oobleck.ts";
 import { AceStepTransformer1DModel, AceStepConditionEncoder, Qwen3Model, AutoencoderOobleck } from "../../models/ace_step/ace-step-components.ts";
 
 /** Diffusers' `SFT_GEN_PROMPT`, the text-to-music instruction, and the lyrics' format. */
@@ -103,7 +106,11 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
   scheduler: FlowMatchEulerDiscreteScheduler;
 
   readonly #text = this.textEncoder(
-    reads => loadBf16Embeddings({ ...this.text_encoder.source, reads }, "embed_tokens.weight", this.text_encoder.config),
+    reads => {
+      const name = "embed_tokens.weight";
+      const files = weightsFromShapes(this.text_encoder, qwen3WeightShapes, name);
+      return loadBf16Embeddings({ ...files, reads }, name, this.text_encoder.config);
+    },
     (context, reads) => loadQwen3(context, { ...this.text_encoder.source, reads }, this.text_encoder.config));
   readonly #condition = this.component("condition_encoder", async (context, reads) => {
     const { source, config } = this.condition_encoder;
@@ -155,9 +162,9 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
     const pipe = new AceStepPipeline(components, options);
     return pipe.attach(async () => {
       await pipe.#text.preload();
-      await pipe.#condition.preload(pipe.condition_encoder.source);
-      await pipe.#transformer.preload(pipe.transformer.source);
-      await pipe.#vae.preload(pipe.vae.source);
+      await pipe.#condition.preload(weightsFromShapes(pipe.condition_encoder, aceStepConditionEncoderWeightShapes, SILENCE));
+      await pipe.#transformer.preload(weightsFromShapes(pipe.transformer, aceStepTransformerWeightShapes));
+      await pipe.#vae.preload(weightsFromShapes(pipe.vae, autoencoderOobleckDecoderShapes));
     });
   }
 

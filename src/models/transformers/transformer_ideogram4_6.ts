@@ -85,7 +85,7 @@ export function ideogram46RopeTables(c: Pick<Ideogram46TransformerConfig, "atten
 }
 
 /** The text-to-image weights, by checkpoint name (the reference-image projection is left out). */
-function transformerPlan(c: Ideogram46TransformerConfig): Nf4LoadPlan {
+export function transformerPlan(c: Ideogram46TransformerConfig): Nf4LoadPlan {
   const inner = c.num_attention_heads * c.attention_head_dim, hd = c.attention_head_dim, inter = c.intermediate_size;
   const quant: Record<string, readonly [number, number]> = {};
   const dense: Record<string, { shape: readonly number[]; words?: boolean }> = {

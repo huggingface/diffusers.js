@@ -7,10 +7,8 @@ import { RawImage } from "../../utils/raw-image.ts";
 import { loadComponents, readPipelineSnapshot } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
-import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
-import { QWEN3_VL_TEXT_EMBEDDING } from "../../models/text_encoders/qwen3.ts";
-import { encodeQwen3VLTextStreamed, loadQwen3VLLayers, Qwen3VLForConditionalGeneration } from "../../models/text_encoders/qwen3_vl.ts";
-import { AutoencoderTiny, AutoencoderTinyCoder } from "../../models/autoencoders/autoencoder-tiny.ts";
+import { encodeQwen3VLTextStreamed, loadQwen3VLEmbeddings, loadQwen3VLLayers, Qwen3VLForConditionalGeneration } from "../../models/text_encoders/qwen3_vl.ts";
+import { AutoencoderTiny, AutoencoderTinyCoder, tinyDecoderWeights } from "../../models/autoencoders/autoencoder-tiny.ts";
 import { SessionPool } from "../../utils/session-cache.ts";
 import {
   createDreamLiteDenoiser,
@@ -95,7 +93,7 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
     weights: await loadDreamLiteUNet(context, { ...this.unet.source, reads }),
     denoisers: new SessionPool<string, DreamLiteDenoiser>(model => model.dispose(), 1),
   }), ({ denoisers }) => denoisers.close());
-  readonly #vaeCoder = this.component("vae", (context, reads) => AutoencoderTinyCoder.load(context, this.vae, reads),
+  readonly #vaeCoder = this.component("vae", (context, reads) => AutoencoderTinyCoder.load(context, this.vae, reads, true),
     coder => coder.dispose());
 
   private constructor(components: DreamLiteMobileComponents & { tokenizer: Tokenizer }, load: StreamedLoadOptions) {
@@ -136,10 +134,10 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
     return pipe.attach(async () => {
       const { source, config: { text_config } } = pipe.text_encoder;
       await pipe.#text.preload(
-        reads => loadBf16Embeddings({ ...source, reads }, QWEN3_VL_TEXT_EMBEDDING, text_config),
+        reads => loadQwen3VLEmbeddings({ ...source, reads }, text_config),
         (context, layers, reads) => loadQwen3VLLayers(context, { ...source, reads }, text_config, layers, text_config.num_hidden_layers));
       await pipe.#unet.preload(pipe.unet.source);
-      await pipe.#vaeCoder.preload(pipe.vae.source);
+      await pipe.#vaeCoder.preload({ ...pipe.vae.source, select: tinyDecoderWeights });
     });
   }
 

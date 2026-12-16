@@ -10,12 +10,12 @@ import { LoraAdapters } from "../../loaders/lora-adapters.ts";
 import type { ComputeDtype } from "../../quantizers/quantization.ts";
 import { float32ArrayToFloat16Bits } from "../../utils/dtypes/float.ts";
 import { readWanLora, type WanLoraAdapter } from "./wan-lora.ts";
-import { readComponentWeights } from "../../loaders/component-weights.ts";
+import { readComponentWeights, weightsFromShapes } from "../../loaders/component-weights.ts";
 import { destroyGgufWeights } from "../../loaders/gguf-weights.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
 import { UniPCMultistepScheduler, type UniPCMultistepConfig } from "../../schedulers/scheduling_unipc_multistep.ts";
 import { loadGgufEmbeddings } from "../../loaders/embedding-table.ts";
-import { encodeUmt5, loadUmt5Gguf } from "../../models/wan/umt5-encoder.ts";
+import { encodeUmt5, loadUmt5Gguf, umt5WeightShapes } from "../../models/wan/umt5-encoder.ts";
 import {
   WanTransformer,
   loadWanTransformerWeights,
@@ -84,7 +84,8 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
   readonly tokenizer: Tokenizer;
   scheduler: UniPCMultistepScheduler;
   readonly #text = this.textEncoder(
-    reads => loadGgufEmbeddings(this.text_encoder.source.gguf_file, this.text_encoder.config.vocab_size, this.text_encoder.config.d_model, reads),
+    reads => loadGgufEmbeddings(this.text_encoder.source.gguf_file, this.text_encoder.config.vocab_size, this.text_encoder.config.d_model, reads,
+      () => Object.keys(umt5WeightShapes(this.text_encoder.config))),
     (context, reads) => loadUmt5Gguf(context, this.text_encoder.source.gguf_file, this.text_encoder.config, reads),
     destroyGgufWeights);
   readonly #residentTransformer = this.component("transformer", (context, reads) => {
@@ -148,8 +149,8 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
         throw new Error('dtype "float16" needs a device with the shader-f16 feature');
       }
       await pipe.#text.preload();
-      await pipe.#residentTransformer.preload(pipe.transformer.source);
-      await pipe.#residentVae.preload(pipe.vae.source);
+      await pipe.#residentTransformer.preload(weightsFromShapes(pipe.transformer, wanTransformerWeightShapes));
+      await pipe.#residentVae.preload(weightsFromShapes(pipe.vae, wanVaeDecoderWeightShapes));
     });
   }
 

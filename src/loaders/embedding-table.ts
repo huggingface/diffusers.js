@@ -1,5 +1,5 @@
 import { dequantizeOrWidenGGUF } from "../utils/gguf/reader.ts";
-import { openGguf, type PipelineReads } from "./checkpoints.ts";
+import { openGguf, type GgufSelection, type PipelineReads } from "./checkpoints.ts";
 import { bf16BytesToFloat32Into } from "../utils/dtypes/float.ts";
 import { checkedWeightDtype, readComponentWeights, type ComponentWeightFiles } from "./component-weights.ts";
 
@@ -61,8 +61,9 @@ export function loadBf16Embeddings(files: ComponentWeightFiles, name: string, co
   });
 }
 
-export async function loadGgufEmbeddings(path: string, vocab: number, dim: number, reads: PipelineReads) {
-  const source = await openGguf(path, reads);
+export async function loadGgufEmbeddings(path: string, vocab: number, dim: number, reads: PipelineReads,
+  select: GgufSelection) {
+  const source = await openGguf(path, reads, select);
   try {
     const name = "token_embd.weight", info = source.info(name);
     if (info.shape.length !== 2 || info.shape[0] !== vocab || info.shape[1] !== dim) {

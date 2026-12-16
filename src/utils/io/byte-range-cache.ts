@@ -1,5 +1,5 @@
-// Store parsed headers and absolute byte ranges in IndexedDB. A cached range can
-// serve any smaller read it contains, even when the next load groups tensors differently.
+// Store parsed headers and absolute byte ranges in IndexedDB. Cached ranges can
+// serve any read they cover, even when the next load groups tensors differently.
 
 import { errorMessage, toArrayBuffer } from "./bytes.ts";
 import { probeRemoteResource } from "./http-byte-source.ts";
@@ -127,20 +127,31 @@ export function defaultByteRangeCache(dbName: string): ByteRangeCache | null {
   // Skip unreadable blobs until a successful write replaces them.
   const undecodable = new Set<string>();
 
-  async function readExact(db: IDBDatabase, key: string, begin: number, end: number): Promise<Uint8Array | null> {
+  async function readRecord<T>(db: IDBDatabase, key: string, begin: number, end: number,
+    decode: (value: Blob | ArrayBuffer) => Promise<T>, signal?: AbortSignal): Promise<T | null> {
     const id = `${key}:${begin}:${end}`;
     if (undecodable.has(id)) return null;
-    const store = db.transaction(DB_STORE_NAME, "readonly").objectStore(DB_STORE_NAME);
-    const stored: Blob | ArrayBuffer | undefined = await idbRequest(store.get([key, begin, end]));
-    if (!stored) return null;
-    if (stored instanceof ArrayBuffer) return new Uint8Array(stored);
-    try {
-      return new Uint8Array(await stored.arrayBuffer());
-    } catch (error) {
-      undecodable.add(id);
-      throw error;
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      const store = db.transaction(DB_STORE_NAME, "readonly").objectStore(DB_STORE_NAME);
+      const stored: Blob | ArrayBuffer | undefined = await idbRequest(store.get([key, begin, end]));
+      signal?.throwIfAborted();
+      if (!stored) return null;
+      try {
+        return await decode(stored);
+      } catch (error) {
+        signal?.throwIfAborted();
+        // Chrome can return a temporarily unreadable Blob. Reopen it once
+        // before treating this record as a miss until replaced.
+        if (attempt === 0 && stored instanceof Blob) continue;
+        undecodable.add(id);
+        throw error;
+      }
     }
   }
+
+  const readExact = (db: IDBDatabase, key: string, begin: number, end: number) =>
+    readRecord(db, key, begin, end, async value => new Uint8Array(value instanceof ArrayBuffer ? value : await value.arrayBuffer()));
 
   const rangesFor = (db: IDBDatabase, key: string): Promise<Array<[number, number]>> => {
     let cached = rangeIndex.get(key);
@@ -158,40 +169,70 @@ export function defaultByteRangeCache(dbName: string): ByteRangeCache | null {
     return cached;
   };
 
+  // CPU preparation, embedding rows and GPU uploads can use different
+  // boundaries. Check coverage before allocating or reading any parts.
+  function covering(ranges: [number, number][], begin: number, end: number) {
+    const single = findContainingRange(ranges, begin, end);
+    if (single) return [single];
+    const parts = [];
+    let cursor = begin;
+    for (const range of ranges) {
+      if (range[0] > cursor) break;
+      if (range[1] <= cursor) continue;
+      parts.push(range);
+      cursor = range[1];
+      if (cursor >= end) return parts;
+    }
+    return null;
+  }
+
+  async function copy(db: IDBDatabase, key: string, parts: readonly (readonly [number, number])[],
+    begin: number, destination: Uint8Array, signal?: AbortSignal): Promise<boolean> {
+    let cursor = begin;
+    for (const [start, stop] of parts) {
+      const out = destination.subarray(cursor - begin, stop - begin);
+      const from = cursor - start;
+      const ok = await readRecord(db, key, start, stop, async stored => {
+        if (stored instanceof ArrayBuffer) {
+          out.set(new Uint8Array(stored, from, out.length));
+          return true;
+        }
+        let offset = 0;
+        await stored.slice(from, from + out.length).stream().pipeTo(new WritableStream<Uint8Array>({
+          write(bytes) {
+            out.set(bytes, offset);
+            offset += bytes.length;
+          },
+        }), { signal });
+        if (offset !== out.length) throw new Error(`Short cached read for ${key} [${start}, ${stop})`);
+        return true;
+      }, signal);
+      if (!ok) return false;
+      cursor = stop;
+    }
+    return true;
+  }
+
   return {
     // Blob construction and IndexedDB's structured clone snapshot the supplied bytes.
     acceptsEphemeralBytes: true,
     async getInto(key, begin, end, destination, signal) {
       if (destination.length !== end - begin) throw new RangeError("Wrong destination length");
       const db = await openIdb(dbName);
-      const range = findContainingRange(await rangesFor(db, key), begin, end);
-      if (!range) return false;
-      const [start, stop] = range;
-      const store = db.transaction(DB_STORE_NAME, "readonly").objectStore(DB_STORE_NAME);
-      const stored: Blob | ArrayBuffer | undefined = await idbRequest(store.get([key, start, stop]));
-      signal?.throwIfAborted();
-      if (!stored) return false;
-      if (stored instanceof ArrayBuffer) {
-        destination.set(new Uint8Array(stored, begin - start, end - begin));
-        return true;
-      }
-      let offset = 0;
-      await stored.slice(begin - start, end - start).stream().pipeTo(new WritableStream<Uint8Array>({
-        write(bytes) {
-          destination.set(bytes, offset);
-          offset += bytes.length;
-        },
-      }), { signal });
-      if (offset !== destination.length) throw new Error(`Short cached read for ${key} [${begin}, ${end})`);
-      return true;
+      const parts = covering(await rangesFor(db, key), begin, end);
+      return parts !== null && copy(db, key, parts, begin, destination, signal);
     },
     async get(key, begin, end) {
       const db = await openIdb(dbName);
       const exact = await readExact(db, key, begin, end);
       if (exact) return exact;
-      const containing = findContainingRange(await rangesFor(db, key), begin, end);
-      if (!containing) return null;
-      const [start, stop] = containing;
+      const parts = covering(await rangesFor(db, key), begin, end);
+      if (!parts) return null;
+      if (parts.length > 1) {
+        const bytes = new Uint8Array(end - begin);
+        return await copy(db, key, parts, begin, bytes) ? bytes : null;
+      }
+      const [start, stop] = parts[0];
       // Publish the pending read before awaiting it. Sibling tensor probes often
       // arrive together and would otherwise each decode the entire stored chunk.
       if (lastChunk?.key !== key || lastChunk.begin !== start || lastChunk.end !== stop) {

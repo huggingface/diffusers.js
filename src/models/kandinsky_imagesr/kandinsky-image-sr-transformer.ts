@@ -110,7 +110,7 @@ export async function prepareKandinskyImageSRTransformer(source: KandinskyImageS
     await file.close();
     return;
   }
-  await readComponentWeights({ ...source, reads }, "transformer", async weights => {
+  await readComponentWeights({ ...source, reads, select: () => Object.keys(shapes) }, "transformer", async weights => {
     for (const [name, shape] of Object.entries(shapes)) checkedWeightDtype(weights, name, shape, ["BF16", "F32"]);
   });
 }

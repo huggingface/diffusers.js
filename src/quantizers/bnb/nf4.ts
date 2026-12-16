@@ -49,18 +49,35 @@ export interface Nf4LoadPlan {
   readonly rename?: (name: string) => string;
 }
 
+const stateName = (name: string) => `${name}.quant_state.bitsandbytes__nf4`;
+
+function nf4Names(plan: Nf4LoadPlan, source: { has(name: string): boolean }) {
+  const metadata: string[] = [], weights: string[] = [];
+  for (const name of Object.keys(plan.quant)) {
+    for (const key of [`${name}.quant_map`, stateName(name)]) {
+      if (!source.has(key)) throw new Error(`${name} is not a bitsandbytes NF4 weight: ${key} is missing`);
+      metadata.push(key);
+    }
+    if (source.has(`${name}.nested_absmax`)) throw new Error(`${name}: double-quantized (nested) absmax is not supported yet`);
+    weights.push(name, `${name}.absmax`);
+  }
+  return { metadata, weights: weights.concat(Object.keys(plan.dense)) };
+}
+
+export function nf4WeightNames(plan: Nf4LoadPlan, available: readonly string[]) {
+  const { metadata, weights } = nf4Names(plan, new Set(available));
+  return [...metadata, ...weights];
+}
+
 /** Validate the entire plan before streaming packed NF4 weights and their float32 scales. */
 export async function loadNf4Weights(context: KernelContext, source: ShardedSafeTensors, plan: Nf4LoadPlan, bnb4: MatMulBnb4): Promise<Nf4Weights> {
   const rename = plan.rename ?? ((name: string) => name);
-  const stateName = (name: string) => `${name}.quant_state.bitsandbytes__nf4`;
-  const quantNames = Object.keys(plan.quant);
-  for (const name of quantNames) {
-    for (const suffix of [".quant_map", ".quant_state.bitsandbytes__nf4"]) {
-      if (!source.has(`${name}${suffix}`)) throw new Error(`${name} is not a bitsandbytes NF4 weight: ${name}${suffix} is missing`);
-    }
-    if (source.has(`${name}.nested_absmax`)) throw new Error(`${name}: double-quantized (nested) absmax is not supported yet`);
-  }
-  const meta = await source.batchBytes(quantNames.flatMap((name) => [`${name}.quant_map`, stateName(name)]));
+  const { metadata, weights: names } = nf4Names(plan, source);
+  // Interleaved metadata must never pull in the entire span between scales.
+  const meta = new Map<string, Uint8Array>();
+  await source.streamAll(({ bytes, tensors }) => {
+    for (const { name, offset, length } of tensors) meta.set(name, bytes.subarray(offset, offset + length));
+  }, { names: metadata, chunkMaxGap: 0 });
   const blockSizes = new Map<string, number>();
   for (const [name, [N, K]] of Object.entries(plan.quant)) {
     const state = JSON.parse(new TextDecoder().decode(meta.get(stateName(name)))) as { quant_type?: string; blocksize?: number; shape?: number[] };
@@ -82,9 +99,8 @@ export async function loadNf4Weights(context: KernelContext, source: ShardedSafe
     denseDtypes.set(name, checkedWeightDtype(source, name, shape, words ? ["BF16"] : ["BF16", "F16", "F32"]));
   }
 
-  const names = [...quantNames.flatMap((name) => [name, `${name}.absmax`]), ...Object.keys(plan.dense)];
   const directDestinations = new Map<string, () => DirectByteDestination | null>();
-  for (const name of quantNames) {
+  for (const name of blockSizes.keys()) {
     const bytes = source.byteLength(`${name}.absmax`);
     if (bytes >= DIRECT_MAPPED_UPLOAD_MIN_BYTES) directDestinations.set(`${name}.absmax`, () => mappedWeight(context, bytes, "float32"));
   }

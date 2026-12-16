@@ -91,10 +91,14 @@ export class AutoencoderTiny extends ComponentBase<AutoencoderTinyConfig, { read
   }
 }
 
+export function tinyDecoderWeights(names: readonly string[]) {
+  return names.filter(name => name.startsWith("decoder."));
+}
+
 /** Every weight as f32. ONNX's SpaceToDepth puts the block offset before the channel where
  *  PyTorch's PixelUnshuffle puts it after, so the first encoder convolution's input channels are
  *  reordered to match. */
-async function loadWeights(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter): Promise<Record<string, KernelGpuTensor>> {
+async function loadWeights(context: KernelContext, tiny: AutoencoderTiny, reads: ReadCounter | undefined, decodeOnly: boolean): Promise<Record<string, KernelGpuTensor>> {
   const source = await openPipelineSafe(tiny.source.root, tiny.source.file, reads);
   const weights: Record<string, KernelGpuTensor> = {};
   try {
@@ -115,7 +119,7 @@ async function loadWeights(context: KernelContext, tiny: AutoencoderTiny, reads?
         }
         weights[name] = context.constant({ shape, data: values });
       }
-    }, { signal: reads?.signal });
+    }, { signal: reads?.signal, names: decodeOnly ? tinyDecoderWeights(source.names()) : undefined });
     return weights;
   } finally {
     await source.close();
@@ -214,10 +218,10 @@ export class AutoencoderTinyCoder {
   }
 
   /** Load the coder into `context`, which it then owns: a failed load destroys it. */
-  static async load(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter): Promise<AutoencoderTinyCoder> {
+  static async load(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter, decodeOnly = false): Promise<AutoencoderTinyCoder> {
     try {
       // Drain uploads before destroying the context if either load fails.
-      const [ops, weights] = await Promise.allSettled([loadOps(), loadWeights(context, tiny, reads)]);
+      const [ops, weights] = await Promise.allSettled([loadOps(), loadWeights(context, tiny, reads, decodeOnly)]);
       if (weights.status === "rejected") throw weights.reason;
       if (ops.status === "rejected") throw ops.reason;
       return new AutoencoderTinyCoder(context, tiny.config, weights.value, ops.value);

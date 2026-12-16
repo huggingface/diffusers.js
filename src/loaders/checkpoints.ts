@@ -13,6 +13,8 @@ export function placement(value: DeviceMap = "webgpu"): DeviceMap {
   return value;
 }
 
+export type GgufSelection = (reader: GGUFRangeReader) => readonly string[];
+
 type Reader = LazySafeTensors | GGUFRangeReader;
 type File<T extends Reader> = { reader: T; spans: CachedSpans };
 
@@ -29,6 +31,8 @@ export function pipelineReads(files: ComponentCheckpoints | undefined, signal: A
 /** One component may have several files (shards, or a separate GGUF and vision tower). */
 export class ComponentCheckpoints {
   readonly cpu: boolean;
+  // Reuse a shard selection only for the index it was resolved against.
+  readonly selectedWeights = new WeakMap<Readonly<Record<string, string>>, ReadonlySet<string>>();
   readonly #safe = new Map<string, Promise<File<LazySafeTensors>>>();
   readonly #gguf = new Map<string, Promise<File<GGUFRangeReader>>>();
   readonly #spans: CachedSpans[] = [];
@@ -51,7 +55,7 @@ export class ComponentCheckpoints {
     return this.#borrow(this.#safe, key, open, reads, select);
   }
 
-  gguf(path: string, reads: ReadCounter, select?: (reader: GGUFRangeReader) => readonly string[]) {
+  gguf(path: string, reads: ReadCounter, select?: GgufSelection) {
     return this.#borrow(this.#gguf, path, () => GGUFRangeReader.open(path, { signal: reads.signal }), reads, select);
   }
 
@@ -104,6 +108,6 @@ export class ComponentCheckpoints {
   }
 }
 
-export function openGguf(path: string, reads?: PipelineReads, select?: (reader: GGUFRangeReader) => readonly string[]) {
+export function openGguf(path: string, reads?: PipelineReads, select?: GgufSelection) {
   return reads?.checkpoints ? reads.checkpoints.gguf(path, reads, select) : GGUFRangeReader.open(path, { reads, signal: reads?.signal });
 }

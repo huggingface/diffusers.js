@@ -17,11 +17,9 @@ import { loadComponents, readModularPipelineSnapshot } from "../../loaders/hub.t
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../../pipelines/availability.ts";
 import { AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
 import { normalizeFlux2ImageSize } from "../../models/flux2/latent-utils.ts";
-import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
-import { QWEN3_VL_TEXT_EMBEDDING } from "../../models/text_encoders/qwen3.ts";
-import { loadQwen3VLLayers, Qwen3VLForConditionalGeneration, Qwen3VLProcessor } from "../../models/text_encoders/qwen3_vl.ts";
+import { loadQwen3VLEmbeddings, loadQwen3VLLayers, Qwen3VLForConditionalGeneration, Qwen3VLProcessor } from "../../models/text_encoders/qwen3_vl.ts";
 import { encodeFlux3Prompt, tokenizeFlux3Prompt, FLUX3_MAX_SEQUENCE_LENGTH, FLUX3_TEXT_LAYERS_PER_GROUP, FLUX3_TEXT_OUT_LAYERS } from "../../models/flux3/flux3-text-encoder.ts";
-import { createFlux3Transformer, loadFlux3TransformerGguf } from "../../models/flux3/flux3-transformer.ts";
+import { createFlux3Transformer, flux3TransformerWeightShapes, loadFlux3TransformerGguf } from "../../models/flux3/flux3-transformer.ts";
 import { AutoencoderKLFlux2Gpu } from "../../models/autoencoders/autoencoder_kl_flux2_gpu.ts";
 import { Flux3Transformer2DModel } from "../../models/flux3/flux3-components.ts";
 
@@ -126,16 +124,19 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
     this.update_components(components);
     await this.attachContext();
     await this.#loadText(components.text_encoder);
-    await this.#residentTransformer.preload(components.transformer.source);
+    await this.#residentTransformer.preload({
+      ...components.transformer.source, selectGguf: () => Object.keys(flux3TransformerWeightShapes(components.transformer.config)),
+    });
     await this.#residentVae.preload(reads => AutoencoderKLFlux2Gpu.prepare(this.device, components.vae, reads, { roundF32: true }));
     this.sealCheckpoints();
   }
 
   #loadText({ source, config: { text_config } }: Qwen3VLForConditionalGeneration): Promise<void> {
+    const depth = FLUX3_TEXT_OUT_LAYERS.at(-1);
     return this.#text.preload(
-      reads => loadBf16Embeddings({ ...source, reads }, QWEN3_VL_TEXT_EMBEDDING, text_config),
+      reads => loadQwen3VLEmbeddings({ ...source, reads }, text_config, { depth }),
       (context, layers, reads) => loadQwen3VLLayers(context, { ...source, reads }, text_config, layers,
-        FLUX3_TEXT_LAYERS_PER_GROUP, FLUX3_TEXT_OUT_LAYERS.at(-1)));
+        FLUX3_TEXT_LAYERS_PER_GROUP, depth));
   }
 
   /** Diffusers' `update_components`: replace any component, or the scheduler; a replaced one's resident weights are freed. */
