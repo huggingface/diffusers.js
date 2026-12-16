@@ -60,9 +60,9 @@ weight read rejects that promise. You can call the pipeline immediately.
 Use `checkAvailability` for a lightweight support check.
 
 Weights stream to WebGPU by default. For a smaller initial GPU footprint,
-pass `{ device_map: "cpu" }` to `from_pretrained`. This prepares local checkpoint
-files in Node or verifies cached weights in IndexedDB in a browser. Inference
-still runs on WebGPU. Components upload on first use and stay resident unless
+pass `{ device_map: "cpu" }` to `from_pretrained`. The browser downloads missing
+weights and verifies them in IndexedDB. Inference still runs on WebGPU.
+Components upload on first use and stay resident unless
 you call `pipe.enable_model_cpu_offload()` to release each after its stage.
 See [Memory and speed](AGENTS.md#memory-and-speed) for examples.
 

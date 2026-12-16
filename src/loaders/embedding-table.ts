@@ -5,7 +5,7 @@ import { checkedWeightDtype, readComponentWeights, type ComponentWeightFiles } f
 
 /** Tables can exceed a single ArrayBuffer. Retain whole rows in their checkpoint format,
  *  widening only the tokens in each prompt. */
-async function loadRows(vocab: number, dim: number, stride: number,
+export async function loadEmbeddingRows(vocab: number, dim: number, stride: number,
   read: (begin: number, end: number, signal?: AbortSignal) => Promise<Uint8Array>,
   decode: (row: Uint8Array, out: Float32Array, offset: number) => void, local: boolean) {
   if (!Number.isSafeInteger(stride) || stride <= 0) throw new Error("Invalid embedding row size");
@@ -56,7 +56,7 @@ export function loadBf16Embeddings(files: ComponentWeightFiles, name: string, co
   const { vocab_size: vocab, hidden_size: dim } = config;
   return readComponentWeights(files, "text_encoder", async source => {
     checkedWeightDtype(source, name, [vocab, dim], ["BF16"]);
-    return loadRows(vocab, dim, dim * 2, (begin, end, signal) => source.tensorByteRange(name, begin, end, { signal }),
+    return loadEmbeddingRows(vocab, dim, dim * 2, (begin, end, signal) => source.tensorByteRange(name, begin, end, { signal }),
       bf16BytesToFloat32Into, !!files.reads?.checkpoints?.cpu);
   });
 }
@@ -69,7 +69,7 @@ export async function loadGgufEmbeddings(path: string, vocab: number, dim: numbe
     if (info.shape.length !== 2 || info.shape[0] !== vocab || info.shape[1] !== dim) {
       throw new Error(`GGUF ${name}: expected [${vocab},${dim}], got [${info.shape}]`);
     }
-    return await loadRows(vocab, dim, info.byteLength / vocab,
+    return await loadEmbeddingRows(vocab, dim, info.byteLength / vocab,
       (begin, end, signal) => source.tensorByteRange(name, begin, end, { signal: signal ?? reads.signal }),
       (row, out, offset) => out.set(dequantizeOrWidenGGUF(info.type, row), offset), !!reads.checkpoints?.cpu);
   } finally {

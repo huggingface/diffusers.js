@@ -19,17 +19,17 @@ For a page without a bundler, replace `VERSION` with the exact package version y
 ```
 
 - It is an ES module for browsers with WebGPU. Recommend Chrome or Edge. Serve the page over HTTPS or from `localhost`.
+- **Optional in Chromium-based browsers.** Enabling the experimental **Unsafe WebGPU Support** flag at `chrome://flags/#enable-unsafe-webgpu` (or your browser’s equivalent) can significantly improve performance on some devices. Relaunch the browser after changing the flag.
 - It runs in the browser only. In a framework that renders on a server (such as Next.js, Nuxt or SvelteKit), load it in client-only code, for example with `await import("@huggingface/diffusers")` in an event handler.
-- For the best performance, users enable `chrome://flags/#enable-unsafe-webgpu` and relaunch the browser. Without the flag, everything works, just slower. Tell users about it; code can't set it.
 
 ## Rules
 
 1. **Choose a supported repository.** `SUPPORTED_MODELS` lists repository IDs for pipelines (`kind: "pipeline"`), LoRAs (`kind: "lora"`) and tiny autoencoders (`kind: "vae"`). For GGUF models, choose `gguf_file` from the repository's `gguf` list.
-2. **Check before downloading.** `await Pipeline.checkAvailability(id)` returns `{ ok, reason }` without reading weights. Show `reason` to the user when `ok` is false.
+2. **Check before downloading.** `await Pipeline.checkAvailability(id)` returns `{ ok, reason }` without downloading the full checkpoint. Bonsai reads weight headers to check GPU buffer limits. Show `reason` to the user when `ok` is false.
 3. **Load on a user action.** Models are several gigabytes. Show [progress](#progress-and-cancellation) while loading and enable generation once `Pipeline.from_pretrained(...)` resolves.
 4. **Run one call at a time per pipeline.** `await` each call before starting the next. Disable the button or queue requests in your app.
 5. **Free the GPU.** Call `await pipe.dispose()` when a pipeline is no longer needed, and before loading another large one.
-6. **Never hard-code, bundle or store a Hugging Face token.** A gated model (Ideogram 4.6) needs the user's own token, passed as `from_pretrained`'s `token`. Ask for it at runtime (for example, in a password field), and don't write it to `localStorage`, cookies, logs or your source. The library sends it to the Hugging Face Hub only.
+6. **Never hard-code, bundle or store a Hugging Face token.** Gated repositories such as Ideogram 4.6 and the original Black Forest Labs FLUX.3 Klein checkpoint need the user's own token. Ask for it at runtime (for example, in a password field) and pass it to `from_pretrained` as `token`. Keep it out of `localStorage`, cookies, logs and source code. The library sends it to the Hugging Face Hub only.
 7. **Respect the licenses.** Some models and LoRAs are non-commercial (see the table below). Check before building a commercial product.
 8. **Keep Diffusers' names.** Options use Python's argument names (`num_inference_steps`, `guidance_scale`, `negative_prompt`, ...) and are passed as one object. Anything that loads or runs returns a promise.
 
@@ -216,8 +216,9 @@ import { Generator, Ideogram46Pipeline } from "@huggingface/diffusers";
 const pipe = await Ideogram46Pipeline.from_pretrained("ideogram-ai/Ideogram-4.6-dev-nf4", {
   token: tokenInput.value, // the user's own token, entered at runtime
 });
+const prompt = "A neon sign that reads 'Open Late' in the window of a rainy diner at night";
 const { images } = await pipe({
-  prompt: "A neon sign that reads 'Open Late' in the window of a rainy diner at night",
+  prompt,
   height: 1024,
   width: 1024,
   generator: new Generator().manual_seed(0),
@@ -228,7 +229,7 @@ For 2 steps instead of 12, load the DMD2 LoRA and keep the pipeline's own schedu
 
 ```js
 await pipe.load_lora_weights("linoyts/Ideogram-4.6-dev-DMD2-2steps");
-const { images } = await pipe({ prompt, height: 1024, width: 1024, num_inference_steps: 2 });
+const { images: fastImages } = await pipe({ prompt, height: 1024, width: 1024, num_inference_steps: 2 });
 ```
 
 ### DreamLite
