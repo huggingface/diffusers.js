@@ -94,4 +94,5 @@ export { Generator } from "./utils/generator.ts";
 export { RawImage, type ImageLike } from "./utils/raw-image.ts";
 export { RawAudio } from "./utils/raw-audio.ts";
 export { export_to_video } from "./utils/export-video.ts";
+export { createLocalUrl, revokeLocalUrl } from "./utils/io/local-files.ts";
 export { SUPPORTED_MODELS, type SupportedModel, type SupportedPipelineOf } from "./loaders/registry.ts";

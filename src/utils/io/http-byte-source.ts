@@ -1,5 +1,6 @@
 import { concatBytes } from "./bytes.ts";
 import { isNodeRuntime } from "../platform.ts";
+import { isLocalUrl, localFetch } from "./local-files.ts";
 import type { ByteSource, ByteRangeOptions } from "./byte-source.ts";
 import { DirectByteReadUnavailableError } from "./direct-byte-destination.ts";
 
@@ -223,7 +224,7 @@ export async function openHttpByteSource(
     knownResourceIdentity = undefined,
   }: HttpRangeSourceOptions = {},
 ): Promise<ByteSource> {
-  const fetchImpl = options.fetch ?? globalThis.fetch;
+  const fetchImpl = isLocalUrl(url) ? localFetch : options.fetch ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
     throw new Error("No fetch implementation available; pass options.fetch");
   }
