@@ -1,12 +1,11 @@
 // Serve picked files under a virtual URL.
 
-// `.invalid` never resolves.
-const ORIGIN = "https://local.invalid";
+const SCHEME = "local://";
 const roots = new Map<string, ReadonlyMap<string, Blob>>();
 let count = 0;
 
 export function isLocalUrl(url: string | URL): boolean {
-  return String(url).startsWith(`${ORIGIN}/`);
+  return String(url).startsWith(SCHEME);
 }
 
 export function createLocalUrl(files: Iterable<File> | Readonly<Record<string, Blob>>): string {
@@ -16,19 +15,20 @@ export function createLocalUrl(files: Iterable<File> | Readonly<Record<string, B
     : Object.entries(files);
   const id = String(++count);
   roots.set(id, new Map(entries));
-  return `${ORIGIN}/${id}/`;
+  return `${SCHEME}${id}/`;
 }
 
 export function revokeLocalUrl(url: string): void {
-  if (isLocalUrl(url)) roots.delete(new URL(url).pathname.split("/")[1]!);
+  if (isLocalUrl(url)) roots.delete(new URL(url).host);
 }
 
 /** `fetch` for a local URL, with HEAD and Range support. */
 export async function localFetch(input: string, init?: RequestInit): Promise<Response> {
   init?.signal?.throwIfAborted();
-  const [, id, ...segments] = new URL(input).pathname.split("/");
+  const { host: id, pathname } = new URL(input);
+  const segments = pathname.split("/").slice(1);
   const path = segments.map(decodeSegment).join("/");
-  const blob = roots.get(id!)?.get(path);
+  const blob = roots.get(id)?.get(path);
   const range = /^bytes=(\d+)-(\d+)$/.exec(new Headers(init?.headers).get("range") ?? "");
   if (!blob) {
     // Status text must be Latin-1.
