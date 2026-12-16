@@ -1,16 +1,15 @@
 // DreamLite-mobile text to image with the API of Diffusers' modular pipelines:
 //
 //   const pipe = await ModularPipeline.from_pretrained("carlofkl/DreamLite-mobile");
-//   await pipe.load_components();
 //   const [image] = await pipe({ prompt, generator: new Generator().manual_seed(0), output: "images" });
 //
 // DreamLiteMobilePipeline runs the steps.
 import type { DenoisingOptions } from "../../pipelines/callable.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
-import { readPipelineIndex, StreamedModularPipeline } from "../standard-modular-pipeline.ts";
+import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
 import { DreamLiteMobilePipeline, type DreamLiteMobileComponents as Components, type DreamLiteMobilePipelineCallOptions } from "../../pipelines/dreamlite/dreamlite-mobile-pipeline.ts";
 
-type LoadOptions = Omit<NonNullable<Parameters<typeof DreamLiteMobilePipeline.from_pretrained>[1]>, keyof Components>;
+type LoadOptions = NonNullable<Parameters<typeof DreamLiteMobilePipeline.from_pretrained>[1]>;
 
 /** The inputs of the pipeline's blocks. The checkpoint is guidance-distilled, so there is no guider. */
 export interface DreamLiteMobileModularCallOptions extends Omit<DreamLiteMobilePipelineCallOptions,
@@ -20,7 +19,7 @@ export interface DreamLiteMobileModularCallOptions extends Omit<DreamLiteMobileP
 }
 
 /** A modular pipeline for DreamLiteMobilePipeline checkpoints, which Diffusers does not define. */
-export class DreamLiteMobileModularPipeline extends StreamedModularPipeline<
+export class DreamLiteMobileModularPipeline extends StandardModularPipeline<
   Components, LoadOptions, DreamLiteMobilePipeline, [DreamLiteMobileModularCallOptions], Promise<RawImage[]>, "text_encoder" | "unet" | "vae"
 > {
   private constructor(path: string, options: LoadOptions) {
@@ -31,10 +30,9 @@ export class DreamLiteMobileModularPipeline extends StreamedModularPipeline<
     return DreamLiteMobilePipeline.checkAvailability(...args);
   }
 
-  /** Resolve the checkpoint. Each component streams its weights on first use. */
+  /** Resolve the checkpoint. Load all components before returning. */
   static async from_pretrained(pretrained_model_name_or_path: string, options: LoadOptions = {}): Promise<DreamLiteMobileModularPipeline> {
-    await readPipelineIndex(pretrained_model_name_or_path, "DreamLiteMobilePipeline", options);
-    return new DreamLiteMobileModularPipeline(pretrained_model_name_or_path, options);
+    return new DreamLiteMobileModularPipeline(pretrained_model_name_or_path, options).initialize();
   }
 
   get unet() { return this.component("unet"); }

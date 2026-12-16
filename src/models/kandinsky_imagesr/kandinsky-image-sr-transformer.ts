@@ -18,7 +18,8 @@ import { attentionScale } from "../attention.ts";
 import { kernelGroup } from "../../kernels/pinned-kernel.ts";
 import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
-import { readComponentWeights, requireWeight, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
+import { openGguf } from "../../loaders/checkpoints.ts";
+import { checkedWeightDtype, readComponentWeights, requireWeight, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
 
 /** `transformer/config.json`. */
@@ -95,6 +96,23 @@ function checkEmbeddedConfig(source: GGUFRangeReader, c: KandinskyImageSRTransfo
   const raw = source.metadata[GGUF_CONFIG], stored = typeof raw === "string" ? JSON.parse(raw) as Record<string, unknown> : null;
   const differs = !stored || Object.entries(c).some(([key, value]) => !key.startsWith("_") && key in stored && JSON.stringify(stored[key]) !== JSON.stringify(value));
   if (differs) throw new Error("The GGUF's transformer config does not match transformer/config.json");
+}
+
+/** Check the same configuration, tensor names and shapes before a deferred upload. */
+export async function prepareKandinskyImageSRTransformer(source: KandinskyImageSRWeightSource,
+  config: KandinskyImageSRTransformerConfig, reads: ReadCounter): Promise<void> {
+  const shapes = kandinskyImageSRTransformerWeightShapes(config);
+  if ("gguf" in source) {
+    const file = await openGguf(source.gguf, reads, gguf => {
+      checkEmbeddedConfig(gguf, config);
+      return [...identityGgufMap(gguf, shapes, "Kandinsky ImageSR", { checkWidenable: true }).keys()];
+    });
+    await file.close();
+    return;
+  }
+  await readComponentWeights({ ...source, reads, select: () => Object.keys(shapes) }, "transformer", async weights => {
+    for (const [name, shape] of Object.entries(shapes)) checkedWeightDtype(weights, name, shape, ["BF16", "F32"]);
+  });
 }
 
 /** Upload the denoiser: Q8_0 projections stay packed and BF16 ones stay half words, every other tensor widens to f32. */

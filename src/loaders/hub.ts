@@ -140,10 +140,13 @@ export async function resolvePipeline(pretrained_model_name_or_path: string, pip
     entry?: SupportedPipelineModel; gguf?: string; textEncoderGguf?: { repo: string; file: string } }> {
   const resolved = await resolvePretrained(pretrained_model_name_or_path, { kind: "pipeline", pipeline, revision: options.revision });
   const entry = resolved.model?.kind === "pipeline" ? resolved.model : undefined;
-  if (options.gguf_file !== undefined && !entry?.gguf) throw new Error(`gguf_file applies to a supported GGUF repo id, not ${pretrained_model_name_or_path}`);
+  // A base FLUX.3 snapshot has no denoiser of its own. Resolve the supplied single
+  // file before loading, retaining the registry allowlist for GGUF repositories.
+  const external = pipeline === "Flux3DistilledModularPipeline" && !entry?.gguf;
+  if (options.gguf_file !== undefined && !entry?.gguf && !external) throw new Error(`gguf_file applies to a supported GGUF repo id, not ${pretrained_model_name_or_path}`);
   return {
-    ...resolved, entry, gguf: entry?.gguf ? supportedGgufFile(resolved.repoId!, entry, options.gguf_file) : undefined,
-    textEncoderGguf: supportedTextEncoderGgufFile(resolved.repoId ?? pretrained_model_name_or_path, entry, options.text_encoder_gguf_file),
+    ...resolved, entry, gguf: entry?.gguf ? supportedGgufFile(resolved.repoId!, entry, options.gguf_file) : options.gguf_file,
+    textEncoderGguf: pipeline === "WanPipeline" && !entry ? undefined : supportedTextEncoderGgufFile(resolved.repoId ?? pretrained_model_name_or_path, entry, options.text_encoder_gguf_file),
   };
 }
 
@@ -232,13 +235,13 @@ export async function readPipelineSnapshot<SchedulerConfig = FlowMatchEulerConfi
   readSchedulerConfig(): Promise<SchedulerConfig>;
 }> {
   const resolved = await resolvePipeline(pretrained_model_name_or_path, pipeline, options);
-  const root = await componentRoot(resolved, [
-    "model_index.json",
-    ...(options.scheduler ? [] : ["scheduler/scheduler_config.json"]),
-    ...(tokenizer ? ["tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json"] : []),
-  ]);
+  const root = await componentRoot(resolved);
   const fetch = tokenFetch(options.token);
   const index = await readCheckedModelIndex(root, "model_index.json", pipeline, options.signal, fetch);
+  await resolveLocation(root, { files: [
+    ...(options.scheduler ? [] : ["scheduler/scheduler_config.json"]),
+    ...(tokenizer ? ["tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json"] : []),
+  ] });
   return {
     root, repoRoot: resolved.root, repoId: resolved.repoId, entry: resolved.entry,
     gguf: resolved.gguf, textEncoderGguf: resolved.textEncoderGguf, index,
@@ -255,12 +258,13 @@ export async function readPipelineSnapshot<SchedulerConfig = FlowMatchEulerConfi
 export async function readModularPipelineSnapshot(
   pretrained_model_name_or_path: string,
   pipeline: SupportedPipeline,
-  options: { revision?: string; gguf_file?: string; signal?: AbortSignal; token?: string },
+  options: { revision?: string; gguf_file?: string; signal?: AbortSignal; token?: string; transformer?: unknown },
 ): Promise<{ root: string; gguf: string | undefined }> {
   const resolved = await resolvePipeline(pretrained_model_name_or_path, pipeline, options);
   const root = await componentRoot(resolved, ["modular_model_index.json"]);
   await readCheckedModelIndex(root, "modular_model_index.json", pipeline, options.signal, tokenFetch(options.token));
-  const gguf = resolved.gguf && await repoFile(resolved.root, resolved.gguf);
+  const gguf = options.transformer ? undefined : resolved.gguf && (resolved.entry?.gguf
+    ? await repoFile(resolved.root, resolved.gguf) : await resolveSingleFile(resolved.gguf));
   options.signal?.throwIfAborted();
   return { root, gguf };
 }

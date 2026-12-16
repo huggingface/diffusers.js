@@ -54,9 +54,17 @@ You can use the checkpoint defaults or swap compatible components.
 
 Use [`DiffusionPipeline`](src/pipelines/pipeline_utils.ts) to select a standard pipeline by
 checkpoint. If you only need one family, import its class directly so your bundler
-can drop the others. For [`ModularPipeline`](src/modular_pipelines/modular_pipeline.ts), call
-`await pipe.load_components()` after `from_pretrained`. Use `pipe.update_components()`
-to supply replacements.
+can drop the others. Both standard and [modular](src/modular_pipelines/modular_pipeline.ts)
+pipelines load all required weights before `from_pretrained` resolves. A failed
+weight read rejects that promise. You can call the pipeline immediately.
+Use `checkAvailability` for a lightweight support check.
+
+Weights stream to WebGPU by default. For a smaller initial GPU footprint,
+pass `{ device_map: "cpu" }` to `from_pretrained`. The browser downloads missing
+weights and verifies them in IndexedDB. Inference still runs on WebGPU.
+Components upload on first use and stay resident unless
+you call `pipe.enable_model_cpu_offload()` to release each after its stage.
+See [Memory and speed](AGENTS.md#memory-and-speed) for examples.
 
 See [`SUPPORTED_MODELS`](src/loaders/registry.ts) for the full registry,
 including adapters and autoencoders, and the [API reference](index.d.ts)

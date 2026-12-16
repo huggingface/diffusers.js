@@ -1,5 +1,4 @@
-// A modular pipeline can reuse a standard implementation. Resolve the snapshot first,
-// then load the components once the caller has supplied any overrides.
+// A modular wrapper loads its standard pipeline before returning.
 import { Callable, type StepEndCallback } from "../pipelines/callable.ts";
 import { readCheckedModelIndex, resolveSnapshot, tokenFetch } from "../loaders/hub.ts";
 import type { SupportedPipeline } from "../loaders/registry.ts";
@@ -18,14 +17,21 @@ type ComponentsOf<Components> = { readonly [Name in keyof Components]: Component
 export abstract class StandardModularPipeline<
   Components extends object,
   LoadOptions extends object,
-  Pipe extends ComponentsOf<Components> & { dispose(): Promise<void> },
+  Pipe extends ComponentsOf<Components> & {
+    dispose(): Promise<void>;
+    enable_model_cpu_offload(): void;
+    _exclude_from_cpu_offload: readonly Exclude[];
+  },
   Args extends unknown[],
   Result,
+  Exclude extends string = string,
 > extends Callable<Args, Result> {
   readonly #loadPipeline: (extra?: Record<string, unknown>) => Promise<Pipe>;
   /** The components a loaded standard pipeline can replace. */
   readonly #replaceable: readonly (keyof Components)[];
   #pipe: Pipe | null = null;
+  #offload = false;
+  #excluded: readonly Exclude[] = [];
   #loading?: Promise<void>;
   /** What `update_components` supplied before (or replaced after) `load_components`, passed to the standard pipeline. */
   readonly #pending: Partial<Components> = {};
@@ -37,6 +43,12 @@ export abstract class StandardModularPipeline<
     this.#replaceable = replaceable;
   }
 
+  /** Factories return a runnable pipeline. Repeated load_components() calls reuse it. */
+  protected async initialize(): Promise<this> {
+    await this.load_components();
+    return this;
+  }
+
   /** The standard pipeline, once `load_components` has made it. */
   protected get loaded(): Pipe | null { return this.#pipe; }
 
@@ -45,16 +57,20 @@ export abstract class StandardModularPipeline<
     return this.#pipe;
   }
 
-  protected configure?(pipe: Pipe): void;
-
   protected async load(extra?: Record<string, unknown>): Promise<void> {
     if (this.#pipe) return;
     if (this.#loading) return this.#loading;
-    const loading = this.#loadPipeline(extra).then(pipe => {
+    const loading = this.#loadPipeline(extra).then(async pipe => {
       // Disposal invalidates this load even if a new one has already started.
       if (this.#loading !== loading) return pipe.dispose();
-      this.#pipe = pipe;
-      this.configure?.(pipe);
+      try {
+        pipe._exclude_from_cpu_offload = this.#excluded;
+        if (this.#offload) pipe.enable_model_cpu_offload();
+        this.#pipe = pipe;
+      } catch (error) {
+        await pipe.dispose();
+        throw error;
+      }
     }).finally(() => {
       if (this.#loading === loading) this.#loading = undefined;
     });
@@ -87,7 +103,7 @@ export abstract class StandardModularPipeline<
     for (const [name, value] of Object.entries(components) as [keyof Components, Components[keyof Components]][]) {
       if (value === undefined) continue;
       if (this.#pipe) {
-        if (!this.#replaceable.includes(name)) throw new Error(`Replace the ${String(name)} with update_components before load_components()`);
+        if (!this.#replaceable.includes(name)) throw new Error(`To replace the ${String(name)}, dispose the pipeline, then call update_components() and load_components()`);
         (this.#pipe as unknown as Components)[name] = value;
       }
       this.#pending[name] = value;
@@ -101,31 +117,13 @@ export abstract class StandardModularPipeline<
     this.#loading = undefined;
     await pipe?.dispose();
   }
-}
-
-/** One whose standard pipeline streams each component's weights when a call needs them, and offloads them. */
-export abstract class StreamedModularPipeline<
-  Components extends object,
-  LoadOptions extends object,
-  Pipe extends ComponentsOf<Components> & { dispose(): Promise<void>; enable_model_cpu_offload(): void; _exclude_from_cpu_offload: readonly Exclude[] },
-  Args extends unknown[],
-  Result,
-  Exclude extends string = string,
-> extends StandardModularPipeline<Components, LoadOptions, Pipe, Args, Result> {
-  #offload = false;
-  #excluded: readonly Exclude[] = [];
-
-  protected override configure(pipe: Pipe): void {
-    pipe._exclude_from_cpu_offload = this.#excluded;
-    if (this.#offload) pipe.enable_model_cpu_offload();
-  }
 
   /** Diffusers' `enable_model_cpu_offload` (its modular pipelines offload through a ComponentsManager):
    *  each component's weights are freed after the stage that uses them and streamed again on the
    *  next call, except those in `_exclude_from_cpu_offload`. */
   enable_model_cpu_offload(): void {
-    this.#offload = true;
     this.loaded?.enable_model_cpu_offload();
+    this.#offload = true;
   }
 
   get _exclude_from_cpu_offload(): readonly Exclude[] { return this.#excluded; }

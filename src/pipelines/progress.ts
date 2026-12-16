@@ -10,13 +10,11 @@ export interface GpuResidency {
 
 /**
  * A weight-loading event. A component's weights report `"open"` as they start streaming,
- * `"download"` as their bytes arrive, and `"loaded"` once resident; Bonsai, which loads in
- * `from_pretrained`, also reports `"init"`, tensor counts (`"download"` with `processed`), and
- * its setup steps (`"support-check"`, `"tokenizer"`). Every pipeline but Bonsai streams each
- * component's weights during a call, so they report there: `loaded` counts each byte of the
- * component's files once, whether it came from the network or the browser's cache, and `total`
- * is the size of the files opened so far, which a component may not read in full (Qwen-Image's
- * text encoder leaves its embedding table in the file).
+ * `"download"` as their bytes arrive, and `"loaded"` once locally available. All pipelines prepare weights in
+ * `from_pretrained`. Offloaded or replaced components can report progress again.
+ * Bonsai also reports `"init"`, tensor counts (`"download"` with `processed`), and
+ * setup steps (`"support-check"`, `"tokenizer"`). Byte counts include cached reads.
+ * `total` is the size of files opened so far, including any unused tensors.
  */
 export interface LoadProgressEvent {
   phase: "init" | "open" | "download" | "loaded" | "support-check" | "tokenizer";

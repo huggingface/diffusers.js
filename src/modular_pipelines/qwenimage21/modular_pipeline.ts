@@ -1,7 +1,6 @@
 // Qwen-Image 2.1 with the API of Diffusers' modular pipelines:
 //
 //   const pipe = await ModularPipeline.from_pretrained("Qwen/Qwen-Image-2.1");
-//   await pipe.load_components();
 //   pipe.update_components({ guider: new ClassifierFreeGuidance({ guidance_scale: 4 }) });
 //   const [image] = await pipe({ prompt, negative_prompt, generator: new Generator().manual_seed(0), output: "images" });
 //
@@ -10,10 +9,10 @@
 import type { DenoisingOptions } from "../../pipelines/callable.ts";
 import { ClassifierFreeGuidance, guidanceScale } from "../../guiders/guiders.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
-import { readPipelineIndex, StreamedModularPipeline } from "../standard-modular-pipeline.ts";
+import { readPipelineIndex, StandardModularPipeline } from "../standard-modular-pipeline.ts";
 import { QwenImage21Pipeline, type QwenImage21Components as Components, type QwenImage21PipelineCallOptions } from "../../pipelines/qwenimage21/qwen-image21-pipeline.ts";
 
-type LoadOptions = Omit<NonNullable<Parameters<typeof QwenImage21Pipeline.from_pretrained>[1]>, keyof Components>;
+type LoadOptions = NonNullable<Parameters<typeof QwenImage21Pipeline.from_pretrained>[1]>;
 
 /** The inputs of QwenImage21AutoBlocks: text to image, or editing `image`. */
 export interface QwenImage21ModularCallOptions
@@ -23,7 +22,7 @@ export interface QwenImage21ModularCallOptions
 }
 
 /** Diffusers' `QwenImage21ModularPipeline`. */
-export class QwenImage21ModularPipeline extends StreamedModularPipeline<
+export class QwenImage21ModularPipeline extends StandardModularPipeline<
   Components, LoadOptions, QwenImage21Pipeline, [QwenImage21ModularCallOptions], Promise<RawImage[]>, "text_encoder" | "transformer" | "vae"
 > {
   #guider: ClassifierFreeGuidance | null;
@@ -37,12 +36,12 @@ export class QwenImage21ModularPipeline extends StreamedModularPipeline<
     return QwenImage21Pipeline.checkAvailability(...args);
   }
 
-  /** Resolve the QwenImage21Pipeline checkpoint. Each component streams its weights on first use.
-   *  Supply replacements with `update_components`. */
+  /** Pass component overrides here to skip loading their checkpoint defaults. */
   static async from_pretrained(pretrained_model_name_or_path: string, options: LoadOptions = {}): Promise<QwenImage21ModularPipeline> {
     const index = await readPipelineIndex(pretrained_model_name_or_path, "QwenImage21Pipeline", options);
-    return index.sample_sigmas ? new QwenImage21TurboModularPipeline(pretrained_model_name_or_path, options, null)
+    const pipe = index.sample_sigmas ? new QwenImage21TurboModularPipeline(pretrained_model_name_or_path, options, null)
       : new QwenImage21ModularPipeline(pretrained_model_name_or_path, options, new ClassifierFreeGuidance({ guidance_scale: 1 }));
+    return pipe.initialize();
   }
 
   /** Diffusers' `update_components`. Once loaded, only the vae, scheduler and guider can be replaced. */
