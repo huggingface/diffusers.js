@@ -8,6 +8,7 @@ import type { AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_k
 import { Flux2Transformer2DModel, Qwen2Tokenizer, Qwen3ForCausalLM, type Flux2Components } from "../../models/flux2/flux2-components.ts";
 import type { Flux2DecodedImage } from "./generation-utils.ts";
 import { Flux2KleinPipelineGpu, flux2PipelineRuntime } from "./pipeline-gpu.ts";
+import { flux2CheckSupport } from "./flux2-support.ts";
 import { FLUX2_CACHE_NAME, type PipelineLoadGpuOptions } from "../../models/flux2/pipeline-loader-gpu.ts";
 import type { Generator } from "../../utils/generator.ts";
 import type { PipelineProgressCallback } from "../progress.ts";
@@ -38,9 +39,9 @@ export interface Flux2KleinPipelineCallOptions {
   prompt_embeds?: KernelGpuTensor;
   /** `"latent"` returns Diffusers' VAE latents: denormalized and unpatchified, `[32, height / 8, width / 8]`. */
   output_type?: "pil" | "latent";
-  /** Runs after every denoising step with the packed `[(height / 16) * (width / 16), 128]` latents, as in
-   *  Diffusers; returning `{ latents }` replaces them. The latents are read
-   *  back (waiting for the step's GPU work) only when `callback_on_step_end_tensor_inputs` names them. */
+  /** Runs after submitting each step (zero-based). Request "latents" to wait for and read the
+   *  packed `[(height / 16) * (width / 16), 128]` latents. Returning `{ latents }` replaces them.
+   *  Use the "denoise" events from progress_callback to count completed GPU steps (one-based). */
   callback_on_step_end?: StepEndCallback<Flux2KleinPipeline>;
   callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
   max_sequence_length?: 512;
@@ -63,7 +64,11 @@ export interface Flux2PipelineOutput<TImages = RawImage[]> {
   images: TImages;
 }
 
+export type Flux2Component = "text_encoder" | "transformer" | "vae";
+
 export interface Flux2GpuPipeline {
+  _exclude_from_cpu_offload: readonly Flux2Component[];
+  enable_model_cpu_offload(): void;
   scheduler: FlowMatchEulerDiscreteScheduler;
   readonly components: Flux2LoadedComponents;
   generate(options: Flux2KleinPipelineCallOptions, pipe: Flux2KleinPipeline): Promise<Flux2DecodedImage | Float32Array>;
@@ -114,7 +119,7 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
     const gpu = await pipelineDevice();
     if ("reason" in gpu) return { ok: false, reason: gpu.reason };
     try {
-      const result = await Flux2KleinPipelineGpu.checkSupport(modelRoot, makePipelineLoadOptions(options), getPipelineIo(), gpu.device);
+      const result = await flux2CheckSupport(modelRoot, getPipelineIo(), gpu.device, makePipelineLoadOptions(options));
       return result.ok ? { ok: true } : { ok: false, reason: result.reason ?? "This model can't run on this GPU." };
     } catch {
       // Headers unreadable (offline / CORS / no range support): don't block — the real load surfaces it.
@@ -129,8 +134,8 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
    * their counterparts in the snapshot. While weights stream, the loader checks
    * each buffer against the GPU limits. On failure it releases any device it created.
    *
-   * The pipeline can resolve while weights are still streaming. A generation call waits
-   * for each component as needed and rejects if that component fails to load.
+   * Resolves once all requested components are loaded. A weight failure rejects this
+   * load. Components explicitly set to null are skipped.
    */
   static async from_pretrained(modelRootOrId: string, options: PipelineLoadOptions = {}): Promise<Flux2KleinPipeline> {
     // Every file this load reads from the snapshot, before any of it is uploaded.
@@ -150,7 +155,7 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
     const own = options.device ? undefined : await createPipelineDevice();
     try {
       const runtime = flux2PipelineRuntime(own?.context ?? await deviceContext(options.device!));
-      const pipeline = await Flux2KleinPipelineGpu.load(runtime, modelRoot, makePipelineLoadOptions(options), getPipelineIo());
+      const pipeline = await Flux2KleinPipelineGpu.fromSnapshot(runtime, modelRoot, makePipelineLoadOptions(options), getPipelineIo());
       return new Flux2KleinPipeline({ runtime: { destroy: async () => own?.release(), queueIdle: runtime.queueIdle }, pipeline, ownsRuntime: !!own });
     } catch (error) {
       await own?.release();
@@ -182,6 +187,10 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
     if (!this.#gpuPipeline) throw new Error("Flux2KleinPipeline has been disposed");
     return this.#gpuPipeline;
   }
+
+  get _exclude_from_cpu_offload(): readonly Flux2Component[] { return this.#requireGpuPipeline()._exclude_from_cpu_offload; }
+  set _exclude_from_cpu_offload(names: readonly Flux2Component[]) { this.#requireGpuPipeline()._exclude_from_cpu_offload = names; }
+  enable_model_cpu_offload(): void { this.#requireGpuPipeline().enable_model_cpu_offload(); }
 
   /** The scheduler; assign `FlowMatchEulerDiscreteScheduler.from_config(pipe.scheduler.config, {...})` to change it. */
   get scheduler(): FlowMatchEulerDiscreteScheduler {
@@ -219,14 +228,14 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
 
   async dispose(): Promise<void> {
     if (!this.#gpuPipeline) return;
-    this.#gpuPipeline.destroy();
+    const pipeline = this.#gpuPipeline;
     this.#gpuPipeline = null;
-    if (this.#ownsRuntime) {
-      await this.#runtime.destroy();
-      return;
+    try {
+      await pipeline.destroy();
+    } finally {
+      if (this.#ownsRuntime) await this.#runtime.destroy();
+      else await this.#runtime.queueIdle?.();
     }
-    // Wait for the encoder to finish so a staged load can reuse its memory for the denoiser.
-    await this.#runtime.queueIdle?.();
   }
 }
 
@@ -239,6 +248,7 @@ export interface PipelineLoadOptions extends StreamedLoadOptions, Flux2Component
 function makePipelineLoadOptions(options: PipelineLoadOptions): PipelineLoadGpuOptions {
   const { transformer, text_encoder, tokenizer, vae, scheduler } = options;
   return {
+    device_map: options.device_map,
     onProgress: options.progress_callback,
     fetch: options.fetch,
     cacheName: FLUX2_CACHE_NAME,

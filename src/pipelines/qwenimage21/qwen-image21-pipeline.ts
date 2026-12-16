@@ -15,9 +15,10 @@ import { checkStreamedPipelineAvailability, type PipelineAvailability } from "..
 import { GGUFQuantizationConfig } from "../../quantizers/quantization.ts";
 import { LoraAdapters } from "../../loaders/lora-adapters.ts";
 import { ResidentLayerGroups } from "../../loaders/resident-weights.ts";
-import { readQwen3TextEmbeddings } from "../../models/text_encoders/qwen3.ts";
+import { loadBf16Embeddings, loadGgufEmbeddings } from "../../loaders/embedding-table.ts";
+import { QWEN3_VL_TEXT_EMBEDDING } from "../../models/text_encoders/qwen3.ts";
 import {
-  encodeQwen3VLTextStreamed, qwen3VLMropePositions, Qwen3VLForConditionalGeneration, Qwen3VLProcessor, Qwen3VLTextEncoder,
+  encodeQwen3VLTextStreamed, loadQwen3VLLayers, qwen3VLMropePositions, Qwen3VLForConditionalGeneration, Qwen3VLProcessor, Qwen3VLTextEncoder,
   type Qwen3VLTextConfig, type Qwen3VLTextPrompt,
 } from "../../models/text_encoders/qwen3_vl.ts";
 import { QwenImage21Transformer } from "../../models/qwenimage21/qwen-image21-transformer.ts";
@@ -40,7 +41,7 @@ import {
 import { tokenizeQwenImage21Prompt, type QwenImage21TokenizedPrompt } from "./qwen-image21-prompt.ts";
 import { makeQwenImage21Schedule } from "./qwen-image21-scheduler.ts";
 import { readComponentWeights } from "../../loaders/component-weights.ts";
-import { loadQwenKernelGguf, readQwenImage21GgufEmbeddings } from "../../models/qwenimage21/qwen-image21-gguf.ts";
+import { loadQwenKernelGguf } from "../../models/qwenimage21/qwen-image21-gguf.ts";
 import { destroyGgufWeights, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
 
@@ -183,13 +184,13 @@ export type QwenImage21Components = Pick<QwenImage21Pipeline, "transformer" | "t
  *   const { images } = await pipe({ prompt, generator: new Generator().manual_seed(0) });
  *   await images[0].save("image.png");
  *
- * Each component's weights stream onto the GPU the first time a call needs it (the denoiser
- * uploading while the prompt encodes) and stay there; see `enable_model_cpu_offload`.
+ * Weights load in `from_pretrained` and stay resident; see `enable_model_cpu_offload`.
  */
 export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCallOptions], Promise<QwenImagePipelineOutput<RawImage[] | Float32Array>>, "text_encoder" | "transformer" | "vae"> {
   readonly transformer: QwenImage21Transformer2DModel;
   readonly text_encoder: Qwen3VLForConditionalGeneration;
   #vae: AutoencoderKLQwenImage21 | AutoencoderTiny;
+  #decoderOnly?: AutoencoderKLQwenImage21;
   readonly processor: Qwen3VLProcessor;
   #scheduler: FlowMatchEulerDiscreteScheduler;
   /** The text encoder's vision tower, for condition images. */
@@ -207,8 +208,13 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
   // A tiny autoencoder (as the VAE, or previewing steps) with its compiled graphs, by file.
   readonly #residentTiny = this.residentWeights<AutoencoderTinyCoder>("vae", coder => coder.dispose());
   #tinyFile = "";
+  // With GGUF language weights, only the vision tower comes from safetensors.
+  get #visionFiles() {
+    return { ...this.text_encoder.source, exclude: (name: string) => !name.startsWith("model.visual.") };
+  }
+
   readonly #residentVision = this.component("text_encoder", (context, reads) =>
-    readComponentWeights({ ...this.text_encoder.source, reads }, "text_encoder", source =>
+    readComponentWeights({ ...this.#visionFiles, reads }, "text_encoder", source =>
       loadQwenImage21VisionEncoder(context, source, this.#vision!.config)), tower => tower.dispose());
   /** Repeated edits reuse the last images' VAE latents, GPU vision features and recorded
    * prefixes. Each active edit keeps its own reference when the cache is replaced. */
@@ -237,6 +243,8 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
   get vae(): AutoencoderKLQwenImage21 | AutoencoderTiny { return this.#vae; }
   set vae(vae: AutoencoderKLQwenImage21 | AutoencoderTiny) {
     if (tinyAt16x(vae) === this.#vae) return;
+    this.forget("vae");
+    this.#residentTiny.release();
     this.#residentVae.release();
     this.#residentVaeEncoder.release();
     this.#vae = vae;
@@ -259,8 +267,7 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
    *     config: snapshot, quantization_config: new GGUFQuantizationConfig() });
    *   const pipe = await QwenImage21Pipeline.from_pretrained(snapshot, { transformer });
    *
-   * Weights stream during calls, so `progress_callback` reports there, and `signal` stops
-   * the pipeline before each component it would stream next.
+   * All weights load in `from_pretrained`. Use `progress_callback` to track loading and `signal` to cancel.
    */
   static async from_pretrained(pretrained_model_name_or_path: string, options: StreamedLoadOptions & Partial<QwenImage21Components> & {
     /** For a GGUF repo id: which supported denoiser file to load. */
@@ -303,7 +310,55 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
     if (vision && imageProcessor && (imageProcessor.patch_size !== vision.config.patchSize || imageProcessor.merge_size !== vision.config.spatialMergeSize)) {
       throw new Error("Qwen-Image processor and vision tower disagree on the patch grid");
     }
-    return new QwenImage21Pipeline({ ...components, sampleSigmas, vision }, options).attach();
+    const pipe = new QwenImage21Pipeline({ ...components, sampleSigmas, vision }, options);
+    return pipe.attach(() => pipe.#preload());
+  }
+
+  async #preload(): Promise<void> {
+    const loadText = async (reads: ReadCounter) => {
+      const files = { ...this.text_encoder.source, reads }, c = this.#textConfig;
+      const gguf = files.gguf_file;
+      this.embeddings = gguf
+        ? await loadGgufEmbeddings(gguf, c.vocab_size, c.hidden_size, reads)
+        : await loadBf16Embeddings(files, QWEN3_VL_TEXT_EMBEDDING, c);
+      if (this.cpuPlacement) {
+        // GGUF replaces only the language layers. Prepare the vision tower from the snapshot.
+        if (gguf && this.#vision) await readComponentWeights({ ...this.#visionFiles, reads }, "text_encoder", async () => {});
+        return;
+      }
+      const context = await this.#textContext.use();
+      if (gguf) await this.#residentTextGguf.use(() => loadQwenKernelGguf(context, gguf, "text_encoder", c, reads));
+      else await loadQwen3VLLayers(context, files, c, this.#residentTextLayers, QWEN_IMAGE21_TEXT_LAYERS_PER_GROUP);
+    };
+    const vae = this.#vae;
+    if (this.cpuPlacement) {
+      await this.prepare("text_encoder", loadText);
+      await this.prepare("transformer", this.transformer.source);
+      if (vae instanceof AutoencoderTiny) await this.prepare("vae", vae.source);
+      else await this.prepare("vae", reads => readComponentWeights({ ...vae.source, reads }, "vae", async source => {
+        if (this.#vision && !source.names().some(name => name.startsWith("encoder."))) this.#decoderOnly = vae;
+      }));
+      return;
+    }
+    await this.stream("text_encoder", loadText);
+    if (this.#vision) await this.#residentVision.preload(this.#visionFiles);
+    const context = await this.#transformerContext.use();
+    await this.#residentTransformer.use(() => this.#loadTransformer(context));
+    if (vae instanceof AutoencoderTiny) await this.#useTiny(vae);
+    else {
+      await this.stream("vae", reads =>
+        readComponentWeights({ ...vae.source, reads }, "vae", async source => {
+          // Decoder-only checkpoints support text to image. A partial encoder must still fail.
+          if (this.#vision && source.names().some(name => name.startsWith("encoder."))) {
+            await this.#residentVaeEncoder.use(async () =>
+              loadVaeKernels(await this.newContext(), source, qwenImage21VaeEncoderWeightShapes(vae.config)));
+          } else if (this.#vision) {
+            this.#decoderOnly = vae;
+          }
+          await this.#residentVae.use(async () =>
+            loadVaeKernels(await this.newContext(), source, qwenImage21VaeDecoderWeightShapes(vae.config)));
+        }));
+    }
   }
 
   /** Assign `FlowMatchEulerDiscreteScheduler.from_config(pipe.scheduler.config, {...})` to
@@ -371,7 +426,11 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
       this.#residentTiny.release();
       this.#tinyFile = file;
     }
-    return this.#residentTiny.use(() => this.stream("vae", reads => this.newContext().then(context => AutoencoderTinyCoder.load(context, vae, reads))));
+    return this.#residentTiny.use(async () => {
+      // A preview VAE explicitly supplied to decode_latents is outside the pipeline checkpoint.
+      if (vae !== this.#vae) return AutoencoderTinyCoder.load(await this.newContext(), vae);
+      return this.stream("vae", async reads => AutoencoderTinyCoder.load(await this.newContext(), vae, reads));
+    });
   }
 
   /** Load F32 or BF16 encoder or decoder weights. For BF16 checkpoints the loader widens
@@ -479,6 +538,7 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
       throw new Error(`output_resolution must be an integer of at least ${divisor}`);
     }
     if (images.length && !this.#vision) throw new Error("This snapshot's text encoder has no vision tower for condition images");
+    if (images.length && autoencoder === this.#decoderOnly) throw new Error("This snapshot has a decoder-only VAE and cannot encode condition images");
     const textGguf = this.text_encoder.source.gguf_file;
     // As in Diffusers, the last condition image's aspect ratio sets the default output size.
     const fitted = images.length
@@ -511,7 +571,6 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
 
     let conditions: QwenImage21Conditions | undefined;
     let transformerContext: KernelContext;
-    let transformerLoad: Promise<GgufWeights<KernelGpuTensor>> | undefined;
     let encoded: QwenImage21TokenizedPrompt, negative: QwenImage21TokenizedPrompt | undefined;
     const promptTensors: KernelGpuTensor[] = [];
     const encodeText = async (reads?: ReadCounter): Promise<void> => {
@@ -533,9 +592,7 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
       }));
       const files = { ...this.text_encoder.source, reads };
       const inputIds = tokenizedPrompts.map(prompt => prompt.inputIds);
-      const [promptRows, negativeRows] = await (textGguf
-        ? readQwenImage21GgufEmbeddings(textGguf, this.#textConfig, inputIds, reads)
-        : readQwen3TextEmbeddings(files, this.#textConfig, inputIds));
+      const [promptRows, negativeRows] = await this.embeddings!(inputIds, this.loadSignal);
       // Condition images fill their <|image_pad|> rows with vision features, take
       // multimodal positions, and add their deepstack features after the first layers.
       const textPrompt = (tokens: QwenImage21TokenizedPrompt, embeddings: Float32Array): Qwen3VLTextPrompt => {
@@ -558,12 +615,7 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
         await new Qwen3VLTextEncoder(context, this.#textConfig, dense, quant)
           .encodeResident(prompts, QWEN_IMAGE21_TEXT_LAYERS_PER_GROUP, { outputs });
       } else {
-        // Each layer's weights are read once for every prompt, so layers stream
-        // through the device instead of all being resident. That leaves room for
-        // the denoiser's weights, which do not depend on the prompt, to upload
-        // meanwhile.
-        transformerLoad = this.#residentTransformer.use(() => this.#loadTransformer(transformerContext));
-        transformerLoad.catch(() => {});
+        // Keep the denoiser out of the text stage when working with a limited GPU budget.
         await encodeQwen3VLTextStreamed(context, files, this.#textConfig, prompts,
           QWEN_IMAGE21_TEXT_LAYERS_PER_GROUP, { outputs }, this.offloads("text_encoder") ? undefined : this.#residentTextLayers);
       }
@@ -582,13 +634,19 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
       transformerContext = await this.#transformerContext.use();
       try {
         await (textStreams ? this.stream("text_encoder", encodeText) : encodeText());
+      } catch (error) {
+        // A retry must read missing layers through the prepared checkpoint.
+        if (textStreams) this.#residentTextLayers.release();
+        throw error;
       } finally {
-        if (textGguf) this.#residentTextGguf.done();
+        if (this.offloads("text_encoder")) {
+          this.#textContext.done();
+          await this.#residentTextGguf.release();
+        }
       }
       this.stage(options, "transformer");
       const [promptEmbeds, negativeEmbeds] = promptTensors;
-      transformerLoad ??= this.#residentTransformer.use(() => this.#loadTransformer(transformerContext));
-      const { dense: weights, quant } = await transformerLoad;
+      const { dense: weights, quant } = await this.#residentTransformer.use(() => this.#loadTransformer(transformerContext));
       const uploaded = uploadLora(transformerContext, this.#lora.active, loraScale);
       loraTensors = uploaded.tensors;
       // The positive joint graph records this prefix. A new graph shape can select
@@ -638,7 +696,7 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
       // step (its buffers briefly beside the joint step's, so not when offloading saves memory), a
       // tiny autoencoder's decode during the last.
       const warmImage = steps > 1 && !this.offloads("transformer");
-      const warmDecode = output_type !== "latent" && autoencoder instanceof AutoencoderTiny
+      const warmDecode = !this.offloads("vae") && !this.offloads("transformer") && output_type !== "latent" && autoencoder instanceof AutoencoderTiny
         ? () => this.#useTiny(autoencoder).then(coder => coder.prepareDecode(latentH, latentW, "decodeRgba8")) : undefined;
       for (let step = 0; step < steps; ++step) {
         signal?.throwIfAborted();
@@ -665,7 +723,7 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
       conditional?.destroy(); sample?.destroy();
       for (const tensor of promptTensors) tensor.destroy();
       for (const tensor of loraTensors) tensor.destroy();
-      if (transformerLoad) this.#residentTransformer.done();
+      if (this.offloads("transformer")) await this.#residentTransformer.release();
     }
     let planar: KernelGpuTensor | undefined;
     try {

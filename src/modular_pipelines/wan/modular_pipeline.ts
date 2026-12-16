@@ -1,7 +1,6 @@
 // Wan 2.1 text to video with the API of Diffusers' modular pipelines:
 //
-//   const pipe = await ModularPipeline.from_pretrained("Wan-AI/Wan2.1-T2V-1.3B-Diffusers");
-//   await pipe.load_components({ dtype: "float16" });
+//   const pipe = await ModularPipeline.from_pretrained("Wan-AI/Wan2.1-T2V-1.3B-Diffusers", { dtype: "float16" });
 //   const [frames] = await pipe({ prompt, negative_prompt, generator: new Generator().manual_seed(0), output: "videos" });
 //
 // WanPipeline runs the steps.
@@ -9,10 +8,10 @@ import type { DenoisingOptions } from "../../pipelines/callable.ts";
 import { ClassifierFreeGuidance, guidanceScale } from "../../guiders/guiders.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
 import type { ComputeDtype } from "../../quantizers/quantization.ts";
-import { readPipelineIndex, StreamedModularPipeline } from "../standard-modular-pipeline.ts";
+import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
 import { WanPipeline, type WanComponents as Components, type WanPipelineCallOptions } from "../../pipelines/wan/wan-pipeline.ts";
 
-type LoadOptions = Omit<NonNullable<Parameters<typeof WanPipeline.from_pretrained>[1]>, keyof Components | "dtype">;
+type LoadOptions = NonNullable<Parameters<typeof WanPipeline.from_pretrained>[1]>;
 
 /** The inputs of WanBlocks. */
 export interface WanModularCallOptions
@@ -22,7 +21,7 @@ export interface WanModularCallOptions
 }
 
 /** Diffusers' `WanModularPipeline`. */
-export class WanModularPipeline extends StreamedModularPipeline<
+export class WanModularPipeline extends StandardModularPipeline<
   Components, LoadOptions, WanPipeline, [WanModularCallOptions], Promise<RawImage[][]>, "text_encoder" | "transformer" | "vae"
 > {
   #guider = new ClassifierFreeGuidance({ guidance_scale: 5 });
@@ -35,17 +34,18 @@ export class WanModularPipeline extends StreamedModularPipeline<
     return WanPipeline.checkAvailability(...args);
   }
 
-  /** Resolve the WanPipeline checkpoint. Each component streams its weights on first use.
-   *  Supply replacements with `update_components` and pass `dtype` to `load_components`. */
+  /** Resolve the WanPipeline checkpoint. Load all components before returning.
+   *  Pass `dtype` here to choose the denoiser precision on the initial load. */
   static async from_pretrained(pretrained_model_name_or_path: string, options: LoadOptions = {}): Promise<WanModularPipeline> {
-    await readPipelineIndex(pretrained_model_name_or_path, "WanPipeline", options);
-    return new WanModularPipeline(pretrained_model_name_or_path, options);
+    return new WanModularPipeline(pretrained_model_name_or_path, options).initialize();
   }
 
-  /** Diffusers' `load_components`: those `update_components` did not supply. `dtype` is WanPipeline's;
-   *  weights stream per call. */
-  override load_components({ dtype }: { dtype?: ComputeDtype } = {}): Promise<void> {
-    return this.load({ dtype });
+  /** Reuse the loaded pipeline unless the caller changes the denoiser precision. */
+  override async load_components({ dtype }: { dtype?: ComputeDtype } = {}): Promise<void> {
+    if (dtype && this.loaded && this.loaded.transformer.dtype !== (dtype === "bfloat16" ? "float16" : dtype)) {
+      await this.dispose();
+    }
+    await this.load(dtype === undefined ? undefined : { dtype });
   }
 
   /** Diffusers' `update_components`. Once loaded, only the scheduler and guider can be replaced. */

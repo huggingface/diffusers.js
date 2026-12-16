@@ -15,9 +15,9 @@ import {
   type Flux2VaeAttentionW, type Flux2VaeEncoderW, type Flux2VaeGraphWeights, type Flux2VaeResnetW,
 } from "./autoencoder_kl_flux2_graph.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
-import { checkedWeightDtype, withVaeSafeTensors } from "../../loaders/component-weights.ts";
+import { checkedWeightDtype, openVaeSafeTensors, withVaeSafeTensors } from "../../loaders/component-weights.ts";
 import type { AutoencoderKLFlux2, AutoencoderKLFlux2Config } from "./autoencoder_kl_flux2.ts";
-import { loadComponent, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
+import { loadComponent, plannedWeightNames, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
 import { computeDtype, type ComputeOptions } from "../../utils/device.ts";
 import { bf16ToF16Lookup, packedBf16 } from "../../loaders/bf16.ts";
 import {
@@ -300,6 +300,15 @@ export class AutoencoderKLFlux2Gpu {
     }
 
     return { weightSpecs, w, release: lookup.release };
+  }
+
+  /** Decoder-only pipelines can skip the encoder even in a shared checkpoint. */
+  static async prepare(device: GPUDevice, vae: Pick<AutoencoderKLFlux2, "config" | "source">, reads: ReadCounter,
+    options: Pick<FromBf16SafeTensorsOptions, "patchLayout" | "roundF32" | "encoder" | "computeDtype"> = {}) {
+    const file = await openVaeSafeTensors(vae.source, reads.signal, reads, header =>
+      plannedWeightNames(this.planWeights({ device, computeDtype: options.computeDtype }, vae.config, header, undefined, options),
+        header, options));
+    await file.close();
   }
 
   /** Load the VAE shared by pipelines that stream a single safetensors file. */

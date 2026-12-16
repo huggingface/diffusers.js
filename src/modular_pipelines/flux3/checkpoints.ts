@@ -8,7 +8,7 @@ export const checkpoints = {
       "flux-3-image-klein-BF16.gguf",
     ],
   },
-  // Supply a GGUF denoiser with `update_components({ transformer })` for the base checkpoints: the
+  // Supply a GGUF denoiser with `gguf_file` for the base checkpoints: the
   // ungated copy, which the GGUF repo uses, and Black Forest Labs' gated original (the same files),
   // which needs a `token`.
   "unsloth/flux-3-image-klein": { kind: "pipeline", pipeline: "Flux3DistilledModularPipeline" },

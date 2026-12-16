@@ -1,7 +1,6 @@
 // Qwen3 decoder shapes and on-demand BF16 token embeddings, shared by Qwen3 and Qwen3-VL.
 import { bf16BytesToFloat32Into } from "../../utils/dtypes/float.ts";
 import { drainAll } from "../../utils/io/drain.ts";
-import { checkedWeightDtype, readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 
 export interface Qwen3Config {
   readonly vocab_size: number;
@@ -65,23 +64,4 @@ export async function gatherQwen3Bf16Embeddings(
     bf16BytesToFloat32Into(bytes, out, i * dim);
   }
   return out;
-}
-
-/** Read only the BF16 embedding rows used by the prompts. */
-export function readQwen3TextEmbeddings(
-  files: ComponentWeightFiles,
-  c: Pick<Qwen3Config, "vocab_size" | "hidden_size">,
-  prompts: readonly Uint32Array[],
-  embedding = QWEN3_VL_TEXT_EMBEDDING,
-): Promise<Float32Array[]> {
-  const { vocab_size: vocab, hidden_size: dim } = c;
-  return readComponentWeights(files, "text_encoder", async (source) => {
-    checkedWeightDtype(source, embedding, [vocab, dim], ["BF16"]);
-    const rows: Float32Array[] = [];
-    for (const inputIds of prompts) {
-      rows.push(await gatherQwen3Bf16Embeddings(inputIds, vocab, dim,
-        (row) => source.tensorByteRange(embedding, row * dim * 2, (row + 1) * dim * 2)));
-    }
-    return rows;
-  });
 }

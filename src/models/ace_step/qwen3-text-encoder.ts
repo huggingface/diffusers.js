@@ -2,7 +2,7 @@
 // a final RMS norm, whose `last_hidden_state` conditions the denoiser. The lyrics only read its
 // embedding rows from the checkpoint. The layer weights stay in BF16.
 import { compileGraph, type KernelContext, type KernelGpuTensor } from "@huggingface/kernels";
-import { QWEN3_ATTENTION, qwen3LayerShapes, readQwen3TextEmbeddings, type Qwen3Config } from "../text_encoders/qwen3.ts";
+import { QWEN3_ATTENTION, qwen3LayerShapes, type Qwen3Config } from "../text_encoders/qwen3.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import { aceStepLayers, aceStepOps, qwen3Layer, rotaryTables } from "./ace-step-layers.ts";
@@ -14,7 +14,6 @@ export interface Qwen3TextConfig extends Qwen3Config {
   readonly use_sliding_window?: boolean;
 }
 
-const EMBEDDING = "embed_tokens.weight";
 
 /** The checked config; transformers 5 saves `rope_parameters` where earlier versions saved `rope_theta` and `rope_scaling`. */
 export function qwen3TextConfig(json: Qwen3TextConfig & { readonly rope_parameters?: { readonly rope_type?: string; readonly rope_theta: number } }): Qwen3TextConfig {
@@ -38,11 +37,6 @@ export function loadQwen3(context: KernelContext, files: ComponentWeightFiles, c
   const shapes = qwen3WeightShapes(c);
   return readComponentWeights(files, "text_encoder", (source) =>
     uploadWeights(context, source, shapes, { convert: (name) => shapes[name]!.length === 2 ? undefined : "float32" }));
-}
-
-/** The embedding rows of each id list, widened exactly from the BF16 table. */
-export function readQwen3Embeddings(files: ComponentWeightFiles, c: Qwen3TextConfig, ids: readonly Uint32Array[]): Promise<Float32Array[]> {
-  return readQwen3TextEmbeddings(files, c, ids, EMBEDDING);
 }
 
 /** `last_hidden_state` `[seq, hidden_size]` of one unpadded prompt, from its embedding rows. */

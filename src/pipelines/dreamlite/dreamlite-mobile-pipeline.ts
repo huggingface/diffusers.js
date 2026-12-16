@@ -7,8 +7,9 @@ import { RawImage } from "../../utils/raw-image.ts";
 import { loadComponents, readPipelineSnapshot } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
-import { readQwen3TextEmbeddings } from "../../models/text_encoders/qwen3.ts";
-import { encodeQwen3VLTextStreamed, Qwen3VLForConditionalGeneration } from "../../models/text_encoders/qwen3_vl.ts";
+import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
+import { QWEN3_VL_TEXT_EMBEDDING } from "../../models/text_encoders/qwen3.ts";
+import { encodeQwen3VLTextStreamed, loadQwen3VLLayers, Qwen3VLForConditionalGeneration } from "../../models/text_encoders/qwen3_vl.ts";
 import { AutoencoderTiny, AutoencoderTinyCoder } from "../../models/autoencoders/autoencoder-tiny.ts";
 import { SessionPool } from "../../utils/session-cache.ts";
 import {
@@ -81,8 +82,7 @@ export type DreamLiteMobileComponents = Pick<DreamLiteMobilePipeline, "unet" | "
  *   await images[0].save("corgi.png");
  *
  * The text encoder's states are its last layer's output before the final norm, as with
- * transformers 4.57.3, which the checkpoint pins. Each component's weights stream onto the GPU the
- * first time a call needs them and stay there; see `enable_model_cpu_offload`.
+ * transformers 4.57.3, which the checkpoint pins. Weights load in `from_pretrained` and stay resident; see `enable_model_cpu_offload`.
  */
 export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePipelineCallOptions], Promise<DreamLitePipelineOutput<RawImage[] | Float32Array>>, "text_encoder" | "unet" | "vae"> {
   readonly unet: DreamLiteUNetModel;
@@ -120,7 +120,7 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
 
   /**
    * Load a supported Hub repository or snapshot URL. Supplied components replace
-   * their counterparts in the snapshot. Weights stream during generation, when
+   * their counterparts in the snapshot. Weights load in `from_pretrained`, when
    * `progress_callback` reports loading progress and `signal` can cancel reads.
    */
   static async from_pretrained(pretrained_model_name_or_path: string, options: StreamedLoadOptions & Partial<DreamLiteMobileComponents> = {}): Promise<DreamLiteMobilePipeline> {
@@ -132,7 +132,15 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
       tokenizer: readTokenizer(),
       scheduler: options.scheduler ?? readSchedulerConfig().then(FlowMatchEulerDiscreteScheduler.from_config),
     }, options.signal);
-    return new DreamLiteMobilePipeline(components, options).attach();
+    const pipe = new DreamLiteMobilePipeline(components, options);
+    return pipe.attach(async () => {
+      const { source, config: { text_config } } = pipe.text_encoder;
+      await pipe.#text.preload(
+        reads => loadBf16Embeddings({ ...source, reads }, QWEN3_VL_TEXT_EMBEDDING, text_config),
+        (context, layers, reads) => loadQwen3VLLayers(context, { ...source, reads }, text_config, layers, text_config.num_hidden_layers));
+      await pipe.#unet.preload(pipe.unet.source);
+      await pipe.#vaeCoder.preload(pipe.vae.source);
+    });
   }
 
   /** The tiny autoencoder. Assigning another frees the current one's weights. */
@@ -155,7 +163,7 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
     const ids = (await this.tokenizer.encode(promptText(prompt))).ids.slice(0, maxSequenceLength + PROMPT_TEMPLATE_START);
     const inputIds = Uint32Array.from(ids), c = this.text_encoder.config.text_config;
     if (inputIds.length <= PROMPT_TEMPLATE_START) throw new Error("The prompt left no tokens after the template's");
-    const [embeddings] = await readQwen3TextEmbeddings({ ...this.text_encoder.source, signal: this.loadSignal }, c, [inputIds]);
+    const [embeddings] = await this.embeddings!([inputIds], this.loadSignal);
     return this.#text.run(async (context, layers, reads) => {
       const [states] = await encodeQwen3VLTextStreamed(context, { ...this.text_encoder.source, reads }, c,
         [{ inputIds, dropIndex: PROMPT_TEMPLATE_START, embeddings: embeddings! }], layers ? c.num_hidden_layers : TEXT_LAYERS_PER_GROUP,

@@ -6,6 +6,7 @@
  *  256-channel stages are taesd's `Block`, or in the `_tinier` checkpoints its `SuperBlock`; the
  *  loaded weights say which. */
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
+import { openPipelineSafe } from "../../loaders/component-weights.ts";
 import { getPipelineIo } from "../../pipelines/pipeline-runtime.ts";
 import { assertSourceDtype, sourceBytesToFloat32 } from "../../utils/dtypes/float.ts";
 import { ComponentBase, readJson, resolvePretrained, resolveSnapshot } from "../../loaders/hub.ts";
@@ -94,7 +95,7 @@ export class AutoencoderTiny extends ComponentBase<AutoencoderTinyConfig, { read
  *  PyTorch's PixelUnshuffle puts it after, so the first encoder convolution's input channels are
  *  reordered to match. */
 async function loadWeights(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter): Promise<Record<string, KernelGpuTensor>> {
-  const source = await getPipelineIo().openSafeTensorsResource(tiny.source.root, tiny.source.file, { reads });
+  const source = await openPipelineSafe(tiny.source.root, tiny.source.file, reads);
   const weights: Record<string, KernelGpuTensor> = {};
   try {
     await source.streamAll(({ bytes, tensors }) => {

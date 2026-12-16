@@ -9,6 +9,7 @@ import {
 import { readGGUFHeaderBytes } from "./read-header.ts";
 import { openByteSource } from "../io/byte-source-open.ts";
 import { withByteRangeCache, openWeightCache, type ByteRangeCache } from "../io/byte-range-cache.ts";
+import { prepareLocalWeights } from "../io/local-weights.ts";
 import { readCachedWeightRange, streamRangeChunks } from "../io/stream-range-chunks.ts";
 import { CountedRanges, type RangeEntry } from "../io/chunking.ts";
 import { closeSources } from "../io/drain.ts";
@@ -115,6 +116,11 @@ export class GGUFRangeReader implements GGUFTensorIndex {
     return new GGUFRangeReader(header, source);
   }
 
+  /** A separate plan, counter and signal for each pass. The owner keeps the source open. */
+  borrow(wrap: (source: ByteSource) => ByteSource): GGUFRangeReader {
+    return new GGUFRangeReader(this.header, { ...wrap(this.source), async close() {} });
+  }
+
   get metadata(): GGUFMetadata {
     return this.header.metadata;
   }
@@ -131,6 +137,19 @@ export class GGUFRangeReader implements GGUFTensorIndex {
     return this.header.info(name);
   }
 
+  #entries(names: readonly string[]): RangeEntry[] {
+    return names.map(name => {
+      const info = this.header.info(name);
+      const begin = this.header.dataStart + info.offset;
+      return { name, begin, end: begin + info.byteLength };
+    });
+  }
+
+  /** Prepare all required tensors before any passes over this reader. */
+  async prepareLocal(names: readonly string[], reads: ReadCounter): Promise<void> {
+    this.source = await prepareLocalWeights(this.source, this.header.dataStart, this.#entries(names), reads);
+  }
+
   /**
    * Declare all tensors the loader will read before the first pass. This lets multiple
    * passes share chunk boundaries, so later reads can reuse previously cached bytes.
@@ -139,11 +158,7 @@ export class GGUFRangeReader implements GGUFTensorIndex {
    * Pass no names to clear it. The plan has no effect without a retaining cache.
    */
   planReads(names: readonly string[] = []): void {
-    const entries = names.filter((name) => this.header.has(name)).map((name) => {
-      const info = this.header.info(name);
-      const begin = this.header.dataStart + info.offset;
-      return { name, begin, end: begin + info.byteLength };
-    });
+    const entries = this.#entries(names.filter(name => this.header.has(name)));
     this.plan = entries.length > 0 ? entries.sort((a, b) => a.begin - b.begin) : null;
     this.countedChunks = new CountedRanges();
   }

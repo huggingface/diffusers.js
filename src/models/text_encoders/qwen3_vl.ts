@@ -208,6 +208,15 @@ type StreamedTextResult<S> = S extends HiddenStateDestinations ? void : Float32A
 type LayerWeights = Record<string, KernelGpuTensor>;
 type LoadTextLayers = (first: number, end: number) => Promise<LayerWeights>;
 
+/** Populate exactly the layer groups the text graph reuses on each call. */
+export async function loadQwen3VLLayers(context: KernelContext, files: ComponentWeightFiles, c: Qwen3VLTextConfig,
+  resident: ResidentLayerGroups<KernelGpuTensor>, groupSize: number, depth = c.num_hidden_layers): Promise<void> {
+  await readComponentWeights(files, "text_encoder", async source => {
+    const { loadLayers } = resident.stream((first, end) => uploadWeights(context, source, qwen3VLDecoderShapes(c, first, end)));
+    for (let first = 0; first < depth; first += groupSize) await loadLayers(first, Math.min(depth, first + groupSize));
+  });
+}
+
 /** `encodeStreamed` over the snapshot's text encoder, its layers uploaded as packed BF16 words a
  *  group at a time; `resident` keeps each group on the device for the next call. */
 export function encodeQwen3VLTextStreamed<S extends HiddenStateSelection>(context: KernelContext, files: ComponentWeightFiles, c: Qwen3VLTextConfig,

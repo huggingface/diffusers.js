@@ -6,7 +6,7 @@
  * own relative position bias, a `[buckets, heads]` table gathered by bucket for each query-key pair. */
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { kernelGroup } from "../../kernels/pinned-kernel.ts";
-import { identityGgufMap, loadKernelGgufFile, readGgufEmbeddingRows, type GgufWeights } from "../../loaders/gguf-weights.ts";
+import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import { ggufProjections, projectionOps } from "../projections.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
 
@@ -54,26 +54,12 @@ export function umt5WeightShapes(c: UMT5Config): Record<string, readonly number[
 }
 
 /** Every layer's weights as GPU packs (dense F32 for the norms and bias tables). The embedding
- *  table stays in the file: a prompt reads its rows (readUmt5Embeddings). */
+ *  table stays packed in host memory. */
 export function loadUmt5Gguf(context: KernelContext, path: string, c: UMT5Config, reads?: ReadCounter): Promise<GgufWeights<KernelGpuTensor>> {
   return loadKernelGgufFile(context, path, source => {
     if (source.metadata["general.architecture"] !== "t5encoder") throw new Error("UMT5 text encoder GGUF must have t5encoder architecture");
     return identityGgufMap(source, umt5WeightShapes(c), "UMT5", { skip: new Set([UMT5_EMBEDDING]), checkWidenable: true });
   }, { reads });
-}
-
-/** The prompts' embedding rows, dequantized as read. The reader takes a prompt's rows one after
- *  another and its prompts at once, so each distinct token goes as a prompt of its own: a new
- *  prompt's rows are read together rather than a round trip apiece. */
-export async function readUmt5Embeddings(path: string, c: UMT5Config, prompts: readonly Uint32Array[], reads?: ReadCounter): Promise<Float32Array[]> {
-  const tokens = [...new Set(prompts.flatMap((ids) => [...ids]))];
-  const rows = await readGgufEmbeddingRows(path, UMT5_EMBEDDING, c.vocab_size, c.d_model, tokens.map((id) => Uint32Array.of(id)), reads);
-  const row = new Map(tokens.map((id, i) => [id, rows[i]!]));
-  return prompts.map((ids) => {
-    const out = new Float32Array(ids.length * c.d_model);
-    ids.forEach((id, i) => out.set(row.get(id)!, i * c.d_model));
-    return out;
-  });
 }
 
 /** transformers' `_relative_position_bucket` for an encoder, of `key - query` for each pair,

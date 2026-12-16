@@ -6,6 +6,8 @@ import { WeightStream, type TensorByteSource, type WeightSource, type WeightStre
 
 export interface WeightOptions extends WeightStreamOptions {
   safeTensors: WeightSource & Pick<TensorByteSource, "has" | "info">;
+  /** Check buffer limits against the actual plan before starting uploads or compiling kernels. */
+  checkPlan?: (weights: readonly Weight[], header: WeightOptions["safeTensors"]) => void;
 }
 
 interface Allocation {
@@ -50,6 +52,32 @@ function f32BytesToBf16Bytes(bytes: Uint8Array): Uint8Array {
   return new Uint8Array(out.buffer);
 }
 
+function checkedInputs(weight: Weight, safeTensors: WeightOptions["safeTensors"], roundF32?: boolean) {
+  const names = "names" in weight ? weight.names : [weight.name];
+  const missing = names.filter(name => !safeTensors.has(name));
+  if (missing.length) throw new Error(`Missing required ${missing.length === 1 ? "tensor" : "tensors"}: ${missing.join(", ")}`);
+
+  const { sourceDtype } = weight;
+  const convert = !sourceDtype ? [] : names.filter(name => {
+    const { dtype } = safeTensors.info(name);
+    if (dtype === sourceDtype) return false;
+    if (roundF32 && dtype === "F32") return true;
+    throw new Error(`${name} has dtype ${dtype}; expected ${sourceDtype}`);
+  });
+  return { names, convert };
+}
+
+/** Select just the tensors the device's plan consumes, before allocating GPU resources. */
+export function plannedWeightNames(plan: { weightSpecs: Weight[]; release(): void },
+  source: WeightOptions["safeTensors"], { roundF32, checkPlan }: Pick<WeightOptions, "checkPlan"> & { roundF32?: boolean } = {}): string[] {
+  try {
+    checkPlan?.(plan.weightSpecs, source);
+    return plan.weightSpecs.flatMap(weight => checkedInputs(weight, source, roundF32).names);
+  } finally {
+    plan.release();
+  }
+}
+
 /** The caller owns the source. Validate the entire plan before streaming any bytes. */
 export async function loadWeights(
   weights: readonly Weight[],
@@ -57,17 +85,8 @@ export async function loadWeights(
 ): Promise<void> {
   const stream = new WeightStream();
   for (const weight of weights) {
-    const names = "names" in weight ? weight.names : [weight.name];
-    const missing = names.filter(name => !safeTensors.has(name));
-    if (missing.length) throw new Error(`Missing required ${missing.length === 1 ? "tensor" : "tensors"}: ${missing.join(", ")}`);
-
-    const { progressLabel, sourceDtype } = weight;
-    const convert = !sourceDtype ? [] : names.filter(name => {
-      const { dtype } = safeTensors.info(name);
-      if (dtype === sourceDtype) return false;
-      if (roundF32 && dtype === "F32") return true;
-      throw new Error(`${name} has dtype ${dtype}; expected ${sourceDtype}`);
-    });
+    const { names, convert } = checkedInputs(weight, safeTensors, roundF32);
+    const { progressLabel } = weight;
     if ("directDestination" in weight) {
       const { name, upload, assign, directDestination } = weight;
       if (convert.length) {
@@ -99,6 +118,7 @@ export async function loadComponent<P extends { weightSpecs: Weight[]; release()
   try {
     const weights = plan();
     try {
+      options.checkPlan?.(weights.weightSpecs, options.safeTensors);
       const [upload, ops] = await Promise.allSettled([
         loadWeights(weights.weightSpecs, options), Promise.resolve().then(() => kernels(weights)),
       ]);

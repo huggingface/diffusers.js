@@ -17,6 +17,8 @@ export interface ByteRangeCache {
   readonly acceptsEphemeralBytes?: true;
   /** Cached bytes for [begin, end) of `key`, or null on a miss. */
   get(key: string, begin: number, end: number): Promise<Uint8Array | null>;
+  /** Stream a cached range into an upload buffer without decoding an entire Blob. */
+  getInto?(key: string, begin: number, end: number, destination: Uint8Array, signal?: AbortSignal): Promise<boolean>;
   /** Store the bytes for [begin, end) of `key`. */
   put(key: string, begin: number, end: number, bytes: Uint8Array): Promise<unknown>;
   /** The per-file metadata blob (a parsed header descriptor), or null. The caller casts to its format's shape. */
@@ -42,6 +44,7 @@ export function withByteRangeCache(
     writeTensorAcceptsEphemeralBytes:
       cache.acceptsEphemeralBytes === true ? true : undefined,
     retainsWrittenTensors: true,
+    readTensorInto: !force && cache.getInto ? cache.getInto.bind(cache, cacheKey) : undefined,
     async readTensor(begin: number, end: number): Promise<Uint8Array | null> {
       if (force) return null;
       try {
@@ -51,13 +54,15 @@ export function withByteRangeCache(
         return null;
       }
     },
-    async writeTensor(begin: number, end: number, bytes: Uint8Array): Promise<void> {
+    async writeTensor(begin: number, end: number, bytes: Uint8Array): Promise<boolean> {
       try {
         // Store a tight copy (the slice may be a view into a larger coalesced chunk buffer).
         const copy = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : new Uint8Array(bytes);
         await cache.put(cacheKey, begin, end, copy);
+        return true;
       } catch (error) {
         if (typeof console !== "undefined") console.warn(`byte-range cache write failed: ${errorMessage(error)}`);
+        return false;
       }
     },
   };
@@ -117,7 +122,7 @@ export function defaultByteRangeCache(dbName: string): ByteRangeCache | null {
   if (typeof indexedDB === "undefined") return null;
   // Per-key sorted [begin, end) list of stored chunk ranges (built on first sub-range miss).
   const rangeIndex = new Map<string, Promise<Array<[number, number]>>>();
-  let lastChunk: { key: string; begin: number; end: number; bytes: Uint8Array } | null = null;
+  let lastChunk: { key: string; begin: number; end: number; bytes: Promise<Uint8Array | null> } | null = null;
   let storeArrayBuffers = false;
   // Skip unreadable blobs until a successful write replaces them.
   const undecodable = new Set<string>();
@@ -156,26 +161,60 @@ export function defaultByteRangeCache(dbName: string): ByteRangeCache | null {
   return {
     // Blob construction and IndexedDB's structured clone snapshot the supplied bytes.
     acceptsEphemeralBytes: true,
+    async getInto(key, begin, end, destination, signal) {
+      if (destination.length !== end - begin) throw new RangeError("Wrong destination length");
+      const db = await openIdb(dbName);
+      const range = findContainingRange(await rangesFor(db, key), begin, end);
+      if (!range) return false;
+      const [start, stop] = range;
+      const store = db.transaction(DB_STORE_NAME, "readonly").objectStore(DB_STORE_NAME);
+      const stored: Blob | ArrayBuffer | undefined = await idbRequest(store.get([key, start, stop]));
+      signal?.throwIfAborted();
+      if (!stored) return false;
+      if (stored instanceof ArrayBuffer) {
+        destination.set(new Uint8Array(stored, begin - start, end - begin));
+        return true;
+      }
+      let offset = 0;
+      await stored.slice(begin - start, end - start).stream().pipeTo(new WritableStream<Uint8Array>({
+        write(bytes) {
+          destination.set(bytes, offset);
+          offset += bytes.length;
+        },
+      }), { signal });
+      if (offset !== destination.length) throw new Error(`Short cached read for ${key} [${begin}, ${end})`);
+      return true;
+    },
     async get(key, begin, end) {
       const db = await openIdb(dbName);
       const exact = await readExact(db, key, begin, end);
       if (exact) return exact;
-      if (lastChunk && lastChunk.key === key && lastChunk.begin <= begin && end <= lastChunk.end) {
-        return lastChunk.bytes.subarray(begin - lastChunk.begin, end - lastChunk.begin);
-      }
       const containing = findContainingRange(await rangesFor(db, key), begin, end);
       if (!containing) return null;
-      const chunk = await readExact(db, key, containing[0], containing[1]).catch(() => null);
-      if (!chunk) return null;
-      lastChunk = { key, begin: containing[0], end: containing[1], bytes: chunk };
-      return chunk.subarray(begin - containing[0], end - containing[0]);
+      const [start, stop] = containing;
+      // Publish the pending read before awaiting it. Sibling tensor probes often
+      // arrive together and would otherwise each decode the entire stored chunk.
+      if (lastChunk?.key !== key || lastChunk.begin !== start || lastChunk.end !== stop) {
+        lastChunk = { key, begin: start, end: stop, bytes: readExact(db, key, start, stop).catch(() => null) };
+      }
+      const pending = lastChunk;
+      const bytes = await pending.bytes;
+      if (!bytes && lastChunk === pending) lastChunk = null;
+      return bytes?.subarray(begin - start, end - start) ?? null;
     },
     async put(key, begin, end, bytes) {
       const db = await openIdb(dbName);
       const buffer = toArrayBuffer(bytes);
       const id = `${key}:${begin}:${end}`;
       const store = async (value: Blob | ArrayBuffer): Promise<void> => {
-        await idbRequest(db.transaction(DB_STORE_NAME, "readwrite").objectStore(DB_STORE_NAME).put(value, [key, begin, end]));
+        // A successful put can still be rolled back at commit (for example by quota limits).
+        const tx = db.transaction(DB_STORE_NAME, "readwrite");
+        const request = tx.objectStore(DB_STORE_NAME).put(value, [key, begin, end]);
+        await new Promise<void>((resolve, reject) => {
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error ?? request.error);
+          request.onerror = () => reject(request.error);
+        });
         rangeIndex.delete(key); // rebuilt lazily on the next sub-range lookup
         if (lastChunk?.key === key && lastChunk.begin === begin && lastChunk.end === end) lastChunk = null;
         undecodable.delete(id);

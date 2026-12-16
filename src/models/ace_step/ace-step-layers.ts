@@ -30,7 +30,7 @@ export interface AceStepAttentionConfig {
 /** A BF16 tensor of the given shape, widened to f32 on the host. */
 export async function readBf16AsFloat32(source: ShardedSafeTensors, name: string, shape: readonly number[]): Promise<Float32Array> {
   checkedWeightDtype(source, name, shape, ["BF16"]);
-  return sourceBytesToFloat32("BF16", await source.tensorByteRange(name, 0, source.byteLength(name)));
+  return sourceBytesToFloat32("BF16", await source.tensorBytes(name));
 }
 
 /** The rotary tables `[seq, headDim / 2]` for positions `0..seq-1`, rounded as torch computes them in

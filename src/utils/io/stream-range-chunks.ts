@@ -9,8 +9,7 @@ import {
 } from "./direct-byte-destination.ts";
 import { drainAll } from "./drain.ts";
 
-const DEFAULT_CHUNK_MAX_BYTES = 24 << 20;
-const DEFAULT_CHUNK_MAX_GAP = 1 << 20;
+export const DEFAULT_CHUNK_LIMITS = { maxBytes: 24 << 20, maxGap: 1 << 20 } as const;
 const DEFAULT_BYTE_BUDGET = 96 << 20;
 const DEFAULT_CONCURRENCY = 32;
 
@@ -74,8 +73,8 @@ export async function streamRangeChunks(
   onChunk: (chunk: StreamedRangeChunk) => unknown | Promise<unknown>,
   {
     concurrency = DEFAULT_CONCURRENCY,
-    chunkMaxBytes = DEFAULT_CHUNK_MAX_BYTES,
-    chunkMaxGap = DEFAULT_CHUNK_MAX_GAP,
+    chunkMaxBytes = DEFAULT_CHUNK_LIMITS.maxBytes,
+    chunkMaxGap = DEFAULT_CHUNK_LIMITS.maxGap,
     byteBudget = DEFAULT_BYTE_BUDGET,
     signal,
     onProgress,
@@ -95,7 +94,7 @@ export async function streamRangeChunks(
     && directDestinations?.size
     ? directDestinations
     : undefined;
-  const packOptions = { maxBytes: chunkMaxBytes, maxGap: chunkMaxGap };
+  const packOptions = { maxBytes: chunkMaxBytes, maxGap: source.url.startsWith("cache:") ? 0 : chunkMaxGap };
   // A read plan only helps when the filler it pulls in is retained for the passes that want it.
   const plan = coalesceAgainst?.length && source.retainsWrittenTensors ? coalesceAgainst : undefined;
   const chunks = plan
@@ -104,8 +103,7 @@ export async function streamRangeChunks(
   const totalBytes = chunks.reduce((s, c) => s + (c.end - c.begin), 0);
   let loaded = 0;
 
-  const processChunk = async (idx: number) => {
-    const { begin, end, tensors } = chunks[idx];
+  const processChunk = async ({ begin, end, tensors }: PackedRangeChunk) => {
     const chunkSize = end - begin;
     const counted = countedChunks?.read(begin, end, onByteProgress);
     let reported = 0;
@@ -197,6 +195,14 @@ export async function streamRangeChunks(
     finishChunk(allCached);
   };
 
+  await runChunks(chunks, processChunk, signal, concurrency, byteBudget);
+}
+
+/** Both uploads and cache preparation share the same byte budget and failure handling. */
+export async function runChunks<T extends { begin: number; end: number }>(
+  chunks: readonly T[], processChunk: (chunk: T) => Promise<void>, signal?: AbortSignal,
+  concurrency = DEFAULT_CONCURRENCY, byteBudget = DEFAULT_BYTE_BUDGET,
+): Promise<void> {
   // Admit an oversized tensor alone. On abort or failure stop admission immediately,
   // then drain all outstanding reads and uploads before releasing the caller's resources.
   await new Promise<void>((resolve, reject) => {
@@ -219,7 +225,7 @@ export async function streamRangeChunks(
           bytes -= size;
           pump();
         };
-        processChunk(next++).then(finish, (error) => {
+        processChunk(chunks[next++]).then(finish, (error) => {
           failure ??= { error };
           finish();
         });

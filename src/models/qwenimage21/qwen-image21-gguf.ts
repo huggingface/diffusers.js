@@ -8,7 +8,7 @@ import type { GGUFTensorIndex } from "../../utils/gguf/reader.ts";
 import type { QwenImage21TransformerConfig } from "./qwen-image21-transformer-config.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
 import {
-  checkGgufEntry, loadKernelGgufFile, readGgufEmbeddingRows, type GgufWeightMap, type GgufWeights,
+  checkGgufEntry, loadKernelGgufFile, type GgufWeightMap, type GgufWeights,
 } from "../../loaders/gguf-weights.ts";
 
 type Component = "transformer" | "text_encoder";
@@ -80,7 +80,7 @@ export function validateQwenImage21Gguf(source: GGUFTensorIndex, component: Comp
 }
 
 /** Loads source blocks into compact GPU packs; only scalar weights stay dense. The text encoder's
- *  embedding table stays in the file: a prompt reads its rows (readQwenImage21GgufEmbeddings). */
+ *  embedding table stays packed in host memory. */
 export function loadQwenKernelGguf(context: KernelContext, path: string, component: Component,
   config: Qwen3VLTextConfig | QwenImage21TransformerConfig, reads?: ReadCounter): Promise<GgufWeights<KernelGpuTensor>> {
   return loadKernelGgufFile(context, path, source => {
@@ -94,11 +94,4 @@ export function loadQwenKernelGguf(context: KernelContext, path: string, compone
     mapped.delete(sourceName(component, QWEN3_VL_TEXT_EMBEDDING));
     return mapped;
   }, { reads });
-}
-
-/** The prompts' embedding rows from a text GGUF, each row dequantized as read: a prompt reads a
- *  few dozen rows of any GGML type, so the table never goes to the device. */
-export function readQwenImage21GgufEmbeddings(path: string, c: Qwen3VLTextConfig,
-  prompts: readonly Uint32Array[], reads?: ReadCounter): Promise<Float32Array[]> {
-  return readGgufEmbeddingRows(path, sourceName("text_encoder", QWEN3_VL_TEXT_EMBEDDING), c.vocab_size, c.hidden_size, prompts, reads);
 }

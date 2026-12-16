@@ -1,4 +1,8 @@
-import type { ResourceReadOptions } from "../../utils/model-io/resource-root-io.ts";
+import { ComponentCheckpoints, pipelineReads, type DeviceMap } from "../../loaders/checkpoints.ts";
+import { ResidentWeights } from "../../loaders/resident-weights.ts";
+import { plannedWeightNames, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
+import type { Flux2Component } from "../../pipelines/flux2/flux2-klein-pipeline.ts";
+import type { ResourceReadOptions, ResourceRoot, ResourceRootIo } from "../../utils/model-io/resource-root-io.ts";
 import type { SafeTensorsOpenOptions } from "../../utils/safetensors/lazy-open.ts";
 import type { Flux2Components } from "./flux2-components.ts";
 import type { LoadProgressEvent } from "../../pipelines/progress.ts";
@@ -9,6 +13,7 @@ export const FLUX2_CACHE_NAME = "bonsai-image-v1";
 // The safetensors open options, since all three components load from safetensors; `onProgress`
 // reports pipeline-shaped progress rather than per-file bytes.
 export interface PipelineLoadGpuOptions extends Omit<SafeTensorsOpenOptions, "onProgress" | "fetch" | "cacheStorage" | "cacheName" | "signal"> {
+  device_map?: DeviceMap;
   onProgress?: ((event: LoadProgressEvent) => void) | null;
   fetch?: ResourceReadOptions["fetch"] | null;
   cacheStorage?: CacheStorage | null;
@@ -32,4 +37,76 @@ export function pipelineIoOptions(options: Pick<PipelineLoadGpuOptions,
   if (options.cache !== undefined) ioOptions.cache = options.cache;
   if (options.signal) ioOptions.signal = options.signal;
   return ioOptions;
+}
+
+type StageOptions = {
+  io: ResourceRootIo;
+  ioOptions: SafeTensorsOpenOptions;
+  cpu: boolean;
+  signal: AbortSignal;
+  report(event: LoadProgressEvent): void;
+  checkPlan: NonNullable<WeightOptions["checkPlan"]>;
+};
+
+export type Flux2Stage<T extends { destroy(): void }> = ReturnType<typeof flux2Stage<T>>;
+
+/** Each Bonsai component owns its GPU context. Only the pipeline owns the checkpoint,
+ * so offloading leaves the header, local weights and prompt states available. */
+export function flux2Stage<T extends { destroy(): void }>(
+  { io, ioOptions, cpu, signal, report, checkPlan }: StageOptions,
+  component: Flux2Component, root: ResourceRoot, rel: string,
+  plan: (header: WeightOptions["safeTensors"]) => { weightSpecs: Weight[]; release(): void },
+  load: (options: WeightOptions) => Promise<T>,
+) {
+  const files = new ComponentCheckpoints(cpu);
+  let current: T | null = null;
+  const weights = new ResidentWeights<T>(value => {
+    current = null;
+    value.destroy();
+  });
+
+  function open(stop: AbortSignal) {
+    stop.throwIfAborted();
+    report({ component, phase: "open" });
+    const reads = pipelineReads(files, stop, progress => report({ phase: "download", component, ...progress }));
+    return files.safe(rel, () => io.openSafeTensorsResource(root, rel, ioOptions), reads,
+      header => plannedWeightNames(plan(header), header, { checkPlan }));
+  }
+
+  function use(callSignal?: AbortSignal) {
+    return weights.use(async () => {
+      const stop = callSignal ? AbortSignal.any([signal, callSignal]) : signal;
+      const safeTensors = await open(stop);
+      try {
+        current = await load({ safeTensors, signal: stop, checkPlan: files.sealed ? undefined : checkPlan,
+          onProgress(event) {
+            if (event.phase === "loaded") report({ phase: "loaded", component, wallMs: event.wallMs, hostMs: event.hostMs });
+            else if (event.phase === "tensor") report({ phase: "download", component, processed: event.processed, total: event.total, name: event.name });
+          },
+        });
+        return current;
+      } finally {
+        await safeTensors.close();
+      }
+    });
+  }
+
+  return {
+    name: component, use,
+    get current() { return current; },
+    async preload() {
+      if (cpu) {
+        const header = await open(signal);
+        await header.close();
+        report({ component, phase: "loaded" });
+      } else await use();
+      files.seal();
+    },
+    requireLocal: () => files.requireLocal(component),
+    release: () => weights.release(),
+    async close() {
+      try { await weights.release(); }
+      finally { await files.close(); }
+    },
+  };
 }

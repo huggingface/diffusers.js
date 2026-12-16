@@ -192,11 +192,10 @@ export interface GpuResidency {
 /**
  * Not in Diffusers: what `from_pretrained`'s `progress_callback` receives. A component's weights
  * report `"open"` as they start streaming, `"download"` as their bytes arrive, and `"loaded"` once
- * resident; Flux2 Klein also reports `"init"`, tensor counts (`"download"` with `processed`), and
- * the time its setup steps take (`"support-check"` and `"tokenizer"`, with `wallMs`). No pipeline
- * waits for its weights in `from_pretrained`: Flux2 Klein's start streaming there and go on while
- * the first call runs, and every pipeline but Flux2 Klein streams each component's weights during
- * a call, so the callback goes on being called after `from_pretrained` resolves.
+ * available at the requested placement. Flux2 Klein also reports `"init"`, tensor counts (`"download"` with `processed`), and
+ * the time its setup steps take (`"support-check"` and `"tokenizer"`, with `wallMs`). All pipelines
+ * load their weights before `from_pretrained` resolves. Offloaded or replaced components
+ * can report progress again during generation.
  */
 export interface LoadProgressEvent {
   phase: "init" | "open" | "download" | "loaded" | "support-check" | "tokenizer";
@@ -258,6 +257,20 @@ export type PipelineDevice = typeof globalThis extends { readonly GPUDevice: { r
 type PipelineFetch = typeof globalThis extends { readonly fetch: (url: string, init?: infer Init) => Promise<infer Res> }
   ? (url: string, init?: Init) => Promise<Res>
   : (url: string, init?: object) => Promise<object>;
+
+/** Shared by the standard and modular pipeline factories. */
+interface PipelineLoadOptions {
+  revision?: string;
+  /** An existing WebGPU device. The caller retains ownership. */
+  device?: PipelineDevice;
+  /** Defaults to "webgpu". "cpu" prepares the weights locally and uploads each component on first use.
+   *  Both placements wait for all selected weights and run inference on WebGPU. */
+  device_map?: "webgpu" | "cpu";
+  /** Reports component progress. Await from_pretrained for readiness. */
+  progress_callback?: (event: LoadProgressEvent) => void;
+  /** Cancels loading and subsequent weight streams for the lifetime of this pipeline. */
+  signal?: AbortSignal;
+}
 
 /** A tensor that stays on a pipeline's GPU device, such as `encode_prompt`'s hidden states. It
  *  belongs to the device rather than the pipeline, so on a `device` you passed it outlives the
@@ -471,11 +484,8 @@ export declare class QwenImage21Pipeline {
   static checkAvailability(pretrained_model_name_or_path: string, options?: { revision?: string; gguf_file?: string }): Promise<{ ok: boolean; reason?: string }>;
   /** A supported repo id, or a Diffusers snapshot URL. A GGUF repo id loads its denoiser from
    *  `gguf_file`, its text encoder's language model from a Qwen3-VL-8B GGUF
-   *  (`text_encoder_gguf_file`), and every other component from its base snapshot. Weights stream
-   *  during each call, so `progress_callback` reports there, and `signal` stops the pipeline
-   *  before each component it would stream next. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: {
-    revision?: string;
+   *  (`text_encoder_gguf_file`), and every other component from its base snapshot. All required weights load before this promise resolves. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: PipelineLoadOptions & {
     /** Not in Diffusers: for a GGUF repo id, a file name from its allowed list in `SUPPORTED_MODELS` (default: the first). */
     gguf_file?: string;
     /** Not in Diffusers: for a GGUF repo id, which file of its `text_encoder_gguf` repos to read
@@ -486,12 +496,6 @@ export declare class QwenImage21Pipeline {
     vae?: AutoencoderKLQwenImage21 | AutoencoderTiny;
     processor?: Qwen3VLProcessor;
     scheduler?: FlowMatchEulerDiscreteScheduler;
-    /** Not in Diffusers, and rarely needed: the device to run on instead of one made for this pipeline. See `PipelineDevice`. */
-    device?: PipelineDevice;
-    /** Not in Diffusers. */
-    progress_callback?: (event: LoadProgressEvent) => void;
-    /** Not in Diffusers: stays active for the pipeline's lifetime, so aborting it later stops subsequent weight streams (including `load_lora_weights`). */
-    signal?: AbortSignal;
   }): Promise<QwenImage21Pipeline>;
   /** Diffusers' `load_lora_weights`: `path` is a supported LoRA repo id (`SUPPORTED_MODELS`, its
    *  first file by default), a `.safetensors` file URL, or a snapshot URL holding `weight_name`
@@ -588,11 +592,11 @@ export interface Flux2KleinPipelineCallOptions {
   prompt_embeds?: DeviceTensor;
   /** `"latent"` returns Diffusers' VAE latents: denormalized and unpatchified, `[32, height / 8, width / 8]`. */
   output_type?: "pil" | "latent";
-  /** Runs after every denoising step with the packed `[(height / 16) * (width / 16), 128]` latents, as in
-   *  Diffusers; returning `{ latents }` replaces them. */
+  /** Runs after submitting each step (zero-based). Request "latents" to wait for and read the
+   *  packed `[(height / 16) * (width / 16), 128]` latents. Returning `{ latents }` replaces them.
+   *  Use the "denoise" events from progress_callback to count completed GPU steps (one-based). */
   callback_on_step_end?: StepEndCallback<Flux2KleinPipeline>;
-  /** Unlike Diffusers, whose default is `["latents"]`, the default is `[]`: the latents reach
-   *  `callback_on_step_end` only when this names them, and are then read back from the GPU after each step. */
+  /** Defaults to `[]` to avoid a GPU readback on each step. Diffusers defaults to `["latents"]`. */
   callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
   max_sequence_length?: 512;
   progress_callback?: PipelineProgressCallback;
@@ -617,6 +621,9 @@ export interface Flux2KleinPipeline {
 /** Diffusers' `Flux2KleinPipeline`, for the Bonsai image checkpoints (text-to-image only; no LoRA). */
 export declare class Flux2KleinPipeline {
   private constructor();
+  /** Release each component after use. Set device_map to "cpu" to avoid the initial GPU peak. */
+  enable_model_cpu_offload(): void;
+  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   readonly transformer: Flux2Transformer2DModel | null;
   readonly text_encoder: Qwen3ForCausalLM | null;
   /** Null when loaded with `text_encoder: null` and given no tokenizer. */
@@ -632,8 +639,8 @@ export declare class Flux2KleinPipeline {
     fetch?: PipelineFetch;
   }): Promise<{ ok: boolean; reason?: string }>;
   /**
-   * Resolves once the checkpoint is known to fit the GPU, with its weights still streaming: a call
-   * waits for each component as it reaches it, and a component that fails to load rejects that call.
+   * Resolves once each planned buffer passes the device limits and all selected weights have loaded.
+   * A component load failure rejects `from_pretrained`.
    *
    * Components passed in replace the snapshot's. As in Diffusers, one passed as `null` is not loaded:
    * `{ transformer: null, vae: null }` loads the text encoder alone, for `encode_prompt`, and
@@ -641,8 +648,7 @@ export declare class Flux2KleinPipeline {
    * halves in turn on one `device`, disposing of the first before the second, holds the larger half
    * at most instead of both.
    */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: {
-    revision?: string;
+  static from_pretrained(pretrained_model_name_or_path: string, options?: PipelineLoadOptions & {
     transformer?: Flux2Transformer2DModel | null;
     text_encoder?: Qwen3ForCausalLM | null;
     tokenizer?: Qwen2Tokenizer;
@@ -651,12 +657,6 @@ export declare class Flux2KleinPipeline {
     /** Not in Diffusers: the `fetch` every file of the checkpoint is read with, e.g. one that
      *  serves files already on the device. */
     fetch?: PipelineFetch;
-    /** Not in Diffusers, and rarely needed: the device to run on instead of one made for this pipeline. See `PipelineDevice`. */
-    device?: PipelineDevice;
-    /** Not in Diffusers. */
-    progress_callback?: (event: LoadProgressEvent) => void;
-    /** Not in Diffusers. */
-    signal?: AbortSignal;
   }): Promise<Flux2KleinPipeline>;
   /** The prompt's text-encoder states as `{ prompt_embeds }` (Diffusers returns a tuple and takes
    *  additional arguments), to pass back as `prompt_embeds`; does not take a `signal`. On a pipeline
@@ -722,28 +722,22 @@ export declare class Flux3DistilledModularPipeline {
   /** Not in Diffusers: whether this device can try the checkpoint (a supported repo id and a WebGPU
    *  device), without reading weights; output-size limits surface during the call. Never throws. */
   static checkAvailability(pretrained_model_name_or_path: string, options?: { revision?: string; gguf_file?: string }): Promise<{ ok: boolean; reason?: string }>;
-  static from_pretrained(pretrained_model_name_or_path: string, options?: {
-    revision?: string;
+  static from_pretrained(pretrained_model_name_or_path: string, options?: PipelineLoadOptions & {
+    transformer?: Flux3Transformer2DModel; text_encoder?: Qwen3VLForConditionalGeneration;
+    tokenizer?: Qwen3VLProcessor; vae?: AutoencoderKLFlux2; scheduler?: FlowMatchEulerDiscreteScheduler;
     /** For Black Forest Labs' gated `black-forest-labs/flux-3-image-klein`: a Hugging Face access
      *  token that can read it, sent to the Hub and nowhere else. `unsloth/flux-3-image-klein` holds
      *  the same files ungated. */
     token?: string;
-    /** Not in Diffusers: for a GGUF repo id, a file name from its allowed list in `SUPPORTED_MODELS` (default: the first). */
+    /** Not in Diffusers: for a GGUF repo, an allowed file name (default: the first). For a base snapshot, supply the denoiser GGUF path. */
     gguf_file?: string;
-    /** Not in Diffusers, and rarely needed: the device to run on instead of one made for this pipeline. See `PipelineDevice`. */
-    device?: PipelineDevice;
-    /** Not in Diffusers: weights stream during each call, so it reports there. */
-    progress_callback?: (event: LoadProgressEvent) => void;
-    /** Not in Diffusers: stays active for the pipeline's lifetime, stopping subsequent weight streams when aborted. */
-    signal?: AbortSignal;
   }): Promise<Flux3DistilledModularPipeline>;
-  /** Read the components `update_components` did not supply; required before the first call unless
-   *  every component was supplied via `update_components`. */
+  /** Reuse loaded components and load any missing ones. */
   load_components(): Promise<void>;
   /** The text encoder must stream from a snapshot: one loaded with `gguf_file` is refused. */
   update_components(components: { transformer?: Flux3Transformer2DModel; text_encoder?: Qwen3VLForConditionalGeneration;
     tokenizer?: Qwen3VLProcessor; vae?: AutoencoderKLFlux2; scheduler?: FlowMatchEulerDiscreteScheduler }): void;
-  /** Each component is null (Diffusers' None) until `load_components` or `update_components` supplies it. */
+  /** Components are populated by `from_pretrained`. */
   readonly transformer: Flux3Transformer2DModel | null;
   readonly text_encoder: Qwen3VLForConditionalGeneration | null;
   readonly tokenizer: Qwen3VLProcessor | null;
@@ -824,24 +818,19 @@ export declare class KandinskyImageSRModularPipeline {
   private constructor();
   /** Not in Diffusers: whether this device can try the checkpoint (a supported repo id and a WebGPU device), without reading weights. Never throws. */
   static checkAvailability(pretrained_model_name_or_path: string, options?: { revision?: string; gguf_file?: string }): Promise<{ ok: boolean; reason?: string }>;
-  /** As in Diffusers, nothing heavy loads until `load_components`. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: {
-    revision?: string;
+  /** Waits for both components at the requested placement. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: PipelineLoadOptions & {
+    transformer?: KandinskyImageSRTransformer3DModel; vae?: AutoencoderKL; scheduler?: FlowMatchEulerDiscreteScheduler;
+    /** Autoencoder precision. Both half types compute in float16 on WebGPU. Defaults to float32. */
+    dtype?: ComputeDtype;
     /** Not in Diffusers: for a GGUF repo id, a file name from its allowed list in `SUPPORTED_MODELS` (default: the first). */
     gguf_file?: string;
-    /** Not in Diffusers, and rarely needed: the device to run on instead of one made for this pipeline. See `PipelineDevice`. */
-    device?: PipelineDevice;
-    /** Not in Diffusers: weights load during the first call, so it reports there. */
-    progress_callback?: (event: LoadProgressEvent) => void;
-    /** Not in Diffusers: stays active for the pipeline's lifetime, stopping subsequent weight streams when aborted. */
-    signal?: AbortSignal;
   }): Promise<KandinskyImageSRModularPipeline>;
-  /** The `names` components (default all) that `update_components` has not supplied; required before
-   *  the first call unless every component was supplied via `update_components`. */
+  /** Reuse loaded components and load any missing ones. */
   load_components(options?: { names?: readonly ("transformer" | "vae" | "scheduler")[]; dtype?: ComputeDtype }): Promise<void>;
   /** Replace any component; a replaced one's resident weights are freed. */
   update_components(components: { transformer?: KandinskyImageSRTransformer3DModel; vae?: AutoencoderKL; scheduler?: FlowMatchEulerDiscreteScheduler }): void;
-  /** Each component is null (Diffusers' None) until `load_components` or `update_components` supplies it. */
+  /** Components are populated by `from_pretrained`. */
   readonly transformer: KandinskyImageSRTransformer3DModel | null;
   readonly vae: AutoencoderKL | null;
   readonly scheduler: FlowMatchEulerDiscreteScheduler | null;
@@ -849,7 +838,7 @@ export declare class KandinskyImageSRModularPipeline {
   /** The output tile side in pixels. */
   readonly tile_size: number;
   /** Not in Diffusers' modular pipelines (which offload through a ComponentsManager): free each
-   *  component's weights after its stage and stream them again on the next call, except those in
+   *  component's GPU weights after its stage and stream them from local storage on next use, except those in
    *  `_exclude_from_cpu_offload`. One-way: cannot be disabled once enabled. */
   enable_model_cpu_offload(): void;
   /** Not in Diffusers' modular pipelines: components `enable_model_cpu_offload` keeps on the GPU. */
@@ -962,13 +951,10 @@ export declare class WanPipeline {
   /** A supported repo id, or a Diffusers snapshot URL. A repo id loads the denoiser pinned in
    *  `SUPPORTED_MODELS` (`transformer.revision`, its half-size `fp16` variant) and the text encoder
    *  from a UMT5 GGUF (`text_encoder_gguf_file`); a snapshot URL loads its own denoiser (`variant`
-   *  selecting the file) and needs `text_encoder` passed in. Weights stream during each call, so
-   *  `progress_callback` reports there, and `signal` stops the pipeline before each component it
-   *  would stream next. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: {
+   *  selecting the file) and needs `text_encoder` or a UMT5 path in `text_encoder_gguf_file`. All required weights load before this promise resolves. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: PipelineLoadOptions & {
     /** For a repo id, covers the snapshot's configs, tokenizer and VAE (the denoiser uses its
      *  pinned revision in `SUPPORTED_MODELS`, and the UMT5 GGUF reads `main`). */
-    revision?: string;
     /** Not in Diffusers: for a repo id, which file of its `text_encoder_gguf` repos to read (default: the first). */
     text_encoder_gguf_file?: string;
     /** For a snapshot URL only: the denoiser file's Diffusers variant, e.g. `"fp16"`; a repo id loads its pinned denoiser. */
@@ -981,12 +967,6 @@ export declare class WanPipeline {
     text_encoder?: UMT5EncoderModel;
     vae?: AutoencoderKLWan;
     scheduler?: UniPCMultistepScheduler;
-    /** Not in Diffusers, and rarely needed: the device to run on instead of one made for this pipeline. See `PipelineDevice`. */
-    device?: PipelineDevice;
-    /** Not in Diffusers. */
-    progress_callback?: (event: LoadProgressEvent) => void;
-    /** Not in Diffusers: stays active for the pipeline's lifetime, so aborting it later stops subsequent weight streams (including `load_lora_weights`). */
-    signal?: AbortSignal;
   }): Promise<WanPipeline>;
   /** Diffusers' `load_lora_weights`: `path` is a supported LoRA repo id (`SUPPORTED_MODELS`, read at
    *  its pinned revision, its first file by default), a `.safetensors` file URL, or a snapshot URL
@@ -1118,22 +1098,13 @@ export declare class AceStepPipeline {
   /** Not in Diffusers: whether this device can try the checkpoint (a supported repo id and a WebGPU
    *  device), without reading weights. Never throws. */
   static checkAvailability(pretrained_model_name_or_path: string, options?: { revision?: string }): Promise<{ ok: boolean; reason?: string }>;
-  /** A supported repo id, or a Diffusers snapshot URL of one. Weights stream during each call, so
-   *  `progress_callback` reports there, and `signal` stops the pipeline before each component it
-   *  would stream next. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: {
-    revision?: string;
+  /** A supported repo id, or a Diffusers snapshot URL of one. All required weights load before this promise resolves. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: PipelineLoadOptions & {
     transformer?: AceStepTransformer1DModel;
     condition_encoder?: AceStepConditionEncoder;
     text_encoder?: Qwen3Model;
     vae?: AutoencoderOobleck;
     scheduler?: FlowMatchEulerDiscreteScheduler;
-    /** Not in Diffusers, and rarely needed: the device to run on instead of one made for this pipeline. See `PipelineDevice`. */
-    device?: PipelineDevice;
-    /** Not in Diffusers. */
-    progress_callback?: (event: LoadProgressEvent) => void;
-    /** Not in Diffusers: stays active for the pipeline's lifetime, stopping subsequent weight streams when aborted. */
-    signal?: AbortSignal;
   }): Promise<AceStepPipeline>;
   /** Diffusers' `enable_model_cpu_offload`: free each component's weights after the stage that uses
    *  them and stream them again on the next call, so about one component is on the GPU at a time.
@@ -1213,22 +1184,13 @@ export declare class DreamLiteMobilePipeline {
   /** Not in Diffusers: whether this device can try the checkpoint (a supported repo id and a WebGPU
    *  device), without reading weights. Never throws. */
   static checkAvailability(pretrained_model_name_or_path: string, options?: { revision?: string }): Promise<{ ok: boolean; reason?: string }>;
-  /** A supported repo id, or a Diffusers snapshot URL of one. Weights stream during each call, so
-   *  `progress_callback` reports there, and `signal` stops the pipeline before each component it
-   *  would stream next. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: {
-    revision?: string;
+  /** A supported repo id, or a Diffusers snapshot URL of one. All required weights load before this promise resolves. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: PipelineLoadOptions & {
     unet?: DreamLiteUNetModel;
     /** Must stream from a snapshot: a `text_encoder` loaded with `gguf_file` is refused. */
     text_encoder?: Qwen3VLForConditionalGeneration;
     vae?: AutoencoderTiny;
     scheduler?: FlowMatchEulerDiscreteScheduler;
-    /** Not in Diffusers, and rarely needed: the device to run on instead of one made for this pipeline. See `PipelineDevice`. */
-    device?: PipelineDevice;
-    /** Not in Diffusers. */
-    progress_callback?: (event: LoadProgressEvent) => void;
-    /** Not in Diffusers: stays active for the pipeline's lifetime, stopping subsequent weight streams when aborted. */
-    signal?: AbortSignal;
   }): Promise<DreamLiteMobilePipeline>;
   /** Diffusers' `enable_model_cpu_offload`: free each component's weights after the stage that uses
    *  them and stream them again on the next call, so about one component is on the GPU at a time.
@@ -1327,11 +1289,8 @@ export declare class Ideogram46Pipeline {
   /** Not in Diffusers: whether this device can try the checkpoint (a supported repo id and a WebGPU
    *  device), without reading weights. Never throws. */
   static checkAvailability(pretrained_model_name_or_path: string, options?: { revision?: string }): Promise<{ ok: boolean; reason?: string }>;
-  /** A supported repo id, or a Diffusers snapshot URL of one. Weights stream during each call, so
-   *  `progress_callback` reports there, and `signal` stops the pipeline before each component it
-   *  would stream next. The config values replace the snapshot's. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: {
-    revision?: string;
+  /** A supported repo id, or a Diffusers snapshot URL of one. All required weights load before this promise resolves. The config values replace the snapshot's. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: PipelineLoadOptions & {
     /** The repo is gated: a Hugging Face access token that can read it, sent to the Hub and nowhere else. */
     token?: string;
     transformer?: Ideogram46Transformer2DModel;
@@ -1344,12 +1303,6 @@ export declare class Ideogram46Pipeline {
     std?: number;
     alpha?: number;
     max_sequence_length?: number;
-    /** Not in Diffusers, and rarely needed: the device to run on instead of one made for this pipeline. See `PipelineDevice`. */
-    device?: PipelineDevice;
-    /** Not in Diffusers. */
-    progress_callback?: (event: LoadProgressEvent) => void;
-    /** Not in Diffusers: stays active for the pipeline's lifetime, stopping subsequent weight streams when aborted. */
-    signal?: AbortSignal;
   }): Promise<Ideogram46Pipeline>;
   /** Diffusers' `load_lora_weights`: `path` is a supported LoRA repo id (`SUPPORTED_MODELS`, its
    *  first file by default), a `.safetensors` file URL, or a snapshot URL holding `weight_name`
@@ -1407,18 +1360,15 @@ export interface QwenImage21ModularPipeline {
 export declare class QwenImage21ModularPipeline {
   protected constructor();
   static checkAvailability: typeof QwenImage21Pipeline.checkAvailability;
-  /** Weights stream on first use. The options are `QwenImage21Pipeline.from_pretrained`'s
-   *  but the components, which `update_components` supplies. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: Omit<NonNullable<Parameters<typeof QwenImage21Pipeline.from_pretrained>[1]>,
-    "transformer" | "text_encoder" | "vae" | "processor" | "scheduler">): Promise<QwenImage21ModularPipeline>;
-  /** Read the components `update_components` did not supply; required before the first call, as in
-   *  Diffusers. Weights stream during calls. */
+  /** Accepts the same load options and component overrides as `QwenImage21Pipeline.from_pretrained`. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: NonNullable<Parameters<typeof QwenImage21Pipeline.from_pretrained>[1]>): Promise<QwenImage21ModularPipeline>;
+  /** Reuse loaded components and load any missing ones. */
   load_components(): Promise<void>;
   /** Once the components are loaded, only the vae, scheduler and guider can be replaced. Turbo has no guider. */
   update_components(components: { transformer?: QwenImage21Transformer2DModel; text_encoder?: Qwen3VLForConditionalGeneration;
     processor?: Qwen3VLProcessor; vae?: AutoencoderKLQwenImage21 | AutoencoderTiny; scheduler?: FlowMatchEulerDiscreteScheduler;
     guider?: ClassifierFreeGuidance }): void;
-  /** Each component is null (Diffusers' None) until `load_components` or `update_components` supplies it. */
+  /** Components are populated by `from_pretrained`. */
   readonly transformer: QwenImage21Transformer2DModel | null;
   readonly text_encoder: Qwen3VLForConditionalGeneration | null;
   readonly processor: Qwen3VLProcessor | null;
@@ -1468,17 +1418,18 @@ export interface Flux2KleinModularPipeline {
  *  which Diffusers reads as the base model's guided `Flux2KleinBaseModularPipeline`; they are distilled. */
 export declare class Flux2KleinModularPipeline {
   private constructor();
+  /** Release each component after use. Set device_map to "cpu" to avoid the initial GPU peak. */
+  enable_model_cpu_offload(): void;
+  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   static checkAvailability: typeof Flux2KleinPipeline.checkAvailability;
-  /** Reads no weights until `load_components`. The options are `Flux2KleinPipeline.from_pretrained`'s
-   *  but the components, which `update_components` supplies. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: Omit<NonNullable<Parameters<typeof Flux2KleinPipeline.from_pretrained>[1]>,
-    "transformer" | "text_encoder" | "tokenizer" | "vae" | "scheduler">): Promise<Flux2KleinModularPipeline>;
-  /** Stream the components `update_components` did not supply onto the GPU; required before the first call. */
+  /** Accepts the same load options and component overrides as `Flux2KleinPipeline.from_pretrained`. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: NonNullable<Parameters<typeof Flux2KleinPipeline.from_pretrained>[1]>): Promise<Flux2KleinModularPipeline>;
+  /** Reuse loaded components and load any missing ones. */
   load_components(): Promise<void>;
   /** Once the components are loaded, only the scheduler can be replaced. */
   update_components(components: { transformer?: Flux2Transformer2DModel; text_encoder?: Qwen3ForCausalLM; tokenizer?: Qwen2Tokenizer;
     vae?: AutoencoderKLFlux2; scheduler?: FlowMatchEulerDiscreteScheduler }): void;
-  /** Each component is null (Diffusers' None) until `load_components` or `update_components` supplies it. */
+  /** Components are populated by `from_pretrained`. */
   readonly transformer: Flux2Transformer2DModel | null;
   readonly text_encoder: Qwen3ForCausalLM | null;
   readonly tokenizer: Qwen2Tokenizer | null;
@@ -1507,17 +1458,15 @@ export interface WanModularPipeline {
 export declare class WanModularPipeline {
   private constructor();
   static checkAvailability: typeof WanPipeline.checkAvailability;
-  /** Weights stream on first use. The options are `WanPipeline.from_pretrained`'s but the
-   *  components, which `update_components` supplies, and `dtype`, which `load_components` takes. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: Omit<NonNullable<Parameters<typeof WanPipeline.from_pretrained>[1]>,
-    "transformer" | "text_encoder" | "vae" | "scheduler" | "dtype">): Promise<WanModularPipeline>;
-  /** Read the components `update_components` did not supply; required before the first call. `dtype` is
-   *  `WanPipeline.from_pretrained`'s. Weights stream during calls. */
+  /** Loads all required weights. The options are `WanPipeline.from_pretrained`'s but the
+   *  components, which `update_components` supplies. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: NonNullable<Parameters<typeof WanPipeline.from_pretrained>[1]>): Promise<WanModularPipeline>;
+  /** Reuse loaded components and load any missing ones. */
   load_components(options?: { dtype?: ComputeDtype }): Promise<void>;
   /** Once the components are loaded, only the scheduler and guider can be replaced. */
   update_components(components: { transformer?: WanTransformer3DModel; text_encoder?: UMT5EncoderModel; vae?: AutoencoderKLWan;
     scheduler?: UniPCMultistepScheduler; guider?: ClassifierFreeGuidance }): void;
-  /** Each component is null (Diffusers' None) until `load_components` or `update_components` supplies it. */
+  /** Components are populated by `from_pretrained`. */
   readonly transformer: WanTransformer3DModel | null;
   readonly text_encoder: UMT5EncoderModel | null;
   /** The `@huggingface/tokenizers` tokenizer of the snapshot's `tokenizer/`, once loaded. */
@@ -1557,16 +1506,14 @@ export interface DreamLiteMobileModularPipeline {
 export declare class DreamLiteMobileModularPipeline {
   private constructor();
   static checkAvailability: typeof DreamLiteMobilePipeline.checkAvailability;
-  /** Weights stream on first use. The options are `DreamLiteMobilePipeline.from_pretrained`'s
-   *  but the components, which `update_components` supplies. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: Omit<NonNullable<Parameters<typeof DreamLiteMobilePipeline.from_pretrained>[1]>,
-    "unet" | "text_encoder" | "vae" | "scheduler">): Promise<DreamLiteMobileModularPipeline>;
-  /** Read the components `update_components` did not supply; required before the first call. Weights stream during calls. */
+  /** Accepts the same load options and component overrides as `DreamLiteMobilePipeline.from_pretrained`. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: NonNullable<Parameters<typeof DreamLiteMobilePipeline.from_pretrained>[1]>): Promise<DreamLiteMobileModularPipeline>;
+  /** Reuse loaded components and load any missing ones. */
   load_components(): Promise<void>;
   /** Once the components are loaded, only the VAE and scheduler can be replaced. */
   update_components(components: { unet?: DreamLiteUNetModel; text_encoder?: Qwen3VLForConditionalGeneration; vae?: AutoencoderTiny;
     scheduler?: FlowMatchEulerDiscreteScheduler }): void;
-  /** Each component is null (Diffusers' None) until `load_components` or `update_components` supplies it. */
+  /** Components are populated by `from_pretrained`. */
   readonly unet: DreamLiteUNetModel | null;
   readonly text_encoder: Qwen3VLForConditionalGeneration | null;
   /** The `@huggingface/tokenizers` tokenizer of the snapshot's `tokenizer/`, once loaded. */
@@ -1599,16 +1546,14 @@ export interface Ideogram46ModularPipeline {
 export declare class Ideogram46ModularPipeline {
   private constructor();
   static checkAvailability: typeof Ideogram46Pipeline.checkAvailability;
-  /** Weights stream on first use. The options are `Ideogram46Pipeline.from_pretrained`'s
-   *  but the components, which `update_components` supplies. */
-  static from_pretrained(pretrained_model_name_or_path: string, options?: Omit<NonNullable<Parameters<typeof Ideogram46Pipeline.from_pretrained>[1]>,
-    "transformer" | "text_encoder" | "vae" | "scheduler">): Promise<Ideogram46ModularPipeline>;
-  /** Read the components `update_components` did not supply; required before the first call. Weights stream during calls. */
+  /** Accepts the same load options and component overrides as `Ideogram46Pipeline.from_pretrained`. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: NonNullable<Parameters<typeof Ideogram46Pipeline.from_pretrained>[1]>): Promise<Ideogram46ModularPipeline>;
+  /** Reuse loaded components and load any missing ones. */
   load_components(): Promise<void>;
   /** Once the components are loaded, only the scheduler can be replaced. */
   update_components(components: { transformer?: Ideogram46Transformer2DModel; text_encoder?: Qwen3VLModel; vae?: AutoencoderKLFlux2;
     scheduler?: FlowMatchEulerDiscreteScheduler }): void;
-  /** Each component is null (Diffusers' None) until `load_components` or `update_components` supplies it. */
+  /** Components are populated by `from_pretrained`. */
   readonly transformer: Ideogram46Transformer2DModel | null;
   readonly text_encoder: Qwen3VLModel | null;
   /** The `@huggingface/tokenizers` tokenizer of the snapshot's `tokenizer/`, once loaded. */

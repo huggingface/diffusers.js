@@ -7,7 +7,8 @@ import { RawAudio } from "../../utils/raw-audio.ts";
 import { loadComponents, readPipelineSnapshot } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
-import { encodeQwen3, loadQwen3, readQwen3Embeddings } from "../../models/ace_step/qwen3-text-encoder.ts";
+import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
+import { encodeQwen3, loadQwen3 } from "../../models/ace_step/qwen3-text-encoder.ts";
 import { encodeAceStepConditions, loadAceStepConditionEncoder, readAceStepSilenceLatent } from "../../models/ace_step/ace-step-condition-encoder.ts";
 import { createAceStepDenoiser, loadAceStepTransformer } from "../../models/ace_step/ace-step-transformer.ts";
 import { decodeOobleck, loadAutoencoderOobleckDecoder, oobleckHopLength } from "../../models/ace_step/autoencoder-oobleck.ts";
@@ -90,7 +91,7 @@ type AceStepComponents = Pick<AceStepPipeline, "transformer" | "condition_encode
  *   const { audios } = await pipe({ prompt, lyrics, audio_duration: 30, generator: new Generator().manual_seed(42) });
  *   await audios[0].save("song.wav");
  *
- * Each component's weights stream onto the GPU the first time a call needs them and stay there;
+ * Weights load in `from_pretrained` and stay resident;
  * see `enable_model_cpu_offload`.
  */
 export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOptions], Promise<AudioPipelineOutput<RawAudio[] | Float32Array>>, "text_encoder" | "condition_encoder" | "transformer" | "vae"> {
@@ -101,8 +102,9 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
   readonly tokenizer: Tokenizer;
   scheduler: FlowMatchEulerDiscreteScheduler;
 
-  readonly #text = this.component("text_encoder", (context, reads) =>
-    loadQwen3(context, { ...this.text_encoder.source, reads }, this.text_encoder.config));
+  readonly #text = this.textEncoder(
+    reads => loadBf16Embeddings({ ...this.text_encoder.source, reads }, "embed_tokens.weight", this.text_encoder.config),
+    (context, reads) => loadQwen3(context, { ...this.text_encoder.source, reads }, this.text_encoder.config));
   readonly #condition = this.component("condition_encoder", async (context, reads) => {
     const { source, config } = this.condition_encoder;
     const files = { ...source, reads };
@@ -137,7 +139,7 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
 
   /**
    * Load a supported Hub repository or snapshot URL. Supplied components replace
-   * their counterparts in the snapshot. Weights stream during generation, when
+   * their counterparts in the snapshot. Weights load in `from_pretrained`, when
    * `progress_callback` reports loading progress and `signal` can cancel reads.
    */
   static async from_pretrained(pretrained_model_name_or_path: string, options: StreamedLoadOptions & Partial<AceStepComponents> = {}): Promise<AceStepPipeline> {
@@ -150,7 +152,13 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
       tokenizer: readTokenizer(),
       scheduler: options.scheduler ?? readSchedulerConfig().then(FlowMatchEulerDiscreteScheduler.from_config),
     }, options.signal);
-    return new AceStepPipeline(components, options).attach();
+    const pipe = new AceStepPipeline(components, options);
+    return pipe.attach(async () => {
+      await pipe.#text.preload();
+      await pipe.#condition.preload(pipe.condition_encoder.source);
+      await pipe.#transformer.preload(pipe.transformer.source);
+      await pipe.#vae.preload(pipe.vae.source);
+    });
   }
 
   /** The output's sampling rate, from the VAE's config. */
@@ -197,8 +205,7 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
       this.#tokenize(lyricsText(vocal_language, lyrics), max_lyric_length),
     ]);
     const textConfig = this.text_encoder.config;
-    const [textEmbeddings, lyricEmbeddings] = await readQwen3Embeddings(
-      { ...this.text_encoder.source, signal: this.loadSignal }, textConfig, [textIds, lyricIds]);
+    const [textEmbeddings, lyricEmbeddings] = await this.embeddings!([textIds, lyricIds], this.loadSignal);
     const textStates = await this.#text.run((weights, context) => encodeQwen3(context, textConfig, weights, textEmbeddings!));
 
     this.stage(options, "condition_encoder");
