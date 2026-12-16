@@ -9,10 +9,11 @@ import {
 } from "../../loaders/hub.ts";
 import { readComponentFiles, readComponentWeightMap, readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import type { ResidentLayerGroups } from "../../loaders/resident-weights.ts";
+import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { loadNf4Weights, type MatMulBnb4 } from "../../quantizers/bnb/nf4.ts";
 import type { QuantizedProjections } from "../projections.ts";
-import { qwen3LayerShapes, type Qwen3Config } from "./qwen3.ts";
+import { QWEN3_VL_TEXT_EMBEDDING, qwen3LayerShapes, type Qwen3Config } from "./qwen3.ts";
 import { nf4Ops, textBlock, textOps } from "./qwen3_vl_graph.ts";
 
 export interface Qwen3VLTextConfig extends Qwen3Config {
@@ -208,6 +209,15 @@ type StreamedTextResult<S> = S extends HiddenStateDestinations ? void : Float32A
 type LayerWeights = Record<string, KernelGpuTensor>;
 type LoadTextLayers = (first: number, end: number) => Promise<LayerWeights>;
 
+/** Populate exactly the layer groups the text graph reuses on each call. */
+export async function loadQwen3VLLayers(context: KernelContext, files: ComponentWeightFiles, c: Qwen3VLTextConfig,
+  resident: ResidentLayerGroups<KernelGpuTensor>, groupSize: number, depth = c.num_hidden_layers): Promise<void> {
+  await readComponentWeights(files, "text_encoder", async source => {
+    const { loadLayers } = resident.stream((first, end) => uploadWeights(context, source, qwen3VLDecoderShapes(c, first, end)));
+    for (let first = 0; first < depth; first += groupSize) await loadLayers(first, Math.min(depth, first + groupSize));
+  });
+}
+
 /** `encodeStreamed` over the snapshot's text encoder, its layers uploaded as packed BF16 words a
  *  group at a time; `resident` keeps each group on the device for the next call. */
 export function encodeQwen3VLTextStreamed<S extends HiddenStateSelection>(context: KernelContext, files: ComponentWeightFiles, c: Qwen3VLTextConfig,
@@ -219,6 +229,20 @@ export function encodeQwen3VLTextStreamed<S extends HiddenStateSelection>(contex
   return new Qwen3VLTextEncoder(context, c, {}).encodeStreamed(prompts, loadLayers, layersPerGroup, selection, releaseLayers);
 }
 
+export function qwen3VLVisionWeights(names: readonly string[]) {
+  return names.filter(name => name.startsWith("model.visual."));
+}
+
+/** Opening the embedding table also selects the layers needed for later local uploads. */
+export function loadQwen3VLEmbeddings(files: ComponentWeightFiles, c: Qwen3VLTextConfig,
+  { depth = c.num_hidden_layers, vision = false }: { depth?: number; vision?: boolean } = {}) {
+  const select = (names: readonly string[]) => [
+    QWEN3_VL_TEXT_EMBEDDING, ...Object.keys(qwen3VLDecoderShapes(c, 0, depth)),
+    ...(vision ? qwen3VLVisionWeights(names) : []),
+  ];
+  return loadBf16Embeddings({ ...files, select }, QWEN3_VL_TEXT_EMBEDDING, c);
+}
+
 /** Weights for decoder layers [first, end). Embedding rows are read separately. */
 export function qwen3VLDecoderShapes(c: Qwen3VLTextConfig, first = 0, end = c.num_hidden_layers): Record<string, readonly number[]> {
   const out: Record<string, readonly number[]> = {};
@@ -228,7 +252,7 @@ export function qwen3VLDecoderShapes(c: Qwen3VLTextConfig, first = 0, end = c.nu
 
 /** Load the decoder through the last requested layer. Qwen3VLModel omits the outer
  *  `model.` prefix used by Qwen3VLForConditionalGeneration and the shared graph. */
-export async function loadQwen3VLNf4(context: KernelContext, files: ComponentWeightFiles, config: Qwen3VLTextConfig, layerCount: number) {
+export function qwen3VLNf4Plan(config: Qwen3VLTextConfig, layerCount: number) {
   const quant: Record<string, readonly [number, number]> = {}, dense: Record<string, { shape: readonly number[] }> = {};
   for (let i = 0; i < layerCount; ++i) {
     for (const [name, shape] of Object.entries(qwen3LayerShapes(`language_model.layers.${i}`, config))) {
@@ -236,8 +260,12 @@ export async function loadQwen3VLNf4(context: KernelContext, files: ComponentWei
       else dense[name] = { shape };
     }
   }
+  return { quant, dense, rename: (name: string) => `model.${name}` };
+}
+
+export async function loadQwen3VLNf4(context: KernelContext, files: ComponentWeightFiles, config: Qwen3VLTextConfig, layerCount: number) {
   const { bnb4 } = await nf4Ops();
-  const plan = { quant, dense, rename: (name: string) => `model.${name}` };
+  const plan = qwen3VLNf4Plan(config, layerCount);
   const weights = await readComponentWeights(files, "text_encoder", source => loadNf4Weights(context, source, plan, bnb4));
   return new Qwen3VLTextEncoder(context, config, weights.dense, weights.quant, bnb4);
 }

@@ -109,7 +109,7 @@ export class GgufPackBatch {
   }
 }
 
-export async function packKernelGgufWeight(context: KernelContext, batch: GgufPackBatch, source: GGUFRangeReader, name: string) {
+export async function packKernelGgufWeight(context: KernelContext, batch: GgufPackBatch, source: GGUFRangeReader, name: string, signal?: AbortSignal) {
   const { type, byteLength, elementCount } = source.info(name);
   const layout = PACK_LAYOUTS.get(type);
   if (!layout) throw new Error(`GGUF type ${type} has no packed layout`);
@@ -135,12 +135,12 @@ export async function packKernelGgufWeight(context: KernelContext, batch: GgufPa
             // Once submitted, WebGPU retains the backing storage until the dispatch completes.
             src.destroy();
           }
-        }, { directDestination: source.supportsDirectDestinations ? () => mappedWeight(context, relEnd - relBegin) : undefined });
+        }, { signal, directDestination: source.supportsDirectDestinations ? () => mappedWeight(context, relEnd - relBegin) : undefined });
         await yieldUpload(relEnd - relBegin);
       }
     } else {
       // Requantize on the CPU when the GPU has no kernel for this format.
-      const values = dequantizeGGUFTensor(type, await source.tensorBytes(name));
+      const values = dequantizeGGUFTensor(type, await source.tensorBytes(name, { signal }));
       if (!values) throw new Error(`GGUF ${name}: type ${type} is not dequantizable`);
       const blocks = quantizeToQ8_0Blocks(values);
       bits = context.constant({ shape: [blocks.bits.length], data: blocks.bits });
@@ -162,6 +162,7 @@ export async function readWeightMap<T extends { destroy(): void }>(source: GGUFR
   upload: (dtype: "uint32" | "float32" | "float16", shape: readonly number[], data: Uint32Array | Float32Array | Uint16Array) => T,
   packWeight: (name: string, shape: readonly number[], type: number) => Promise<Omit<GgufQuantWeight<T>, "blockOffset">>,
   finishPacks?: () => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<GgufWeights<T>> {
   const weights: GgufWeights<T> = { dense: {}, quant: {} };
   const owned: T[] = [];
@@ -169,12 +170,13 @@ export async function readWeightMap<T extends { destroy(): void }>(source: GGUFR
   source.planSequentialReads([...mapped.keys()]);
   try {
     for (const [name, { shape, targets }] of mapped) {
+      signal?.throwIfAborted();
       const info = source.info(name);
       // Ternary blocks (TQ1_0, TQ2_0) have no pack: they widen to dense f32 like the float types.
       const dense = !PACK_LAYOUTS.has(info.type);
       if (dense && targets.length !== 1) throw new Error(`GGUF ${name}: a dense fused tensor is not supported`);
       if (dense) {
-        const raw = await source.tensorBytes(name);
+        const raw = await source.tensorBytes(name, { signal });
         let tensor: T;
         if (info.type === GGML_TYPE.BF16) {
           const bits = new Uint32Array(Math.ceil(info.elementCount / 2));

@@ -10,27 +10,26 @@ The package's type declarations (`index.d.ts`) are the authoritative reference: 
 npm install --save-exact @huggingface/diffusers@preview
 ```
 
-Or, on a page without a bundler:
+For a page without a bundler, replace `VERSION` with the exact package version you use.
 
 ```html
 <script type="module">
-  import { DiffusionPipeline, Generator } from "https://cdn.jsdelivr.net/npm/@huggingface/diffusers@0.0.1-preview.1";
+  import { DiffusionPipeline, Generator } from "https://cdn.jsdelivr.net/npm/@huggingface/diffusers@VERSION";
 </script>
 ```
 
-- The library is in preview, and its API may change between releases. Keep the exact version pinned.
 - It is an ES module for browsers with WebGPU. Recommend Chrome or Edge. Serve the page over HTTPS or from `localhost`.
+- **Optional in Chromium-based browsers.** Enabling the experimental **Unsafe WebGPU Support** flag at `chrome://flags/#enable-unsafe-webgpu` (or your browser’s equivalent) can significantly improve performance on some devices. Relaunch the browser after changing the flag.
 - It runs in the browser only. In a framework that renders on a server (such as Next.js, Nuxt or SvelteKit), load it in client-only code, for example with `await import("@huggingface/diffusers")` in an event handler.
-- For the best performance, users enable `chrome://flags/#enable-unsafe-webgpu` and relaunch the browser. Without the flag, everything works, just slower. Tell users about it; code can't set it.
 
 ## Rules
 
-1. **Use only supported repository IDs.** This release loads a curated set of repositories. `SUPPORTED_MODELS` (exported) lists every one, by ID: pipelines (`kind: "pipeline"`, with the allowed `gguf` file names for GGUF repositories), LoRAs (`kind: "lora"`) and tiny autoencoders (`kind: "vae"`). Any other ID throws an error that lists the supported ones. Don't invent IDs or file names.
-2. **Check before downloading.** `await Pipeline.checkAvailability(id)` resolves to `{ ok, reason }` without reading weights, and never throws. Show `reason` to the user when `ok` is false.
-3. **Load on a user action, and show progress.** Models are several gigabytes. Start `from_pretrained` from a button or similar, not on page load, and show download progress (see [Progress and cancellation](#progress-and-cancellation)).
+1. **Choose a supported repository.** `SUPPORTED_MODELS` lists repository IDs for pipelines (`kind: "pipeline"`), LoRAs (`kind: "lora"`) and tiny autoencoders (`kind: "vae"`). For GGUF models, choose `gguf_file` from the repository's `gguf` list.
+2. **Check before downloading.** `await Pipeline.checkAvailability(id)` returns `{ ok, reason }` without downloading the full checkpoint. Bonsai reads weight headers to check GPU buffer limits. Show `reason` to the user when `ok` is false.
+3. **Load on a user action.** Models are several gigabytes. Show [progress](#progress-and-cancellation) while loading and enable generation once `Pipeline.from_pretrained(...)` resolves.
 4. **Run one call at a time per pipeline.** `await` each call before starting the next. Disable the button or queue requests in your app.
 5. **Free the GPU.** Call `await pipe.dispose()` when a pipeline is no longer needed, and before loading another large one.
-6. **Never hard-code, bundle or store a Hugging Face token.** A gated model (Ideogram 4.6) needs the user's own token, passed as `from_pretrained`'s `token`. Ask for it at runtime (for example, in a password field), and don't write it to `localStorage`, cookies, logs or your source. The library sends it to the Hugging Face Hub only.
+6. **Never hard-code, bundle or store a Hugging Face token.** Gated repositories such as Ideogram 4.6 and the original Black Forest Labs FLUX.3 Klein checkpoint need the user's own token. Ask for it at runtime (for example, in a password field) and pass it to `from_pretrained` as `token`. Keep it out of `localStorage`, cookies, logs and source code. The library sends it to the Hugging Face Hub only.
 7. **Respect the licenses.** Some models and LoRAs are non-commercial (see the table below). Check before building a commercial product.
 8. **Keep Diffusers' names.** Options use Python's argument names (`num_inference_steps`, `guidance_scale`, `negative_prompt`, ...) and are passed as one object. Anything that loads or runs returns a promise.
 
@@ -51,11 +50,11 @@ Choosing one:
 - **Images:** Bonsai Image is a good default (Apache 2.0, small download). DreamLite is the smallest and quickest, but non-commercial. Qwen-Image is the only one that edits and combines pictures.
 - **Variants:** Bonsai Image 1-bit is `prism-ml/bonsai-image-binary-4B-mlx-1bit`. Qwen-Image's base model is `unsloth/Qwen-Image-2.1-GGUF` (40 steps, or 2 with the DMD2 LoRA). For a GGUF repository, `gguf_file` picks a smaller or larger quantization from its list in `SUPPORTED_MODELS`.
 - **Few-step LoRAs:** Wan 2.1 takes 4 steps with the CausVid LoRA (`Kijai/WanVideo_comfy`, non-commercial), and Ideogram 4.6 takes 2 with its DMD2 LoRA (non-commercial). At 1024×1024, Ideogram is much faster than at its 2048×2048 default.
-- **Loading:** `DiffusionPipeline` and `ModularPipeline` pick the right class for the repository. Importing that class directly (for example `QwenImage21Pipeline`) does the same and lets a bundler drop the others. Every model also loads through `ModularPipeline`; FLUX.3 Klein and Kandinsky ImageSR load only through it, and need `await pipe.load_components()` before the first call.
+- **Loading:** `DiffusionPipeline` and `ModularPipeline` pick the right class for the repository. Importing that class directly (for example `QwenImage21Pipeline`) does the same and lets a bundler drop the others. FLUX.3 Klein and Kandinsky ImageSR use `ModularPipeline`. ACE-Step uses `DiffusionPipeline`. The other families support both. See [Memory and speed](#memory-and-speed) for placement choices.
 
 ## A complete page
 
-A page that follows the rules: it loads on a click, checks the device first, shows progress, and runs one call at a time. Recipes below swap in other models.
+This page checks the device and loads the model on a click, shows progress and runs one call at a time. It uses a bundler. For plain HTML, use the versioned import from [Setup](#setup).
 
 ```html
 <button id="run">Generate</button>
@@ -63,7 +62,7 @@ A page that follows the rules: it loads on a click, checks the device first, sho
 <img id="output" alt="">
 
 <script type="module">
-  import { DiffusionPipeline, Generator } from "https://cdn.jsdelivr.net/npm/@huggingface/diffusers@0.0.1-preview.1";
+  import { DiffusionPipeline, Generator } from "@huggingface/diffusers";
 
   const model_id = "prism-ml/bonsai-image-ternary-4B-mlx-2bit";
   const [button, status, output] = ["run", "status", "output"].map((id) => document.getElementById(id));
@@ -75,13 +74,16 @@ A page that follows the rules: it loads on a click, checks the device first, sho
       if (!pipe) {
         const { ok, reason } = await DiffusionPipeline.checkAvailability(model_id);
         if (!ok) throw new Error(reason);
+        status.textContent = "Loading model…";
         pipe = await DiffusionPipeline.from_pretrained(model_id, {
-          // Weights keep streaming during the first call, so this goes on after from_pretrained resolves.
           progress_callback: ({ component, loaded, total }) => {
-            if (loaded !== undefined && total) status.textContent = `Downloading ${component}: ${Math.round((100 * loaded) / total)}%`;
+            if (!pipe && loaded !== undefined && total) {
+              status.textContent = `Loading ${component}: ${Math.round((100 * loaded) / total)}%`;
+            }
           },
         });
       }
+      status.textContent = "Generating…";
       const { images } = await pipe({
         prompt: "An icy Bonsai tree, in a rainy forest with snowy mountains in the background, photo realistic",
         height: 1024,
@@ -92,10 +94,12 @@ A page that follows the rules: it loads on a click, checks the device first, sho
           if (stage === "denoise" && step !== undefined) status.textContent = `Step ${step} of ${total}`;
         },
       });
-      output.src = URL.createObjectURL(await images[0].toBlob());
+      const next = URL.createObjectURL(await images[0].toBlob());
+      if (output.src) URL.revokeObjectURL(output.src);
+      output.src = next;
       status.textContent = "Done";
     } catch (error) {
-      status.textContent = error.message;
+      status.textContent = error instanceof Error ? error.message : String(error);
     } finally {
       button.disabled = false;
     }
@@ -105,7 +109,7 @@ A page that follows the rules: it loads on a click, checks the device first, sho
 
 ## Recipes
 
-Most recipes follow the [launch post](https://huggingface.co/blog/diffusersjs)'s examples. Each is seeded: a seeded `Generator` draws the same noise as PyTorch, so the result is the same every run. They assume page elements named `img`, `video`, `audio`, `input` and `tokenInput`, and a `picture` read as in the [Qwen-Image recipe](#qwen-image-21).
+The recipes use a seeded `Generator` for reproducible initial noise. They assume page elements named `img`, `video`, `audio`, `input` and `tokenInput`, and a `picture` read as in the [Qwen-Image recipe](#qwen-image-21).
 
 ### Text-to-image (Bonsai Image)
 
@@ -194,7 +198,6 @@ pipe.unload_lora_weights();      // or remove it
 import { Generator, ModularPipeline } from "@huggingface/diffusers";
 
 const pipe = await ModularPipeline.from_pretrained("unsloth/flux-3-image-klein-GGUF");
-await pipe.load_components();
 
 const [image] = await pipe({
   prompt: "A quiet street in Kyoto in autumn, red maple leaves, wooden houses, soft evening light, film photo",
@@ -213,8 +216,9 @@ import { Generator, Ideogram46Pipeline } from "@huggingface/diffusers";
 const pipe = await Ideogram46Pipeline.from_pretrained("ideogram-ai/Ideogram-4.6-dev-nf4", {
   token: tokenInput.value, // the user's own token, entered at runtime
 });
+const prompt = "A neon sign that reads 'Open Late' in the window of a rainy diner at night";
 const { images } = await pipe({
-  prompt: "A neon sign that reads 'Open Late' in the window of a rainy diner at night",
+  prompt,
   height: 1024,
   width: 1024,
   generator: new Generator().manual_seed(0),
@@ -225,7 +229,7 @@ For 2 steps instead of 12, load the DMD2 LoRA and keep the pipeline's own schedu
 
 ```js
 await pipe.load_lora_weights("linoyts/Ideogram-4.6-dev-DMD2-2steps");
-const { images } = await pipe({ prompt, height: 1024, width: 1024, num_inference_steps: 2 });
+const { images: fastImages } = await pipe({ prompt, height: 1024, width: 1024, num_inference_steps: 2 });
 ```
 
 ### DreamLite
@@ -245,8 +249,7 @@ const { images } = await pipe({
 ```js
 import { ModularPipeline } from "@huggingface/diffusers";
 
-const pipe = await ModularPipeline.from_pretrained("kandinskylab/Kandinsky-ImageSR-2.0-GGUF");
-await pipe.load_components({ dtype: "bfloat16" }); // as in Diffusers; runs in float16 on WebGPU
+const pipe = await ModularPipeline.from_pretrained("kandinskylab/Kandinsky-ImageSR-2.0-GGUF", { dtype: "bfloat16" });
 
 const [upscaled] = await pipe({ image: picture, upscale_factor: 4, creativity: 4 });
 ```
@@ -326,21 +329,71 @@ Section tags such as `[Verse]` and `[Chorus]` structure the lyrics. `vocal_langu
 
 ## Progress and cancellation
 
-- **Loading:** `from_pretrained(id, { progress_callback })` reports `{ phase, component, loaded, total, fromCache }` events.
-  - Weights stream while a call runs, so these events continue after `from_pretrained` resolves, during the first call.
-  - Byte progress comes in events with `loaded` (bytes so far) and `total`. Bonsai Image also reports tensor counts, with `processed` instead of `loaded`.
-  - The browser caches downloaded weights, so later visits read them from the cache (`fromCache: true`). An interrupted download resumes.
-- **Generating:** a call's `progress_callback(stage, step, total)` reports each stage (`"text_encoder"`, `"transformer"`, `"denoise"`, `"vae"`, ...) as it starts, and each denoising step as `("denoise", step, total)`.
-- **Cancelling:**
+- **Loading** — `from_pretrained` resolves when all selected weights are ready for the [chosen placement](#memory-and-speed).
+  - `progress_callback` reports progress per component. A `phase: "loaded"` event marks completion for that component only. Use `loaded` and `total` for byte progress when available. Bonsai Image also reports tensor counts in `processed`.
+  - The browser can reuse cached ranges across visits and resume interrupted downloads. Local reads may report `fromCache: true`. Keep these events separate from generation progress because components can upload from the cache during inference.
+- **Generating** — A call's `progress_callback(stage, step, total)` reports each stage as it starts and each denoising step as `("denoise", step, total)`.
+  - For Bonsai, display `step` as received on `"denoise"`. It counts completed GPU steps starting at 1. The zero-based `callback_on_step_end` can run as soon as a step is submitted, before the GPU finishes it. Request latents only if you need to inspect or change them.
+- **Cancelling**
   - Pass an `AbortSignal` as a call's `signal` to stop it between steps. The call rejects with the signal's reason.
   - A `signal` passed to `from_pretrained` stays active for the pipeline's lifetime and stops its weight streams.
 
 ## Memory and speed
 
-- Without offloading, every component stays on the GPU after the first call, so later calls skip loading.
-- When GPU memory is tight, call `pipe.enable_model_cpu_offload()` before the first call. Each component is freed after its stage and read again from the browser cache next time. To keep one loaded, name it: `pipe._exclude_from_cpu_offload = ["text_encoder"]`.
-- Smaller sizes, fewer frames, shorter audio, few-step LoRAs and smaller GGUF quantizations (`gguf_file`) all reduce time and memory.
-- The first call is the slowest: it downloads weights and compiles kernels.
+**Inference always runs on WebGPU.** Choose when to upload weights with `device_map` at load time. Choose whether to release them between stages with `enable_model_cpu_offload()`. These choices apply to `DiffusionPipeline`, `ModularPipeline` and individual pipeline classes.
+
+| Goal | How to load | What to expect |
+| --- | --- | --- |
+| Generate repeatedly when the model fits | Omit `device_map` (default `"webgpu"`). | Weights stream to the GPU during loading. Later calls reuse them without another upload. |
+| Defer uploads or use only some components | Pass `device_map: "cpu"`. | The loader prepares all selected weights locally without uploading them to the GPU. Each component uploads on first use and stays resident. |
+| Reduce peak GPU memory and free space between calls | Pass `device_map: "cpu"`, then call `pipe.enable_model_cpu_offload()` before generation. | Each stage releases its weights after use. Reusing a component requires another local upload, even within the same call. |
+
+**Offloading typically lowers peak GPU memory at the cost of slower repeat calls.** With `"cpu"` placement alone, GPU memory use grows as components load and can reach the same peak as the default once every component has run.
+
+Compare **load time plus the first call** and measure repeat calls separately. With cached weights, `"cpu"` can make `from_pretrained` much faster by moving uploads into the first call. Either placement can still compile kernels on first use. The download size in the [model table](#models) is a poor estimate of peak GPU memory.
+
+### Choosing a placement
+
+For repeated generation, start with the default and reuse the pipeline until you call `await pipe.dispose()`.
+
+```js
+const pipe = await DiffusionPipeline.from_pretrained(model_id);
+```
+
+To avoid uploading components you might never use, start on `"cpu"`. For example, Qwen can generate from text without uploading the vision tower or VAE encoder. An image edit can upload them later. This saves GPU space while those components are unused. Their weights must still be available locally.
+
+```js
+const pipe = await DiffusionPipeline.from_pretrained("unsloth/Qwen-Image-2.1-Turbo-GGUF", {
+  device_map: "cpu",
+});
+```
+
+If the full model might exceed GPU memory, **start on `"cpu"` and enable offload before the first call**. Kandinsky can then release the VAE after encoding, run the transformer and upload the VAE again for decoding.
+
+```js
+const pipe = await ModularPipeline.from_pretrained("kandinskylab/Kandinsky-ImageSR-2.0-GGUF", {
+  device_map: "cpu",
+  dtype: "bfloat16",
+});
+pipe.enable_model_cpu_offload();
+```
+
+For partial offload, set `_exclude_from_cpu_offload` **before** enabling offload. This Bonsai example keeps the transformer on the GPU after its first use. Choose a component that fits alongside every other stage.
+
+```js
+const pipe = await DiffusionPipeline.from_pretrained("prism-ml/bonsai-image-ternary-4B-mlx-2bit", {
+  device_map: "cpu",
+});
+pipe._exclude_from_cpu_offload = ["transformer"];
+pipe.enable_model_cpu_offload();
+```
+
+### Memory and storage limits
+
+- **Initial load.** Enabling offload after a default WebGPU load can release resident weights, but the whole model must fit during loading. Offload stays enabled for the lifetime of the pipeline. Supply replacement components directly to `from_pretrained` to skip their defaults.
+- **Local storage.** With `"cpu"`, the browser verifies the selected weights in IndexedDB before returning. It can initialize WebGPU without uploading weights or keeping a full copy in JavaScript memory. The default path streams weights directly to the GPU and can keep some data, such as packed embeddings, on the host.
+- **Cache requirements.** CPU placement and offloading need enough IndexedDB space for the selected weights. The default WebGPU placement can stream weights without a complete cache. If the browser evicts weights, dispose of the pipeline and reload it to restore them. Kernels, adapters and replacement components may require separate downloads.
+- **During generation.** Leave room for the largest active component, any exclusions, intermediate tensors and outputs. Smaller images, fewer frames, shorter audio or a smaller GGUF quantization can help.
 
 ## More features
 
@@ -356,20 +409,8 @@ Section tags such as `[Verse]` and `[Chorus]` structure the lyrics. `vocal_langu
   - The tiny autoencoder `madebyollin/taeqi2_1` (`AutoencoderTiny.from_pretrained`) makes this cheap.
 - **First-block cache (Wan):** `pipe.transformer.enable_cache(new FirstBlockCacheConfig({ threshold: 0.05 }))` skips work in steps that change little.
 
-## Troubleshooting
-
-| Symptom | Fix |
-| --- | --- |
-| `<id> is not a supported pipeline; supported: ...` | Use an ID from `SUPPORTED_MODELS`. |
-| `unsupported gguf_file` | Use a file name from that repository's `gguf` list in `SUPPORTED_MODELS`. |
-| `checkAvailability` returns `ok: false` | Show `reason`: usually no WebGPU, or a GPU without the features the model needs. Suggest Chrome or Edge. |
-| `Call load_components() before generating` | A `ModularPipeline` needs `await pipe.load_components()` after `from_pretrained`. |
-| `<repo> is gated: accept its terms on the Hub, then pass an access token ...` | The user accepts the model's license on the Hub and enters a token that can read it, passed as `token`. |
-| Out of memory, or the GPU device is lost | Dispose other pipelines, enable CPU offload, or use a smaller size or quantization. |
-| Slow generation | Suggest the `chrome://flags/#enable-unsafe-webgpu` flag, a smaller size, or a few-step LoRA. |
-
 ## Links
 
-- Launch post: https://huggingface.co/blog/diffusersjs
-- Demo: https://huggingface.co/spaces/webgpu-kernels/diffusers.js
-- Issues and feature requests: https://github.com/huggingface/diffusers.js/issues
+- [Introduction to Diffusers.js](https://huggingface.co/blog/diffusersjs)
+- [Demo](https://huggingface.co/spaces/webgpu-kernels/diffusers.js)
+- [Diffusers.js on GitHub](https://github.com/huggingface/diffusers.js)

@@ -1,7 +1,8 @@
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
-import { canWidenToF32, dequantizeOrWidenGGUF, type GGUFTensorIndex } from "../utils/gguf/reader.ts";
-import { GGUFRangeReader } from "../utils/gguf/range-reader.ts";
-import { closeSources, drainAll } from "../utils/io/drain.ts";
+import { canWidenToF32, type GGUFTensorIndex } from "../utils/gguf/reader.ts";
+import { openGguf } from "./checkpoints.ts";
+import type { GGUFRangeReader } from "../utils/gguf/range-reader.ts";
+import { closeSources } from "../utils/io/drain.ts";
 import { rollbackAndRethrow } from "../utils/cleanup-errors.ts";
 import { sameShape } from "../utils/tensor.ts";
 import type { ReadCounter } from "../utils/io/counted-reads.ts";
@@ -60,36 +61,13 @@ export function identityGgufMap(
   return mapped;
 }
 
-/** Rows of the `[vocab, dim]` embedding table `name` of any text-encoder GGUF, per prompt. */
-export async function readGgufEmbeddingRows(path: string, name: string, vocab: number, dim: number,
-  prompts: readonly Uint32Array[], reads?: ReadCounter): Promise<Float32Array[]> {
-  const source = await GGUFRangeReader.open(path, { reads });
-  try {
-    const info = source.info(name);
-    if (info.shape[0] !== vocab || info.shape[1] !== dim) throw new Error(`GGUF ${name}: expected [${vocab},${dim}], got [${info.shape}]`);
-    const rowBytes = info.byteLength / vocab;
-    const rows = new Map<number, Promise<Float32Array>>();
-    return await drainAll(prompts.map(async (inputIds) => {
-      const out = new Float32Array(inputIds.length * dim);
-      for (let i = 0; i < inputIds.length; ++i) {
-        const row = Math.min(inputIds[i], vocab - 1);
-        if (!rows.has(row)) rows.set(row, source.tensorByteRange(name, row * rowBytes, (row + 1) * rowBytes).then((bytes) => dequantizeOrWidenGGUF(info.type, bytes)));
-        out.set(await rows.get(row)!, i * dim);
-      }
-      return out;
-    }));
-  } finally {
-    await source.close();
-  }
-}
-
 /** The caller takes the uploaded weights only once the file has closed successfully. */
 export async function loadKernelGgufFile(context: KernelContext, path: string, mapWeights: (source: GGUFRangeReader) => GgufWeightMap,
   { reads, halfAsFloat32 }: { reads?: ReadCounter; halfAsFloat32?: boolean } = {}) {
-  const source = await GGUFRangeReader.open(path, { reads });
+  const source = await openGguf(path, reads);
   let weights: GgufWeights;
   try {
-    weights = await loadKernelGgufWeightMap(context, source, mapWeights(source), { halfAsFloat32 });
+    weights = await loadKernelGgufWeightMap(context, source, mapWeights(source), { halfAsFloat32, signal: reads?.signal });
   } catch (error) {
     await closeSources([source]).catch(() => {});
     throw error;
@@ -110,11 +88,11 @@ export async function loadKernelGgufFile(context: KernelContext, path: string, m
  * requantized to Q8_0. Shared by every diffusion GGUF loader.
  */
 export function loadKernelGgufWeightMap(context: KernelContext, source: GGUFRangeReader, mapped: GgufWeightMap,
-  { halfAsFloat32 = false }: { halfAsFloat32?: boolean } = {}) {
+  { halfAsFloat32 = false, signal }: { halfAsFloat32?: boolean; signal?: AbortSignal } = {}) {
   const batch = new GgufPackBatch(context.device.queue);
   return readWeightMap(source, mapped, !halfAsFloat32 && context.device.features.has("shader-f16"),
     (dtype, shape, data) => context.constant({ dtype, shape, data }),
-    (name) => packKernelGgufWeight(context, batch, source, name), () => batch.finish());
+    (name) => packKernelGgufWeight(context, batch, source, name, signal), () => batch.finish(), signal);
 }
 
 /** Fused gate and up projections share both the packed bits and their scales. */

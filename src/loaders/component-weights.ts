@@ -4,6 +4,7 @@ import type { TensorByteSource } from "../utils/weights/stream.ts";
 import type { ResourceReadOptions, ResourceRoot } from "../utils/model-io/resource-root-io.ts";
 import type { LazySafeTensors } from "../utils/safetensors/lazy-reader.ts";
 import { ShardedSafeTensors } from "../utils/safetensors/sharded-reader.ts";
+import { openGguf, type GgufSelection, type PipelineReads } from "./checkpoints.ts";
 import { getPipelineIo } from "../pipelines/pipeline-runtime.ts";
 import { readComponentConfig, readOptionalJson, tokenFetch } from "./hub.ts";
 import type { SupportedPipeline } from "./registry.ts";
@@ -48,12 +49,21 @@ export interface ComponentWeightFiles {
   readonly weight_map: Readonly<Record<string, string>> | null;
   /** Diffusers' `variant` of a one-file component: `diffusion_pytorch_model.<variant>.safetensors`. */
   readonly variant?: string;
+  /** Required safetensors, derived from the same plan used for upload. */
+  readonly select?: (available: readonly string[]) => readonly string[];
   /** Told what is read from them, for a download's progress. */
-  readonly reads?: ReadCounter;
+  readonly reads?: PipelineReads;
   /** Per-prompt reads can be cancelled independently of weight-loading progress. */
   readonly signal?: AbortSignal;
   /** Reads the files, e.g. with a gated repo's `token`. */
   readonly fetch?: ResourceReadOptions["fetch"];
+}
+
+/** Resolve the upload plan only when preparing local weights. Some components
+ * also read host tensors, such as a token table or a silence latent. */
+export function weightsFromShapes<C>({ source, config }: { source: ComponentWeightFiles; config: C },
+  shapes: (config: C) => Readonly<Record<string, readonly number[]>>, ...extra: string[]): ComponentWeightFiles {
+  return { ...source, select: () => [...extra, ...Object.keys(shapes(config))] };
 }
 
 function weightFilename(component: Component, variant?: string): string {
@@ -82,17 +92,47 @@ export async function readComponentFiles<C>(pipeline: SupportedPipeline, name: s
   return { config, source: { root, weight_map: await readComponentWeightMap(root, expected, fetch), fetch } };
 }
 
+export function openPipelineSafe(root: ResourceRoot, file: string, reads?: PipelineReads, signal = reads?.signal,
+  fetch?: ResourceReadOptions["fetch"], select?: (reader: LazySafeTensors) => readonly string[]): Promise<LazySafeTensors> {
+  const open = () => getPipelineIo().openSafeTensorsResource(root, file, { reads: reads?.checkpoints ? undefined : reads, signal, fetch });
+  return reads?.checkpoints ? reads.checkpoints.safe(`${root}/${file}`, open, reads, select) : open();
+}
+
+function selectFromHeader(select?: ComponentWeightFiles["select"]) {
+  return select && ((reader: LazySafeTensors) => select(reader.names()));
+}
+
+/** The caller owns the opened shards, including when a later preparation fails. */
+export function openComponentWeights(
+  { root, weight_map, reads, variant, signal = reads?.signal, fetch, select }: ComponentWeightFiles,
+  component: Component,
+): Promise<ShardedSafeTensors> {
+  // Resolve the plan against the complete index before opening shards. A
+  // later upload can reopen the same files without rebuilding the plan.
+  const selections = reads?.checkpoints?.selectedWeights;
+  let selected = weight_map && selections?.get(weight_map);
+  if (weight_map && select && !selected) {
+    selected = new Set(select(Object.keys(weight_map)));
+    for (const name of selected) {
+      if (!Object.hasOwn(weight_map, name)) throw new Error(`Missing weight ${name}`);
+    }
+    selections?.set(weight_map, selected);
+  }
+  const names = selected ? (all: readonly string[]) => all.filter(name => selected.has(name)) : select;
+  return ShardedSafeTensors.open({
+    weightMap: weight_map, exclude: selected ? name => !selected.has(name) : undefined,
+    filename: weightFilename(component, variant),
+    openShard: file => openPipelineSafe(root, `${component}/${file}`, reads, signal, fetch, selectFromHeader(names)),
+  });
+}
+
 /** Open a component's weights for `read`, and close them once it settles. */
 export async function readComponentWeights<T>(
-  { root, weight_map, reads, variant, signal = reads?.signal, fetch }: ComponentWeightFiles,
+  files: ComponentWeightFiles,
   component: Component,
   read: (source: ShardedSafeTensors) => Promise<T>,
 ): Promise<T> {
-  const source = await ShardedSafeTensors.open({
-    weightMap: weight_map,
-    filename: weightFilename(component, variant),
-    openShard: (file) => getPipelineIo().openSafeTensorsResource(root, `${component}/${file}`, { reads, signal, fetch }),
-  });
+  const source = await openComponentWeights(files, component);
   try {
     return await read(source);
   } finally {
@@ -100,13 +140,29 @@ export async function readComponentWeights<T>(
   }
 }
 
+export function openVaeSafeTensors({ root, fetch }: { readonly root: ResourceRoot; readonly fetch?: ResourceReadOptions["fetch"] },
+  signal?: AbortSignal, reads?: ReadCounter, select?: (reader: LazySafeTensors) => readonly string[]): Promise<LazySafeTensors> {
+  return openPipelineSafe(root, "vae/diffusion_pytorch_model.safetensors", reads, signal, fetch, select);
+}
+
 /** Read a single-file VAE checkpoint and close it once the uploads settle. */
 export async function withVaeSafeTensors<T>({ root, fetch }: { readonly root: ResourceRoot; readonly fetch?: ResourceReadOptions["fetch"] },
   reads: ReadCounter, load: (source: LazySafeTensors) => Promise<T>): Promise<T> {
-  const source = await getPipelineIo().openSafeTensorsResource(root, "vae/diffusion_pytorch_model.safetensors", { reads, signal: reads.signal, fetch });
+  const source = await openVaeSafeTensors({ root, fetch }, reads.signal, reads);
   try {
     return await load(source);
   } finally {
     await source.close();
   }
+}
+
+export type ComponentSource = ComponentWeightFiles | { readonly gguf: string; readonly selectGguf?: GgufSelection }
+  | { readonly root: ResourceRoot; readonly file: string; readonly select?: ComponentWeightFiles["select"] };
+
+/** Open exactly the selected checkpoint. A CPU placement prepares each file before returning its reader. */
+export async function prepareComponent(component: Component, source: ComponentSource, reads: ReadCounter): Promise<void> {
+  const file = "gguf" in source ? await openGguf(source.gguf, reads, source.selectGguf)
+    : "file" in source ? await openPipelineSafe(source.root, source.file, reads, reads.signal, undefined, selectFromHeader(source.select))
+    : await openComponentWeights({ ...source, reads }, component);
+  await file.close();
 }

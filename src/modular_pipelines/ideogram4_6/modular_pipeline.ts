@@ -1,19 +1,18 @@
 // Ideogram 4.6 dev with the API of Diffusers' modular pipelines:
 //
 //   const pipe = await ModularPipeline.from_pretrained("ideogram-ai/Ideogram-4.6-dev-nf4");
-//   await pipe.load_components();
 //   const [image] = await pipe({ prompt, height: 1024, width: 1024, generator: new Generator().manual_seed(0), output: "images" });
 //
 // Diffusers runs Ideogram46AutoBlocks; Ideogram46Pipeline runs the same text-to-image steps.
 import type { DenoisingOptions } from "../../pipelines/callable.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
-import { readPipelineIndex, StreamedModularPipeline } from "../standard-modular-pipeline.ts";
+import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
 import {
   Ideogram46Pipeline, type Ideogram46Components as Components, type Ideogram46PipelineCallOptions,
   DEFAULT_SIZE, PATCH_SIZE,
 } from "../../pipelines/ideogram4_6/pipeline_ideogram4_6.ts";
 
-type LoadOptions = Omit<NonNullable<Parameters<typeof Ideogram46Pipeline.from_pretrained>[1]>, keyof Components>;
+type LoadOptions = NonNullable<Parameters<typeof Ideogram46Pipeline.from_pretrained>[1]>;
 
 /** The inputs of Ideogram46AutoBlocks for text to image. The blocks run one pass per step: there is no guider. */
 export interface Ideogram46ModularCallOptions extends Omit<Ideogram46PipelineCallOptions,
@@ -23,7 +22,7 @@ export interface Ideogram46ModularCallOptions extends Omit<Ideogram46PipelineCal
 }
 
 /** Diffusers' `Ideogram46ModularPipeline`. */
-export class Ideogram46ModularPipeline extends StreamedModularPipeline<
+export class Ideogram46ModularPipeline extends StandardModularPipeline<
   Components, LoadOptions, Ideogram46Pipeline, [Ideogram46ModularCallOptions], Promise<RawImage[]>, "text_encoder" | "transformer" | "vae"
 > {
   private constructor(path: string, options: LoadOptions) {
@@ -34,11 +33,9 @@ export class Ideogram46ModularPipeline extends StreamedModularPipeline<
     return Ideogram46Pipeline.checkAvailability(...args);
   }
 
-  /** Resolve the Ideogram46Pipeline checkpoint. Each component streams its weights on first use.
-   *  Supply replacements with `update_components`. */
+  /** Pass component overrides here to skip loading their checkpoint defaults. */
   static async from_pretrained(pretrained_model_name_or_path: string, options: LoadOptions = {}): Promise<Ideogram46ModularPipeline> {
-    await readPipelineIndex(pretrained_model_name_or_path, "Ideogram46Pipeline", options);
-    return new Ideogram46ModularPipeline(pretrained_model_name_or_path, options);
+    return new Ideogram46ModularPipeline(pretrained_model_name_or_path, options).initialize();
   }
 
   get transformer() { return this.component("transformer"); }

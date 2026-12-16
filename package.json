@@ -1,6 +1,6 @@
 {
   "name": "@huggingface/diffusers",
-  "version": "0.0.1-preview.1",
+  "version": "0.0.1-preview.2",
   "description": "Image, video and music generation in your browser with WebGPU",
   "private": false,
   "license": "Apache-2.0",

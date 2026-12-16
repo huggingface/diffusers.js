@@ -4,7 +4,9 @@ import {
   type TensorInfo,
 } from "./metadata.ts";
 import type { RangeEntry } from "../io/chunking.ts";
-import { readCachedWeightRange, readWeightRange, streamRangeChunks } from "../io/stream-range-chunks.ts";
+import { prepareLocalWeights } from "../io/local-weights.ts";
+import { readCachedWeightRange, streamRangeChunks } from "../io/stream-range-chunks.ts";
+import type { ReadCounter } from "../io/counted-reads.ts";
 import type { TensorByteSource, WeightChunk, WeightSource, WeightSourceStreamOptions } from "../weights/stream.ts";
 import type { ByteRangeOptions, ByteSource } from "../io/byte-source.ts";
 
@@ -58,6 +60,14 @@ export class LazySafeTensors implements WeightSource, TensorByteSource {
     this.dataByteLength = dataLength ?? (source.size == null ? null : source.size - dataStart);
   }
 
+  /** Independent read options over a shared header. The owner keeps the source open. */
+  borrow(wrap: (source: ByteSource) => ByteSource): LazySafeTensors {
+    return new LazySafeTensors({
+      source: { ...wrap(this.#source), async close() {} }, tensors: this.#tensors, dataStart: this.#dataStart,
+      metadata: this.metadata, headerByteLength: this.headerByteLength, dataLength: this.dataByteLength,
+    });
+  }
+
   names(): string[] { return [...this.#tensors.keys()]; }
   has(name: string): boolean { return this.#tensors.has(name); }
 
@@ -92,8 +102,7 @@ export class LazySafeTensors implements WeightSource, TensorByteSource {
     if (!Number.isSafeInteger(begin) || !Number.isSafeInteger(end) || begin < 0 || end < begin || end > length) {
       throw new SafeTensorsError(`Byte range [${begin}, ${end}) is outside tensor ${name} (${length} bytes)`);
     }
-    const absBegin = this.#dataStart + info.dataOffsets[0];
-    return readWeightRange(this.#source, absBegin + begin, absBegin + end, options);
+    return this.#read(info.dataOffsets[0] + begin, info.dataOffsets[0] + end, options);
   }
 
   async batchBytes(names: readonly string[], options?: ByteRangeOptions): Promise<Map<string, Uint8Array>> {
@@ -116,16 +125,25 @@ export class LazySafeTensors implements WeightSource, TensorByteSource {
     return out;
   }
 
-  async streamAll(
-    onChunk: (chunk: SafeTensorsChunk) => unknown | Promise<unknown>,
-    { names, ...options }: StreamAllOptions = {},
-  ): Promise<void> {
+  #entries(names?: readonly string[] | null): RangeEntry[] {
     const entries: RangeEntry[] = [];
     for (const name of names == null ? this.#tensors.keys() : new Set(names)) {
       const [begin, end] = this.#requireInfo(name).dataOffsets;
       if (begin < end) entries.push({ name, begin: this.#dataStart + begin, end: this.#dataStart + end });
     }
-    await streamRangeChunks(this.#source, entries, chunk => onChunk({
+    return entries;
+  }
+
+  /** Prepare the selected tensors once, before any uploads from this reader. */
+  async prepareLocal(names: readonly string[], reads: ReadCounter): Promise<void> {
+    this.#source = await prepareLocalWeights(this.#source, this.#dataStart, this.#entries(names), reads);
+  }
+
+  async streamAll(
+    onChunk: (chunk: SafeTensorsChunk) => unknown | Promise<unknown>,
+    { names, ...options }: StreamAllOptions = {},
+  ): Promise<void> {
+    await streamRangeChunks(this.#source, this.#entries(names), chunk => onChunk({
       ...chunk,
       tensors: chunk.tensors.map(t => ({ name: t.name, offset: t.begin - chunk.begin, length: t.end - t.begin })),
     }), options);

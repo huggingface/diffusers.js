@@ -1,26 +1,24 @@
 // Kandinsky ImageSR 2.0: one-step super-resolution (x2, x4) and same-size enhancement (x1), with the
 // API of Diffusers' modular pipeline (there is no standard pipeline):
 //
-//   const pipe = await ModularPipeline.from_pretrained("kandinskylab/Kandinsky-ImageSR-2.0-Diffusers");
-//   await pipe.load_components({ dtype: "bfloat16" });
+//   const pipe = await ModularPipeline.from_pretrained("kandinskylab/Kandinsky-ImageSR-2.0-Diffusers", { dtype: "bfloat16" });
 //   const [image] = await pipe({ image: input, upscale_factor: 4, creativity: 4, output: "images" });
 //
 // or with the GGUF denoiser:
 //
+//   const model = "kandinskylab/Kandinsky-ImageSR-2.0-Diffusers";
 //   const transformer = await KandinskyImageSRTransformer3DModel.from_single_file(
 //     "https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-GGUF/blob/main/Kandinsky-ImageSR-2.0-x1-Q8_0.gguf",
-//     { config: "kandinskylab/Kandinsky-ImageSR-2.0-Diffusers", subfolder: "transformer",
+//     { config: model, subfolder: "transformer",
 //       quantization_config: new GGUFQuantizationConfig({ compute_dtype: "bfloat16" }), dtype: "bfloat16" });
-//   await pipe.load_components({ names: ["vae", "scheduler"], dtype: "bfloat16" });
-//   pipe.update_components({ transformer });
+//   const pipe = await ModularPipeline.from_pretrained(model, { transformer, dtype: "bfloat16" });
 //
 // KandinskyImageSRBlocks' three steps run in order over every image: `vae_encoder` cuts each image
 // into overlapping tiles of `tile_size / upscale_factor` pixels, resizes each to `tile_size` and
 // encodes its latent mean; `denoise` corrects every tile in one flow step at the timestep
 // `creativity` (or `one_step_t`) selects; `decode` decodes the tiles and blends them under Hann
-// windows. As in Diffusers, each component's weights load when a call first needs them and stay on
-// the GPU unless `enable_model_cpu_offload` streams them each call; the tiles stay on the GPU until
-// each output is read back.
+// windows. The tiles stay on the GPU across stages. With CPU offload the VAE can be released
+// between encoding and decoding, leaving room for the denoiser.
 import { AutoencoderKLFlux2Gpu } from "../../models/autoencoders/autoencoder_kl_flux2_gpu.ts";
 import { FlowMatchEulerDiscreteScheduler, type FlowMatchEulerConfig } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../../pipelines/streamed-pipeline.ts";
@@ -33,6 +31,7 @@ import {
   createKandinskyImageSRTransformer,
   kandinskyImageSRTimestepRow,
   loadKandinskyImageSRTransformer,
+  prepareKandinskyImageSRTransformer,
 } from "../../models/kandinsky_imagesr/kandinsky-image-sr-transformer.ts";
 import { ImageTiles } from "../../models/kandinsky_imagesr/kandinsky-image-sr-tiles.ts";
 import { KandinskyImageSRTransformer3DModel, AutoencoderKL } from "../../models/kandinsky_imagesr/kandinsky-image-sr-components.ts";
@@ -68,7 +67,16 @@ export interface KandinskyImageSRCallOptions {
   signal?: AbortSignal;
 }
 
-type LoadOptions = StreamedLoadOptions & { readonly gguf_file?: string };
+type Components = {
+  transformer?: KandinskyImageSRTransformer3DModel;
+  vae?: AutoencoderKL;
+  scheduler?: FlowMatchEulerDiscreteScheduler;
+};
+type LoadOptions = StreamedLoadOptions & Components & { readonly gguf_file?: string; readonly dtype?: ComputeDtype };
+
+function vaeOptions(vae: AutoencoderKL) {
+  return { encoder: true, halfPrecisionQk: false, computeDtype: vae.dtype === "float32" ? "float32" : undefined } as const;
+}
 
 /** Diffusers' `KandinskyImageSRModularPipeline`, running KandinskyImageSRBlocks. */
 export class KandinskyImageSRModularPipeline extends StreamedPipeline<[KandinskyImageSRCallOptions], Promise<RawImage[]>, "transformer" | "vae"> {
@@ -84,18 +92,15 @@ export class KandinskyImageSRModularPipeline extends StreamedPipeline<[Kandinsky
     const weights = await loadKandinskyImageSRTransformer(context, source, config, reads);
     return createKandinskyImageSRTransformer(context, config, weights);
   }, denoiser => denoiser.dispose());
-  readonly #residentVae = this.component("vae", (context, reads) => {
-    const vae = this.#vae!;
-    return AutoencoderKLFlux2Gpu.load(context, vae, reads, {
-      encoder: true, halfPrecisionQk: false, computeDtype: vae.dtype === "float32" ? "float32" : undefined,
-    });
-  }, vae => vae.destroy());
+  readonly #residentVae = this.component("vae", (context, reads) =>
+    AutoencoderKLFlux2Gpu.load(context, this.#vae!, reads, vaeOptions(this.#vae!)), vae => vae.destroy());
 
   private constructor(root: string, gguf: string | undefined, options: LoadOptions) {
     super(options);
     this.#root = root;
     this.#gguf = gguf;
     this.#signal = options.signal;
+    this.update_components(options);
   }
 
   /** Check checkpoint support and WebGPU availability without fetching weights. */
@@ -103,31 +108,40 @@ export class KandinskyImageSRModularPipeline extends StreamedPipeline<[Kandinsky
     return checkStreamedPipelineAvailability(pretrained_model_name_or_path, "KandinskyImageSRModularPipeline", options);
   }
 
-  /** Create the pipeline from a supported Hub repository or snapshot URL, then call
-   *  `load_components`. For a GGUF repository, `gguf_file` selects the denoiser and
+  /** Create the pipeline from a supported Hub repository or snapshot URL. For a GGUF repository, `gguf_file` selects the denoiser and
    *  defaults to the first supported file. The base snapshot supplies the other components. */
   static async from_pretrained(pretrained_model_name_or_path: string, options: LoadOptions = {}): Promise<KandinskyImageSRModularPipeline> {
     const { root, gguf } = await readModularPipelineSnapshot(pretrained_model_name_or_path, "KandinskyImageSRModularPipeline", options);
-    return new KandinskyImageSRModularPipeline(root, gguf, options);
+    const pipe = new KandinskyImageSRModularPipeline(root, gguf, options);
+    return pipe.initialize(() => pipe.load_components({ dtype: options.vae?.dtype ?? options.dtype }));
   }
 
   /** Diffusers' `load_components`: the `names` components (default all) that `update_components`
-   *  has not supplied, in `dtype`. Their weights load at the first call. */
-  async load_components({ names = COMPONENTS, dtype = "float32" }: { names?: readonly Component[]; dtype?: ComputeDtype } = {}): Promise<void> {
+   *  has not supplied, in `dtype`. */
+  async load_components({ names = COMPONENTS, dtype = this.#vae?.dtype ?? "float32" }: { names?: readonly Component[]; dtype?: ComputeDtype } = {}): Promise<void> {
     const root = this.#root, wanted = (name: Component) => names.includes(name) && !this[name];
     const components = await loadComponents({
       transformer: !wanted("transformer") ? undefined : this.#gguf
         ? KandinskyImageSRTransformer3DModel.from_single_file(this.#gguf, { config: root, quantization_config: new GGUFQuantizationConfig(), dtype })
         : KandinskyImageSRTransformer3DModel.from_pretrained(root, { dtype }),
-      vae: wanted("vae") ? AutoencoderKL.from_pretrained(root, { dtype }) : undefined,
+      vae: names.includes("vae") && this.#vae?.dtype !== dtype ? AutoencoderKL.from_pretrained(root, { dtype }) : undefined,
       scheduler: wanted("scheduler") ? readJson<FlowMatchEulerConfig>(root, "scheduler/scheduler_config.json", this.#signal).then(c => FlowMatchEulerDiscreteScheduler.from_config(c)) : undefined,
     }, this.#signal);
     this.update_components(components);
     await this.attachContext();
+    if (names.includes("transformer")) {
+      const { source, config } = this.#transformer!;
+      await this.#residentTransformer.preload(reads => prepareKandinskyImageSRTransformer(source, config, reads));
+    }
+    if (names.includes("vae")) {
+      const vae = this.#vae!;
+      await this.#residentVae.preload(reads => AutoencoderKLFlux2Gpu.prepare(this.device, vae, reads, vaeOptions(vae)));
+    }
+    this.sealCheckpoints();
   }
 
   /** Diffusers' `update_components`: replace any component; a replaced one's resident weights are freed. */
-  update_components(components: { transformer?: KandinskyImageSRTransformer3DModel; vae?: AutoencoderKL; scheduler?: FlowMatchEulerDiscreteScheduler }): void {
+  update_components(components: Components): void {
     const { transformer, vae, scheduler } = components;
     if (transformer && transformer !== this.#transformer) {
       void this.#residentTransformer.release();

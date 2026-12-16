@@ -27,7 +27,7 @@ export interface AceStepConditionEncoderConfig {
   readonly layer_types: readonly string[] | null;
 }
 
-const SILENCE = "silence_latent";
+export const SILENCE = "silence_latent";
 
 /** Diffusers' default layer types: sliding-window attention on even layers, full on odd ones. */
 export function aceStepLayerTypes(count: number, given?: readonly string[] | null): readonly string[] {

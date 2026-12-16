@@ -6,7 +6,7 @@
  * layouts from `device.features`.
  */
 
-import { allocations, type Weight } from "../../loaders/weight-plan.ts";
+import { allocations, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
 import { alignTo4, asDataTypeName, elementCount, tensorStorageByteLength } from "../../utils/tensor.ts";
 import { Qwen3TextEncoderGpu } from "../../models/flux2/components/qwen3-text-encoder-gpu.ts";
 import { Flux2Transformer2DModelGpu } from "../../models/flux2/flux2-transformer-gpu.ts";
@@ -30,12 +30,6 @@ export interface Flux2SupportResult {
   readonly reason: string | null;
 }
 
-/** One buffer the load allocates. */
-interface PlannedBuffer {
-  readonly name: string;
-  readonly bytes: number;
-}
-
 /** The device-support verdict for `device` (a GPUAdapter, a GPUDevice, or a description of one), with a
  *  one-line reason. */
 export async function flux2CheckSupport(
@@ -47,18 +41,16 @@ export async function flux2CheckSupport(
   const ioOptions = pipelineIoOptions(options);
   // The device the specs are built for, so the loaders' `device.features.has(...)` branches resolve.
   const rt = { device: supportDevice(device) };
-  const buffers: PlannedBuffer[] = [];
 
-  // Planning reads the header's tensor descriptions only, never a weight body.
-  const collect = async (root: ResourceRoot, rel: string, plan: (header: LazySafeTensors) => { weightSpecs: Weight[] }): Promise<void> => {
+  // Availability checks have no upload. Use the same fit check on a metadata-only plan.
+  const check = async (root: ResourceRoot, rel: string, plan: (header: LazySafeTensors) => { weightSpecs: Weight[]; release(): void }) => {
     const header = await io.openSafeTensorsResource(root, rel, ioOptions);
     try {
-      const { weightSpecs } = plan(header);
-      for (const decl of allocations(weightSpecs, header)) {
-        const name = decl.name ?? "flux2.weight";
-        const bytes = alignTo4(tensorStorageByteLength(asDataTypeName(decl.dtype), elementCount(decl.shape)));
-        if (!Number.isSafeInteger(bytes)) throw new Error(`support tensor ${name} byte length exceeds safe integer storage`);
-        buffers.push({ name, bytes });
+      const weights = plan(header);
+      try {
+        return flux2BufferFit(weights.weightSpecs, header, rt.device.limits);
+      } finally {
+        weights.release();
       }
     } finally {
       await header.close();
@@ -67,42 +59,44 @@ export async function flux2CheckSupport(
 
   const read: ReadJson = (root, rel) => io.readJsonResource(root, rel, ioOptions);
   const given = options.components;
+  let reason: string | null = null;
   if (given?.text_encoder !== null) {
     const { config, source } = given?.text_encoder ?? await Qwen3ForCausalLM.read(modelRoot, read);
-    await collect(source.root, `${Qwen3ForCausalLM.subfolder}/model.safetensors`, () => Qwen3TextEncoderGpu.planWeights(rt, config));
+    reason = await check(source.root, `${Qwen3ForCausalLM.subfolder}/model.safetensors`, () => Qwen3TextEncoderGpu.planWeights(rt, config));
   }
 
-  if (given?.transformer !== null) {
+  if (!reason && given?.transformer !== null) {
     const { config, source } = given?.transformer ?? await Flux2Transformer2DModel.read(modelRoot, read);
-    await collect(source.root, `${Flux2Transformer2DModel.subfolder}/diffusion_pytorch_model.safetensors`, (header) =>
+    reason = await check(source.root, `${Flux2Transformer2DModel.subfolder}/diffusion_pytorch_model.safetensors`, (header) =>
       Flux2Transformer2DModelGpu.planWeights(rt, config, header));
   }
 
-  if (given?.vae !== null) {
+  if (!reason && given?.vae !== null) {
     const { config, source } = given?.vae ?? await AutoencoderKLFlux2.read(modelRoot, read);
-    await collect(source.root, "vae/diffusion_pytorch_model.safetensors", (header) =>
+    reason = await check(source.root, "vae/diffusion_pytorch_model.safetensors", (header) =>
       AutoencoderKLFlux2Gpu.planWeights(rt, config, header));
   }
 
-  return bufferFit(buffers, rt.device.limits);
+  return { ok: !reason, reason };
 }
 
-/**
- * Every buffer against the device's allocation ceiling, then every buffer a kernel binds whole against
- * the (lower) per-binding ceiling: the first that does not fit is the reason.
- */
-function bufferFit(buffers: readonly PlannedBuffer[], limits: DeviceCapabilities["limits"]): Flux2SupportResult {
-  const { maxBufferSize, maxStorageBufferBindingSize } = limits;
-  const unallocatable = buffers.find((buffer) => buffer.bytes > maxBufferSize);
-  const unbindable = buffers.find((buffer) => buffer.bytes > maxStorageBufferBindingSize);
-  const gap = unallocatable
-    ? `tensor ${unallocatable.name} needs a ${megabytes(unallocatable.bytes)} buffer, over this device's ${megabytes(maxBufferSize)} maxBufferSize`
-    : unbindable
-      ? `tensor ${unbindable.name} needs a ${megabytes(unbindable.bytes)} storage binding, over this device's ${megabytes(maxStorageBufferBindingSize)} maxStorageBufferBindingSize`
-      : null;
-  return gap === null
-    ? { ok: true, reason: null }
-    : { ok: false, reason: `${gap} — it can't run here. Try Chrome or Edge with up-to-date GPU drivers.` };
+/** Check one component before any upload. Prefer a buffer-size error to a binding-size error. */
+export function flux2BufferFit(weights: readonly Weight[], header: WeightOptions["safeTensors"],
+  { maxBufferSize, maxStorageBufferBindingSize }: DeviceCapabilities["limits"]): string | null {
+  let gap: string | undefined;
+  for (const decl of allocations(weights, header)) {
+    const name = decl.name ?? "flux2.weight";
+    const bytes = alignTo4(tensorStorageByteLength(asDataTypeName(decl.dtype), elementCount(decl.shape)));
+    if (!Number.isSafeInteger(bytes)) throw new Error(`support tensor ${name} byte length exceeds safe integer storage`);
+    if (bytes > maxBufferSize) {
+      gap = `tensor ${name} needs a ${megabytes(bytes)} buffer, over this device's ${megabytes(maxBufferSize)} maxBufferSize`;
+      break;
+    }
+    if (!gap && bytes > maxStorageBufferBindingSize) {
+      gap = `tensor ${name} needs a ${megabytes(bytes)} storage binding, over this device's ${megabytes(maxStorageBufferBindingSize)} maxStorageBufferBindingSize`;
+    }
+  }
+  return gap ? `${gap} — it can't run here. Try Chrome or Edge with up-to-date GPU drivers.` : null;
 }
 
 function megabytes(bytes: number): string {

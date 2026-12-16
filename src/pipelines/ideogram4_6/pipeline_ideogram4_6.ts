@@ -12,10 +12,12 @@ import { readLora, uploadLora, type LoraAdapter } from "../../loaders/lora-weigh
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
-import { QWEN3_VL_BASE_EMBEDDING, readQwen3TextEmbeddings } from "../../models/text_encoders/qwen3.ts";
-import { loadQwen3VLNf4, Qwen3VLModel } from "../../models/text_encoders/qwen3_vl.ts";
+import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
+import { QWEN3_VL_BASE_EMBEDDING } from "../../models/text_encoders/qwen3.ts";
+import { nf4WeightNames } from "../../quantizers/bnb/nf4.ts";
+import { loadQwen3VLNf4, qwen3VLNf4Plan, Qwen3VLModel } from "../../models/text_encoders/qwen3_vl.ts";
 import {
-  createIdeogram46Transformer, ideogram46LoraShapes, Ideogram46Transformer2DModel, loadIdeogram46Transformer,
+  createIdeogram46Transformer, ideogram46LoraShapes, Ideogram46Transformer2DModel, loadIdeogram46Transformer, transformerPlan,
 } from "../../models/transformers/transformer_ideogram4_6.ts";
 import { AutoencoderKLFlux2Gpu } from "../../models/autoencoders/autoencoder_kl_flux2_gpu.ts";
 
@@ -145,7 +147,7 @@ export type Ideogram46Components = Pick<Ideogram46Pipeline, "transformer" | "tex
  *   const { images } = await pipe({ prompt, height: 1024, width: 1024, generator: new Generator().manual_seed(0) });
  *   await images[0].save("image.png");
  *
- * Each component's weights stream onto the GPU the first time a call needs them and stay there;
+ * Weights load in `from_pretrained` and stay resident;
  * see `enable_model_cpu_offload`.
  */
 export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCallOptions], Promise<Ideogram46PipelineOutput<RawImage[] | Float32Array>>, "text_encoder" | "transformer" | "vae"> {
@@ -157,8 +159,15 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
   scheduler: FlowMatchEulerDiscreteScheduler;
   readonly #lora = new LoraAdapters<LoraAdapter>();
 
-  readonly #text = this.component("text_encoder", (context, reads) =>
-    loadQwen3VLNf4(context, { ...this.text_encoder.source, reads }, this.text_encoder.config.text_config, TEXT_DEPTH));
+  readonly #text = this.textEncoder(
+    reads => {
+      const { source, config: { text_config } } = this.text_encoder;
+      const select = (names: readonly string[]) => [
+        QWEN3_VL_BASE_EMBEDDING, ...nf4WeightNames(qwen3VLNf4Plan(text_config, TEXT_DEPTH), names),
+      ];
+      return loadBf16Embeddings({ ...source, reads, select }, QWEN3_VL_BASE_EMBEDDING, text_config);
+    },
+    (context, reads) => loadQwen3VLNf4(context, { ...this.text_encoder.source, reads }, this.text_encoder.config.text_config, TEXT_DEPTH));
   readonly #transformer = this.component("transformer", (context, reads) =>
     loadIdeogram46Transformer(context, { ...this.transformer.source, reads }, this.transformer.config));
   readonly #vae = this.component("vae", (context, reads) =>
@@ -188,7 +197,7 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
 
   /**
    * Load a supported Hub repository or snapshot URL. Supplied components replace
-   * their counterparts in the snapshot. Weights stream during generation, when
+   * their counterparts in the snapshot. Weights load in `from_pretrained`, when
    * `progress_callback` reports loading progress and `signal` can cancel reads. The repo is
    * gated: as in Diffusers, `token` is an access token that can read it, sent to the Hub only.
    */
@@ -210,7 +219,14 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
       tokenizer: readTokenizer(),
       scheduler: options.scheduler ?? readSchedulerConfig().then(FlowMatchEulerDiscreteScheduler.from_config),
     }, options.signal);
-    return new Ideogram46Pipeline(components, config, options).attach();
+    const pipe = new Ideogram46Pipeline(components, config, options);
+    return pipe.attach(async () => {
+      await pipe.#text.preload();
+      await pipe.#transformer.preload({
+        ...pipe.transformer.source, select: names => nf4WeightNames(transformerPlan(pipe.transformer.config), names),
+      });
+      await pipe.#vae.preload(reads => AutoencoderKLFlux2Gpu.prepare(pipe.device, pipe.vae, reads, { patchLayout: "channels_last" }));
+    });
   }
 
   get vae_scale_factor(): number { return 2 ** (this.vae.config.block_out_channels.length - 1); }
@@ -251,13 +267,8 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
 
   async #encodePrompt(options: Ideogram46PipelineCallOptions): Promise<KernelGpuTensor> {
     this.stage(options, "text_encoder");
-    const { source } = this.text_encoder, config = this.text_encoder.config.text_config;
     const inputIds = tokenizeIdeogram46Prompt(this.tokenizer, options.prompt, this.config.max_sequence_length);
-    // Only the prompt's embedding rows are read each call. Decoder weights can stay resident.
-    const signal = this.loadSignal;
-    signal?.throwIfAborted();
-    const [embeddings] = await readQwen3TextEmbeddings({ ...source, signal }, config, [inputIds], QWEN3_VL_BASE_EMBEDDING);
-    signal?.throwIfAborted();
+    const [embeddings] = await this.embeddings!([inputIds], this.loadSignal);
 
     // The pipeline owns these states so they survive text encoder offload.
     const states = this.context.zeros({ dtype: "float32", shape: [inputIds.length, this.transformer.config.llm_features_dim] });

@@ -52,6 +52,8 @@ export interface ByteSource {
   ): Promise<void>;
   readAll?(options?: ByteRangeOptions): Promise<Uint8Array>;
   readTensor(begin: number, end: number): Promise<Uint8Array | null>;
+  /** Stream a cached range into mapped storage. False denotes a cache miss. */
+  readTensorInto?(begin: number, end: number, destination: Uint8Array, signal?: AbortSignal): Promise<boolean>;
   /**
    * True only when `writeTensor` stops retaining/reading its supplied view
    * before the returned promise settles. Direct destinations may be detached
@@ -59,7 +61,7 @@ export interface ByteSource {
    * wrapper) MUST explicitly advertise this capability to receive one.
    */
   readonly writeTensorAcceptsEphemeralBytes?: true;
-  /** Persist `bytes` for this range. Without the capability above, existing
+  /** Persist `bytes` for this range. Return false on a best-effort write failure. Without the capability above, existing
    * implementations remain free to retain the view after resolution. */
   writeTensor(begin: number, end: number, bytes: Uint8Array): Promise<unknown>;
   /**

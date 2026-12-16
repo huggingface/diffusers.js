@@ -1,14 +1,18 @@
-// Pipelines load each component on first use and can offload it between stages.
+// Load all components before returning a pipeline. Offloaded components reload at their next use.
 import { createPipelineDevice } from "./pipeline-runtime.ts";
+import { ComponentCheckpoints, pipelineReads, placement, type DeviceMap } from "../loaders/checkpoints.ts";
+import { prepareComponent, type ComponentSource } from "../loaders/component-weights.ts";
 import { Callable } from "./callable.ts";
 import { createContext, type KernelContext } from "@huggingface/kernels";
-import { readProgress, type ReadCounter } from "../utils/io/counted-reads.ts";
+import type { ReadCounter } from "../utils/io/counted-reads.ts";
 import type { LoadProgressEvent, PipelineProgressCallback, PipelineStage } from "./progress.ts";
 import { ResidentLayerGroups, ResidentWeights, waitForReleases } from "../loaders/resident-weights.ts";
 
 /** `from_pretrained`'s options shared by these pipelines. */
 export interface StreamedLoadOptions {
   readonly revision?: string;
+  /** Initial weight placement. Both modes execute on WebGPU. */
+  readonly device_map?: DeviceMap;
   /** Not in Diffusers: a WebGPU device to run on, which stays the caller's. Without one, the
    *  pipeline creates its own. */
   readonly device?: GPUDevice;
@@ -36,10 +40,17 @@ export function deviceContext(device: GPUDevice, source: { readonly adapter?: GP
 /** The components whose weights these pipelines stream, as Diffusers names them. */
 export type StreamedComponent = "text_encoder" | "condition_encoder" | "transformer" | "unet" | "vae";
 
+type LocalWeights = ComponentSource | ((reads: ReadCounter) => Promise<void>);
+type Embeddings = (prompts: readonly Uint32Array[], signal?: AbortSignal) => Promise<Float32Array[]>;
+type ReadEmbeddings = (reads: ReadCounter) => Promise<Embeddings>;
+
 type PipelineContext = Awaited<ReturnType<typeof createPipelineDevice>>;
 
 export abstract class StreamedPipeline<Args extends unknown[], Result, Component extends StreamedComponent = StreamedComponent> extends Callable<Args, Result> {
   readonly #load: StreamedLoadOptions;
+  protected readonly cpuPlacement: boolean;
+  readonly #files = new Map<StreamedComponent, ComponentCheckpoints>();
+  #closing = Promise.resolve();
   readonly #resident: { component: StreamedComponent; weights: { release(): void | Promise<void> } }[] = [];
   #context?: KernelContext;
   readonly #owner = new ResidentWeights<PipelineContext>(owner => owner.release());
@@ -54,6 +65,7 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
   constructor(load: StreamedLoadOptions) {
     super();
     this.#load = load;
+    this.cpuPlacement = placement(load.device_map) === "cpu";
   }
 
   /** A supplied device stays with its caller. Otherwise the pipeline owns the device too. */
@@ -73,10 +85,56 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
     this.#context = context;
   }
 
-  /** Attach the device context and return this pipeline. */
-  protected async attach(): Promise<this> {
-    await this.attachContext();
-    return this;
+  /** CPU placement gathers only prompt rows from the local checkpoint. */
+  protected embeddings?: Embeddings;
+
+  /** Replacement components also start locally when offload is already enabled. */
+  #loadsOnCpu(name: StreamedComponent): boolean {
+    return this.cpuPlacement || this.offloads(name);
+  }
+
+  protected async prepare(name: StreamedComponent, source: LocalWeights): Promise<void> {
+    if (this.#files.get(name)?.sealed) return;
+    try {
+      await this.stream(name, typeof source === "function" ? source : reads => prepareComponent(name, source, reads));
+      this.#files.get(name)!.seal();
+    } catch (error) {
+      this.forget(name);
+      throw error;
+    }
+  }
+
+  protected forget(name: StreamedComponent): void {
+    const files = this.#files.get(name);
+    if (!files) return;
+    this.#files.delete(name);
+    this.#closing = waitForReleases([this.#closing, files.close()]);
+    void this.#closing.catch(() => {}); // dispose() reports any failure.
+  }
+
+  protected sealCheckpoints(): void {
+    for (const files of this.#files.values()) files.seal();
+  }
+
+  /** Load in component order to bound temporary upload memory. A rejected load owns its cleanup. */
+  protected async attach(preload: () => Promise<void>): Promise<this> {
+    return this.initialize(async () => {
+      await this.attachContext();
+      await preload();
+    });
+  }
+
+  protected async initialize(load: () => Promise<void>): Promise<this> {
+    try {
+      this.loadSignal?.throwIfAborted();
+      await load();
+      this.sealCheckpoints();
+      this.loadSignal?.throwIfAborted();
+      return this;
+    } catch (error) {
+      await this.dispose();
+      throw error;
+    }
   }
 
   /** The pipeline's own context, for what outlives a component: a call's latents, say, which
@@ -121,12 +179,35 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
     return { use: () => weights.use(() => this.newContext()), done: () => weights.done() };
   }
 
+  /** Keep prompt lookup independent of the encoder's GPU lifetime. */
+  protected textEncoder<T>(readRows: ReadEmbeddings, load: (context: KernelContext, reads: ReadCounter) => Promise<T>,
+    dispose?: (value: T) => void | Promise<void>) {
+    const prepare = async (reads: ReadCounter) => { this.embeddings ??= await readRows(reads); };
+    const encoder = this.component("text_encoder", async (context, reads) => {
+      await prepare(reads);
+      return load(context, reads);
+    }, dispose);
+    return { preload: () => encoder.preload(prepare), run: encoder.run };
+  }
+
   /** Text encoders that load a group of layers at a time can keep each group between calls.
    *  When offloading, the encoder frees each group as it goes, then we release its context. */
   protected streamedTextEncoder() {
     const contexts = this.componentContext("text_encoder");
     const layers = this.resident("text_encoder", new ResidentLayerGroups());
     return {
+      preload: async (readRows: ReadEmbeddings,
+        loadLayers: (context: KernelContext, layers: ResidentLayerGroups, reads: ReadCounter) => Promise<void>) => {
+        if (this.embeddings) return;
+        if (this.#loadsOnCpu("text_encoder")) {
+          return this.prepare("text_encoder", async reads => { this.embeddings = await readRows(reads); });
+        }
+        await this.stream("text_encoder", async reads => {
+          const rows = await readRows(reads);
+          await loadLayers(await contexts.use(), layers, reads);
+          this.embeddings = rows;
+        });
+      },
       run: async <R>(encode: (context: KernelContext, layers?: ResidentLayerGroups, reads?: ReadCounter) => Promise<R>) => {
         const context = await contexts.use();
         const resident = this.offloads("text_encoder") ? undefined : layers;
@@ -185,14 +266,20 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
     report?.({ phase: "open", component });
     // Opening a component can trigger cancellation before its first read.
     signal?.throwIfAborted();
-    const loaded = await load(readProgress((progress) => report?.({ phase: "download", component, ...progress }), signal));
+    let files: ComponentCheckpoints | undefined;
+    if (component !== "lora") {
+      files = this.#files.get(component);
+      if (!files) this.#files.set(component, files = new ComponentCheckpoints(this.#loadsOnCpu(component)));
+    }
+    const reads = pipelineReads(files, signal, progress => report?.({ phase: "download", component, ...progress }));
+    const loaded = await load(reads);
     report?.({ phase: "loaded", component });
     return loaded;
   }
 
   /** Register a lazy component with its own context. Only pipeline-owned tensors may
    *  outlive run(): offloading can destroy this context as soon as the stage finishes. */
-  protected component<T>(name: Component, load: (context: KernelContext, reads: ReadCounter) => Promise<T>,
+  protected component<T>(name: StreamedComponent, load: (context: KernelContext, reads: ReadCounter) => Promise<T>,
     dispose?: (value: T) => void | Promise<void>) {
     type Loaded = { context: KernelContext; value: T };
     const release = async ({ context, value }: Loaded) => {
@@ -220,16 +307,26 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
       }
     };
     return {
+      preload: async (source: LocalWeights) => {
+        if (this.#loadsOnCpu(name)) await this.prepare(name, source);
+        else await resident.use(open);
+      },
       run: async <R>(use: (value: T, context: KernelContext) => Promise<R>): Promise<R> => {
         const { context, value } = await resident.use(open);
         try {
           this.loadSignal?.throwIfAborted();
           return await use(value, context);
         } finally {
-          resident.done();
+          if (this.offloads(name)) {
+            try { await context.device.queue.onSubmittedWorkDone(); }
+            finally { await resident.release(); }
+          }
         }
       },
-      release: () => resident.release(),
+      release: () => {
+        this.forget(name);
+        return resident.release();
+      },
     };
   }
 
@@ -240,13 +337,19 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
    * from streaming but needs room for all of them. Components in `_exclude_from_cpu_offload` stay.
    */
   enable_model_cpu_offload(): void {
+    // Validate all backups before releasing even one GPU allocation.
+    for (const [component, files] of this.#files) {
+      if (!(this._exclude_from_cpu_offload as readonly StreamedComponent[]).includes(component)) files.requireLocal(component);
+    }
     this.#offload = true;
     for (const { component, weights } of this.#resident) if (this.offloads(component)) weights.release();
   }
 
   /** Release resident weights, then destroy the context and the device this pipeline created. */
   dispose(): Promise<void> {
+    this.embeddings = undefined;
     return this.#disposal ??= waitForReleases(this.#resident.map(async ({ weights }) => weights.release()))
+      .finally(() => waitForReleases([this.#closing, ...Array.from(this.#files.values(), files => files.close())]))
       .finally(() => this.#owner.release());
   }
 }

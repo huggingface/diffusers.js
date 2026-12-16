@@ -6,6 +6,7 @@
  *  256-channel stages are taesd's `Block`, or in the `_tinier` checkpoints its `SuperBlock`; the
  *  loaded weights say which. */
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
+import { openPipelineSafe } from "../../loaders/component-weights.ts";
 import { getPipelineIo } from "../../pipelines/pipeline-runtime.ts";
 import { assertSourceDtype, sourceBytesToFloat32 } from "../../utils/dtypes/float.ts";
 import { ComponentBase, readJson, resolvePretrained, resolveSnapshot } from "../../loaders/hub.ts";
@@ -90,11 +91,15 @@ export class AutoencoderTiny extends ComponentBase<AutoencoderTinyConfig, { read
   }
 }
 
+export function tinyDecoderWeights(names: readonly string[]) {
+  return names.filter(name => name.startsWith("decoder."));
+}
+
 /** Every weight as f32. ONNX's SpaceToDepth puts the block offset before the channel where
  *  PyTorch's PixelUnshuffle puts it after, so the first encoder convolution's input channels are
  *  reordered to match. */
-async function loadWeights(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter): Promise<Record<string, KernelGpuTensor>> {
-  const source = await getPipelineIo().openSafeTensorsResource(tiny.source.root, tiny.source.file, { reads });
+async function loadWeights(context: KernelContext, tiny: AutoencoderTiny, reads: ReadCounter | undefined, decodeOnly: boolean): Promise<Record<string, KernelGpuTensor>> {
+  const source = await openPipelineSafe(tiny.source.root, tiny.source.file, reads);
   const weights: Record<string, KernelGpuTensor> = {};
   try {
     await source.streamAll(({ bytes, tensors }) => {
@@ -114,7 +119,7 @@ async function loadWeights(context: KernelContext, tiny: AutoencoderTiny, reads?
         }
         weights[name] = context.constant({ shape, data: values });
       }
-    }, { signal: reads?.signal });
+    }, { signal: reads?.signal, names: decodeOnly ? tinyDecoderWeights(source.names()) : undefined });
     return weights;
   } finally {
     await source.close();
@@ -213,10 +218,10 @@ export class AutoencoderTinyCoder {
   }
 
   /** Load the coder into `context`, which it then owns: a failed load destroys it. */
-  static async load(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter): Promise<AutoencoderTinyCoder> {
+  static async load(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter, decodeOnly = false): Promise<AutoencoderTinyCoder> {
     try {
       // Drain uploads before destroying the context if either load fails.
-      const [ops, weights] = await Promise.allSettled([loadOps(), loadWeights(context, tiny, reads)]);
+      const [ops, weights] = await Promise.allSettled([loadOps(), loadWeights(context, tiny, reads, decodeOnly)]);
       if (weights.status === "rejected") throw weights.reason;
       if (ops.status === "rejected") throw ops.reason;
       return new AutoencoderTinyCoder(context, tiny.config, weights.value, ops.value);
