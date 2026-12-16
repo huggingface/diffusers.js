@@ -272,6 +272,17 @@ interface PipelineLoadOptions {
   signal?: AbortSignal;
 }
 
+/** Standard and modular pipelines share the same offload policy. */
+interface PipelineOffload<Component extends string = "text_encoder" | "transformer" | "vae"> {
+  /** Release each component after its stage and upload it from local storage on next use.
+   *  Set `device_map` to `"cpu"` in `from_pretrained` to avoid the initial GPU peak.
+   *  Once enabled, offload stays active for the lifetime of the pipeline. */
+  enable_model_cpu_offload(): void;
+  /** Components to keep on the GPU between stages. Set this before enabling offload.
+   *  For example, `["transformer"]` keeps the denoiser resident on a transformer pipeline. */
+  _exclude_from_cpu_offload: readonly Component[];
+}
+
 /** A tensor that stays on a pipeline's GPU device, such as `encode_prompt`'s hidden states. It
  *  belongs to the device rather than the pipeline, so on a `device` you passed it outlives the
  *  pipeline (release it with `destroy()`); on a pipeline that created its own device, it is
@@ -461,7 +472,7 @@ export interface QwenImagePipelineOutput<TImages = RawImage[]> {
   images: TImages;
 }
 
-export interface QwenImage21Pipeline {
+export interface QwenImage21Pipeline extends PipelineOffload {
   (options: QwenImage21PipelineCallOptions & { output_type: "latent" }): Promise<QwenImagePipelineOutput<Float32Array>>;
   (options: QwenImage21PipelineCallOptions & { output_type?: "pil" }): Promise<QwenImagePipelineOutput>;
   (options: QwenImage21PipelineCallOptions): Promise<QwenImagePipelineOutput<RawImage[] | Float32Array>>;
@@ -515,15 +526,6 @@ export declare class QwenImage21Pipeline {
   unload_lora_weights(): void;
   disable_lora(): void;
   enable_lora(): void;
-  /** Diffusers' `enable_model_cpu_offload`: free each component's weights after the stage that uses
-   *  them and stream them again on the next call, so about one component is on the GPU at a time.
-   *  Without it, components stay on the GPU once loaded. Components named in
-   *  `_exclude_from_cpu_offload` stay too. One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  /** Diffusers' `_exclude_from_cpu_offload`: the components (`"text_encoder"`, `"transformer"`,
-   *  `"vae"`) `enable_model_cpu_offload` keeps on the GPU, e.g. `["transformer"]` so only the text
-   *  encoder and VAE stream each call. */
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
   dispose(): Promise<void>;
 }
@@ -612,7 +614,7 @@ export interface Flux2PipelineOutput<TImages = RawImage[]> {
   images: TImages;
 }
 
-export interface Flux2KleinPipeline {
+export interface Flux2KleinPipeline extends PipelineOffload {
   (options: Flux2KleinPipelineCallOptions & { output_type: "latent" }): Promise<Flux2PipelineOutput<Float32Array>>;
   (options: Flux2KleinPipelineCallOptions & { output_type?: "pil" }): Promise<Flux2PipelineOutput>;
   (options: Flux2KleinPipelineCallOptions): Promise<Flux2PipelineOutput<RawImage[] | Float32Array>>;
@@ -621,9 +623,6 @@ export interface Flux2KleinPipeline {
 /** Diffusers' `Flux2KleinPipeline`, for the Bonsai image checkpoints (text-to-image only; no LoRA). */
 export declare class Flux2KleinPipeline {
   private constructor();
-  /** Release each component after use. Set device_map to "cpu" to avoid the initial GPU peak. */
-  enable_model_cpu_offload(): void;
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   readonly transformer: Flux2Transformer2DModel | null;
   readonly text_encoder: Qwen3ForCausalLM | null;
   /** Null when loaded with `text_encoder: null` and given no tokenizer. */
@@ -711,7 +710,7 @@ export interface Flux3DistilledCallOptions {
   signal?: AbortSignal;
 }
 
-export interface Flux3DistilledModularPipeline {
+export interface Flux3DistilledModularPipeline extends PipelineOffload {
   (options: Flux3DistilledCallOptions): Promise<RawImage[]>;
 }
 
@@ -743,13 +742,6 @@ export declare class Flux3DistilledModularPipeline {
   readonly tokenizer: Qwen3VLProcessor | null;
   readonly vae: AutoencoderKLFlux2 | null;
   readonly scheduler: FlowMatchEulerDiscreteScheduler;
-  /** Diffusers' `enable_model_cpu_offload` (its modular pipelines offload through a ComponentsManager):
-   *  free each component's weights after the stage that uses them and stream them again on the next
-   *  call, so about one component is on the GPU at a time. Without it, components stay on the GPU.
-   *  Components named in `_exclude_from_cpu_offload` stay too. One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  /** Diffusers' `_exclude_from_cpu_offload`: the components `enable_model_cpu_offload` keeps on the GPU. */
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
   dispose(): Promise<void>;
 }
@@ -808,7 +800,7 @@ export interface KandinskyImageSRCallOptions {
   signal?: AbortSignal;
 }
 
-export interface KandinskyImageSRModularPipeline {
+export interface KandinskyImageSRModularPipeline extends PipelineOffload<"transformer" | "vae"> {
   (options: KandinskyImageSRCallOptions): Promise<RawImage[]>;
 }
 
@@ -837,12 +829,6 @@ export declare class KandinskyImageSRModularPipeline {
   readonly vae_scale_factor: number;
   /** The output tile side in pixels. */
   readonly tile_size: number;
-  /** Not in Diffusers' modular pipelines (which offload through a ComponentsManager): free each
-   *  component's GPU weights after its stage and stream them from local storage on next use, except those in
-   *  `_exclude_from_cpu_offload`. One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  /** Not in Diffusers' modular pipelines: components `enable_model_cpu_offload` keeps on the GPU. */
-  _exclude_from_cpu_offload: readonly ("transformer" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
   dispose(): Promise<void>;
 }
@@ -927,7 +913,7 @@ export interface WanPipelineOutput<TFrames = RawImage[][]> {
   frames: TFrames;
 }
 
-export interface WanPipeline {
+export interface WanPipeline extends PipelineOffload {
   (options: WanPipelineCallOptions & { output_type: "latent" }): Promise<WanPipelineOutput<Float32Array>>;
   (options: WanPipelineCallOptions & { output_type?: "pil" }): Promise<WanPipelineOutput>;
   (options: WanPipelineCallOptions): Promise<WanPipelineOutput<RawImage[][] | Float32Array>>;
@@ -977,13 +963,6 @@ export declare class WanPipeline {
   load_lora_weights(path: string, options?: { weight_name?: string; adapter_name?: string; revision?: string }): Promise<void>;
   set_adapters(adapter_names: string | readonly string[], adapter_weights?: number | readonly number[]): void;
   unload_lora_weights(): void;
-  /** Diffusers' `enable_model_cpu_offload`: free each component's weights after the stage that uses
-   *  them and stream them again on the next call, so about one component is on the GPU at a time.
-   *  Without it, components stay on the GPU. Components named in `_exclude_from_cpu_offload` stay too.
-   *  One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  /** Diffusers' `_exclude_from_cpu_offload`: the components `enable_model_cpu_offload` keeps on the GPU. */
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
   dispose(): Promise<void>;
 }
@@ -1072,7 +1051,7 @@ export interface AudioPipelineOutput<TAudios = RawAudio[]> {
   audios: TAudios;
 }
 
-export interface AceStepPipeline {
+export interface AceStepPipeline extends PipelineOffload<"text_encoder" | "condition_encoder" | "transformer" | "vae"> {
   (options: AceStepPipelineCallOptions & { output_type: "latent" }): Promise<AudioPipelineOutput<Float32Array>>;
   (options: AceStepPipelineCallOptions & { output_type?: "pt" }): Promise<AudioPipelineOutput>;
   (options: AceStepPipelineCallOptions): Promise<AudioPipelineOutput<RawAudio[] | Float32Array>>;
@@ -1106,13 +1085,6 @@ export declare class AceStepPipeline {
     vae?: AutoencoderOobleck;
     scheduler?: FlowMatchEulerDiscreteScheduler;
   }): Promise<AceStepPipeline>;
-  /** Diffusers' `enable_model_cpu_offload`: free each component's weights after the stage that uses
-   *  them and stream them again on the next call, so about one component is on the GPU at a time.
-   *  Without it, components stay on the GPU. Components named in `_exclude_from_cpu_offload` stay too.
-   *  One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  /** Diffusers' `_exclude_from_cpu_offload`: the components `enable_model_cpu_offload` keeps on the GPU. */
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "condition_encoder" | "transformer" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
   dispose(): Promise<void>;
 }
@@ -1160,7 +1132,7 @@ export interface DreamLitePipelineOutput<TImages = RawImage[]> {
   images: TImages;
 }
 
-export interface DreamLiteMobilePipeline {
+export interface DreamLiteMobilePipeline extends PipelineOffload<"text_encoder" | "unet" | "vae"> {
   (options: DreamLiteMobilePipelineCallOptions & { output_type: "latent" }): Promise<DreamLitePipelineOutput<Float32Array>>;
   (options: DreamLiteMobilePipelineCallOptions & { output_type?: "pil" }): Promise<DreamLitePipelineOutput>;
   (options: DreamLiteMobilePipelineCallOptions): Promise<DreamLitePipelineOutput<RawImage[] | Float32Array>>;
@@ -1192,13 +1164,6 @@ export declare class DreamLiteMobilePipeline {
     vae?: AutoencoderTiny;
     scheduler?: FlowMatchEulerDiscreteScheduler;
   }): Promise<DreamLiteMobilePipeline>;
-  /** Diffusers' `enable_model_cpu_offload`: free each component's weights after the stage that uses
-   *  them and stream them again on the next call, so about one component is on the GPU at a time.
-   *  Without it, components stay on the GPU. Components named in `_exclude_from_cpu_offload` stay too.
-   *  One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  /** Diffusers' `_exclude_from_cpu_offload`: the components `enable_model_cpu_offload` keeps on the GPU. */
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "unet" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
   dispose(): Promise<void>;
 }
@@ -1263,7 +1228,7 @@ export interface Ideogram46PipelineOutput<TImages = RawImage[]> {
   images: TImages;
 }
 
-export interface Ideogram46Pipeline {
+export interface Ideogram46Pipeline extends PipelineOffload {
   (options: Ideogram46PipelineCallOptions & { output_type: "latent" }): Promise<Ideogram46PipelineOutput<Float32Array>>;
   (options: Ideogram46PipelineCallOptions & { output_type?: "pil" }): Promise<Ideogram46PipelineOutput>;
   (options: Ideogram46PipelineCallOptions): Promise<Ideogram46PipelineOutput<RawImage[] | Float32Array>>;
@@ -1317,13 +1282,6 @@ export declare class Ideogram46Pipeline {
   unload_lora_weights(): void;
   disable_lora(): void;
   enable_lora(): void;
-  /** Diffusers' `enable_model_cpu_offload`: free each component's weights after the stage that uses
-   *  them and stream them again on the next call, so about one component is on the GPU at a time.
-   *  Without it, components stay on the GPU. Components named in `_exclude_from_cpu_offload` stay too.
-   *  One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  /** Diffusers' `_exclude_from_cpu_offload`: the components `enable_model_cpu_offload` keeps on the GPU. */
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
   dispose(): Promise<void>;
 }
@@ -1350,7 +1308,7 @@ export interface QwenImage21ModularCallOptions extends Omit<QwenImage21PipelineC
   output?: "images";
 }
 
-export interface QwenImage21ModularPipeline {
+export interface QwenImage21ModularPipeline extends PipelineOffload {
   (options: QwenImage21ModularCallOptions): Promise<RawImage[]>;
 }
 
@@ -1385,9 +1343,6 @@ export declare class QwenImage21ModularPipeline {
   unload_lora_weights: QwenImage21Pipeline["unload_lora_weights"];
   disable_lora: QwenImage21Pipeline["disable_lora"];
   enable_lora: QwenImage21Pipeline["enable_lora"];
-  /** As `QwenImage21Pipeline`'s, also before `load_components`. One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device; `load_components` loads again. */
   dispose(): Promise<void>;
 }
@@ -1409,7 +1364,7 @@ export interface Flux2KleinModularCallOptions extends Omit<Flux2KleinPipelineCal
   output?: "images";
 }
 
-export interface Flux2KleinModularPipeline {
+export interface Flux2KleinModularPipeline extends PipelineOffload {
   (options: Flux2KleinModularCallOptions): Promise<RawImage[]>;
 }
 
@@ -1418,9 +1373,6 @@ export interface Flux2KleinModularPipeline {
  *  which Diffusers reads as the base model's guided `Flux2KleinBaseModularPipeline`; they are distilled. */
 export declare class Flux2KleinModularPipeline {
   private constructor();
-  /** Release each component after use. Set device_map to "cpu" to avoid the initial GPU peak. */
-  enable_model_cpu_offload(): void;
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   static checkAvailability: typeof Flux2KleinPipeline.checkAvailability;
   /** Accepts the same load options and component overrides as `Flux2KleinPipeline.from_pretrained`. */
   static from_pretrained(pretrained_model_name_or_path: string, options?: NonNullable<Parameters<typeof Flux2KleinPipeline.from_pretrained>[1]>): Promise<Flux2KleinModularPipeline>;
@@ -1450,7 +1402,7 @@ export interface WanModularCallOptions extends Omit<WanPipelineCallOptions,
   output?: "videos";
 }
 
-export interface WanModularPipeline {
+export interface WanModularPipeline extends PipelineOffload {
   (options: WanModularCallOptions): Promise<RawImage[][]>;
 }
 
@@ -1458,10 +1410,9 @@ export interface WanModularPipeline {
 export declare class WanModularPipeline {
   private constructor();
   static checkAvailability: typeof WanPipeline.checkAvailability;
-  /** Loads all required weights. The options are `WanPipeline.from_pretrained`'s but the
-   *  components, which `update_components` supplies. */
+  /** Accepts the same load options and component overrides as `WanPipeline.from_pretrained`. */
   static from_pretrained(pretrained_model_name_or_path: string, options?: NonNullable<Parameters<typeof WanPipeline.from_pretrained>[1]>): Promise<WanModularPipeline>;
-  /** Reuse loaded components and load any missing ones. */
+  /** Changing the denoiser precision reloads the pipeline. Pass `dtype` to `from_pretrained` to set it on the first load. */
   load_components(options?: { dtype?: ComputeDtype }): Promise<void>;
   /** Once the components are loaded, only the scheduler and guider can be replaced. */
   update_components(components: { transformer?: WanTransformer3DModel; text_encoder?: UMT5EncoderModel; vae?: AutoencoderKLWan;
@@ -1479,9 +1430,6 @@ export declare class WanModularPipeline {
   load_lora_weights: WanPipeline["load_lora_weights"];
   set_adapters: WanPipeline["set_adapters"];
   unload_lora_weights: WanPipeline["unload_lora_weights"];
-  /** As `WanPipeline`'s, also before `load_components`. One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device; `load_components` loads again. */
   dispose(): Promise<void>;
 }
@@ -1497,7 +1445,7 @@ export interface DreamLiteMobileModularCallOptions extends Omit<DreamLiteMobileP
   output?: "images";
 }
 
-export interface DreamLiteMobileModularPipeline {
+export interface DreamLiteMobileModularPipeline extends PipelineOffload<"text_encoder" | "unet" | "vae"> {
   (options: DreamLiteMobileModularCallOptions): Promise<RawImage[]>;
 }
 
@@ -1520,9 +1468,6 @@ export declare class DreamLiteMobileModularPipeline {
   readonly tokenizer: object | null;
   readonly vae: AutoencoderTiny | null;
   readonly scheduler: FlowMatchEulerDiscreteScheduler | null;
-  /** As `DreamLiteMobilePipeline`'s, also before `load_components`. One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "unet" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device; `load_components` loads again. */
   dispose(): Promise<void>;
 }
@@ -1538,7 +1483,7 @@ export interface Ideogram46ModularCallOptions extends Omit<Ideogram46PipelineCal
   output?: "images";
 }
 
-export interface Ideogram46ModularPipeline {
+export interface Ideogram46ModularPipeline extends PipelineOffload {
   (options: Ideogram46ModularCallOptions): Promise<RawImage[]>;
 }
 
@@ -1575,9 +1520,6 @@ export declare class Ideogram46ModularPipeline {
   unload_lora_weights: Ideogram46Pipeline["unload_lora_weights"];
   disable_lora: Ideogram46Pipeline["disable_lora"];
   enable_lora: Ideogram46Pipeline["enable_lora"];
-  /** As `Ideogram46Pipeline`'s, also before `load_components`. One-way: cannot be disabled once enabled. */
-  enable_model_cpu_offload(): void;
-  _exclude_from_cpu_offload: readonly ("text_encoder" | "transformer" | "vae")[];
   /** Not in Diffusers: free the resident weights and release the GPU device; `load_components` loads again. */
   dispose(): Promise<void>;
 }

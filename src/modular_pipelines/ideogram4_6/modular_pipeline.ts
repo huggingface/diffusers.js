@@ -33,8 +33,7 @@ export class Ideogram46ModularPipeline extends StandardModularPipeline<
     return Ideogram46Pipeline.checkAvailability(...args);
   }
 
-  /** Resolve the Ideogram46Pipeline checkpoint. Load all components before returning.
-   *  Supply replacements with `update_components`. */
+  /** Pass component overrides here to skip loading their checkpoint defaults. */
   static async from_pretrained(pretrained_model_name_or_path: string, options: LoadOptions = {}): Promise<Ideogram46ModularPipeline> {
     return new Ideogram46ModularPipeline(pretrained_model_name_or_path, options).initialize();
   }

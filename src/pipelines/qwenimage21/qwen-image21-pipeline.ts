@@ -45,8 +45,7 @@ import { loadQwenKernelGguf } from "../../models/qwenimage21/qwen-image21-gguf.t
 import { destroyGgufWeights, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
 
-/** Text-encoder layers per streamed group; two groups are resident at a time. One
- *  layer keeps the text phase small enough to overlap the denoiser's upload. */
+/** Stream one text layer per group to bound temporary memory during upload and offload. */
 const QWEN_IMAGE21_TEXT_LAYERS_PER_GROUP = 1;
 
 /** The keyword arguments of Diffusers' `QwenImage21Pipeline.__call__` that this pipeline takes. */

@@ -36,8 +36,7 @@ export class QwenImage21ModularPipeline extends StandardModularPipeline<
     return QwenImage21Pipeline.checkAvailability(...args);
   }
 
-  /** Resolve the QwenImage21Pipeline checkpoint. Load all components before returning.
-   *  Supply replacements with `update_components`. */
+  /** Pass component overrides here to skip loading their checkpoint defaults. */
   static async from_pretrained(pretrained_model_name_or_path: string, options: LoadOptions = {}): Promise<QwenImage21ModularPipeline> {
     const index = await readPipelineIndex(pretrained_model_name_or_path, "QwenImage21Pipeline", options);
     const pipe = index.sample_sigmas ? new QwenImage21TurboModularPipeline(pretrained_model_name_or_path, options, null)
