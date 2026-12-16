@@ -10,15 +10,15 @@ The package's type declarations (`index.d.ts`) are the authoritative reference: 
 npm install --save-exact @huggingface/diffusers@preview
 ```
 
-Or, on a page without a bundler:
+For a page without a bundler, replace `VERSION` with the exact package version you use.
 
 ```html
 <script type="module">
-  import { DiffusionPipeline, Generator } from "https://cdn.jsdelivr.net/npm/@huggingface/diffusers@0.0.1-preview.1";
+  import { DiffusionPipeline, Generator } from "https://cdn.jsdelivr.net/npm/@huggingface/diffusers@VERSION";
 </script>
 ```
 
-- The library is in preview, and its API may change between releases. Keep the exact version pinned.
+- Pin the exact version. The loading guarantees and [placement options](#memory-and-speed) below require a build with `device_map` in its `index.d.ts`. The published `0.0.1-preview.1` could resolve `from_pretrained` while weights were still downloading.
 - It is an ES module for browsers with WebGPU. Recommend Chrome or Edge. Serve the page over HTTPS or from `localhost`.
 - It runs in the browser only. In a framework that renders on a server (such as Next.js, Nuxt or SvelteKit), load it in client-only code, for example with `await import("@huggingface/diffusers")` in an event handler.
 - For the best performance, users enable `chrome://flags/#enable-unsafe-webgpu` and relaunch the browser. Without the flag, everything works, just slower. Tell users about it; code can't set it.
@@ -27,7 +27,7 @@ Or, on a page without a bundler:
 
 1. **Use only supported repository IDs.** This release loads a curated set of repositories. `SUPPORTED_MODELS` (exported) lists every one, by ID: pipelines (`kind: "pipeline"`, with the allowed `gguf` file names for GGUF repositories), LoRAs (`kind: "lora"`) and tiny autoencoders (`kind: "vae"`). Any other ID throws an error that lists the supported ones. Don't invent IDs or file names.
 2. **Check before downloading.** `await Pipeline.checkAvailability(id)` resolves to `{ ok, reason }` without reading weights, and never throws. Show `reason` to the user when `ok` is false.
-3. **Load on a user action, and show progress.** Models are several gigabytes. Start `from_pretrained` from a button or similar, not on page load, and show download progress (see [Progress and cancellation](#progress-and-cancellation)).
+3. **Load on a user action and await readiness.** Models are several gigabytes. Show [progress](#progress-and-cancellation) while loading. Mark the pipeline ready only after `await Pipeline.from_pretrained(...)` succeeds. A component can reach 100% while others are still loading.
 4. **Run one call at a time per pipeline.** `await` each call before starting the next. Disable the button or queue requests in your app.
 5. **Free the GPU.** Call `await pipe.dispose()` when a pipeline is no longer needed, and before loading another large one.
 6. **Never hard-code, bundle or store a Hugging Face token.** A gated model (Ideogram 4.6) needs the user's own token, passed as `from_pretrained`'s `token`. Ask for it at runtime (for example, in a password field), and don't write it to `localStorage`, cookies, logs or your source. The library sends it to the Hugging Face Hub only.
@@ -55,7 +55,7 @@ Choosing one:
 
 ## A complete page
 
-A page that follows the rules: it loads on a click, checks the device first, shows progress, and runs one call at a time. Recipes below swap in other models.
+This page checks the device and loads the model on a click, shows progress and runs one call at a time. It uses a bundler. For plain HTML, use the versioned import from [Setup](#setup).
 
 ```html
 <button id="run">Generate</button>
@@ -63,7 +63,7 @@ A page that follows the rules: it loads on a click, checks the device first, sho
 <img id="output" alt="">
 
 <script type="module">
-  import { DiffusionPipeline, Generator } from "https://cdn.jsdelivr.net/npm/@huggingface/diffusers@0.0.1-preview.1";
+  import { DiffusionPipeline, Generator } from "@huggingface/diffusers";
 
   const model_id = "prism-ml/bonsai-image-ternary-4B-mlx-2bit";
   const [button, status, output] = ["run", "status", "output"].map((id) => document.getElementById(id));
@@ -75,12 +75,16 @@ A page that follows the rules: it loads on a click, checks the device first, sho
       if (!pipe) {
         const { ok, reason } = await DiffusionPipeline.checkAvailability(model_id);
         if (!ok) throw new Error(reason);
+        status.textContent = "Loading model…";
         pipe = await DiffusionPipeline.from_pretrained(model_id, {
           progress_callback: ({ component, loaded, total }) => {
-            if (loaded !== undefined && total) status.textContent = `Downloading ${component}: ${Math.round((100 * loaded) / total)}%`;
+            if (!pipe && loaded !== undefined && total) {
+              status.textContent = `Loading ${component}: ${Math.round((100 * loaded) / total)}%`;
+            }
           },
         });
       }
+      status.textContent = "Generating…";
       const { images } = await pipe({
         prompt: "An icy Bonsai tree, in a rainy forest with snowy mountains in the background, photo realistic",
         height: 1024,
@@ -91,10 +95,12 @@ A page that follows the rules: it loads on a click, checks the device first, sho
           if (stage === "denoise" && step !== undefined) status.textContent = `Step ${step} of ${total}`;
         },
       });
-      output.src = URL.createObjectURL(await images[0].toBlob());
+      const next = URL.createObjectURL(await images[0].toBlob());
+      if (output.src) URL.revokeObjectURL(output.src);
+      output.src = next;
       status.textContent = "Done";
     } catch (error) {
-      status.textContent = error.message;
+      status.textContent = error instanceof Error ? error.message : String(error);
     } finally {
       button.disabled = false;
     }
@@ -323,58 +329,71 @@ Section tags such as `[Verse]` and `[Chorus]` structure the lyrics. `vocal_langu
 
 ## Progress and cancellation
 
-- **Loading:** `from_pretrained(id, { progress_callback })` reports `{ phase, component, loaded, total, fromCache }` events.
-  - Every pipeline loads all required weights before `from_pretrained` resolves. Missing or unreadable weights reject the load. Offloaded or replaced components can report progress again later.
-  - Byte progress comes in events with `loaded` (bytes so far) and `total`. Bonsai Image also reports tensor counts, with `processed` instead of `loaded`.
-  - The browser caches downloaded weights, so later visits read them from the cache (`fromCache: true`). An interrupted download resumes.
-- **Generating:** a call's `progress_callback(stage, step, total)` reports each stage (`"text_encoder"`, `"transformer"`, `"denoise"`, `"vae"`, ...) as it starts, and each denoising step as `("denoise", step, total)`.
+- **Loading** — Every pipeline waits for all selected weights before `from_pretrained` resolves, regardless of placement. A failed weight read rejects the promise. Show the error and offer a retry.
+  - `progress_callback` reports progress per component. Even `phase: "loaded"` refers to one component. For byte progress use `loaded` and `total` when present. Bonsai Image also reports tensor counts using `processed`.
+  - The browser can reuse cached ranges across visits and interrupted downloads. Reads from local storage can report `fromCache: true`. The same callback can fire again during generation when a component uploads from the cache. Keep these events separate from generation progress.
+- **Generating** — A call's `progress_callback(stage, step, total)` reports each stage as it starts and each denoising step as `("denoise", step, total)`.
   - For Bonsai, display `step` as received on `"denoise"`. It counts completed GPU steps starting at 1. The zero-based `callback_on_step_end` can run as soon as a step is submitted, before the GPU finishes it. Request latents only if you need to inspect or change them.
-- **Cancelling:**
+- **Cancelling**
   - Pass an `AbortSignal` as a call's `signal` to stop it between steps. The call rejects with the signal's reason.
   - A `signal` passed to `from_pretrained` stays active for the pipeline's lifetime and stops its weight streams.
 
 ## Memory and speed
 
-All pipelines run inference on **WebGPU**. `device_map` sets where weights are ready when `await from_pretrained(...)` returns. `enable_model_cpu_offload()` controls what stays on the GPU **between stages**. The same choices work with `DiffusionPipeline`, `ModularPipeline` and individual pipeline classes.
+**Inference always runs on WebGPU.** Choose when to upload weights with `device_map` at load time. Choose whether to release them between stages with `enable_model_cpu_offload()`. These choices apply to `DiffusionPipeline`, `ModularPipeline` and individual pipeline classes.
 
-| Choose this when | At load time | On generation |
+| Goal | How to load | What to expect |
 | --- | --- | --- |
-| The whole model fits and you want repeated calls | Omit `device_map` or use `"webgpu"`. Weights stream to the GPU. | Weights stay resident. The first call can still compile kernels. |
-| You want to prepare a model now and use only some stages | Use `device_map: "cpu"`. All selected weights are local. | Each component uploads on first use and stays resident. Eventually the whole model may be on the GPU. |
-| The whole model might exceed GPU memory | Use `device_map: "cpu"`, then enable offload before the first call. | Each stage uploads its component and releases it after use. Repeated stages and later calls pay for another local upload. |
-| One expensive component fits alongside each other stage | Start on `"cpu"` and exclude that component before enabling offload. | The excluded component stays on the GPU after its first use. |
+| Generate repeatedly when the model fits | Omit `device_map` (default `"webgpu"`). | Weights stream to the GPU during loading. Later calls reuse them without another upload. |
+| Defer uploads or use only some components | Pass `device_map: "cpu"`. | The loader prepares all selected weights locally without uploading them to the GPU. Each component uploads on first use and stays resident. |
+| Reduce peak GPU memory and free space between calls | Pass `device_map: "cpu"`, then call `pipe.enable_model_cpu_offload()` before generation. | Each stage releases its weights after use. Reusing a component requires another local upload, even within the same call. |
 
-For the default path, load once and reuse the pipeline until you call `await pipe.dispose()`.
+In WebGPU tests under Node with cached image models, **offloading substantially reduced peak GPU memory** and usually made repeat calls slower. CPU placement alone generally reached the same peak as the default once all components ran.
+
+Compare **load time plus the first call** and measure repeat calls separately. With cached weights, `"cpu"` can make `from_pretrained` much faster by moving uploads into the first call. Either placement can still compile kernels on first use. The download size in the [model table](#models) is a poor estimate of peak GPU memory.
+
+### Choosing a placement
+
+For repeated generation, start with the default and reuse the pipeline until you call `await pipe.dispose()`.
 
 ```js
-const pipe = await DiffusionPipeline.from_pretrained(model_id)
+const pipe = await DiffusionPipeline.from_pretrained(model_id);
 ```
 
-To limit peak GPU memory from the start, choose local placement first. This also works for a modular pipeline.
+To avoid uploading components you might never use, start on `"cpu"`. For example, Qwen can generate from text without uploading the vision tower or VAE encoder. An image edit can upload them later. This saves GPU space while those components are unused. Their weights must still be available locally.
 
 ```js
-const pipe = await ModularPipeline.from_pretrained(
-  "kandinskylab/Kandinsky-ImageSR-2.0-GGUF",
-  { device_map: "cpu", dtype: "bfloat16" }
-)
-pipe.enable_model_cpu_offload()
+const pipe = await DiffusionPipeline.from_pretrained("unsloth/Qwen-Image-2.1-Turbo-GGUF", {
+  device_map: "cpu",
+});
 ```
 
-For partial offload, pick a component the pipeline has. Omit the last two lines to defer uploads and keep every component once used.
+If the full model might exceed GPU memory, **start on `"cpu"` and enable offload before the first call**. Kandinsky can then release the VAE after encoding, run the transformer and upload the VAE again for decoding.
+
+```js
+const pipe = await ModularPipeline.from_pretrained("kandinskylab/Kandinsky-ImageSR-2.0-GGUF", {
+  device_map: "cpu",
+  dtype: "bfloat16",
+});
+pipe.enable_model_cpu_offload();
+```
+
+For partial offload, set `_exclude_from_cpu_offload` **before** enabling offload. This Bonsai example keeps the transformer on the GPU after its first use. Choose a component that fits alongside every other stage.
 
 ```js
 const pipe = await DiffusionPipeline.from_pretrained("prism-ml/bonsai-image-ternary-4B-mlx-2bit", {
-  device_map: "cpu"
-})
-pipe._exclude_from_cpu_offload = ["transformer"]
-pipe.enable_model_cpu_offload()
+  device_map: "cpu",
+});
+pipe._exclude_from_cpu_offload = ["transformer"];
+pipe.enable_model_cpu_offload();
 ```
 
-- Both placements wait for the selected weights. Use the returned promise as the readiness signal. A progress event covers only part of a load. Supply replacement components directly to `from_pretrained` to skip their defaults.
-- Local placement can initialize a WebGPU device, but it uploads no model weights during loading. Node reads local checkpoint files. Browsers need enough IndexedDB storage for the selected weights. The loader checks the stored bytes before returning. It can read prompt rows without keeping a whole embedding table in memory.
-- The default path can retain packed embedding tables on the host. Enabling offload **after** a WebGPU load can free GPU memory for inference, but the initial load must already have fit. If the browser could not cache the weights, enabling offload can fail before releasing them.
-- Keep the local files or browser cache available while using the pipeline. A missing cached range fails the call. Dispose and reload to restore it. Separate kernel files, new components and adapters may still need to load.
-- Offload is one-way for a pipeline. Leave room for the largest active component, activations, outputs and any exclusions. Smaller images, fewer frames, shorter audio and smaller GGUF files can help.
+### Memory and storage limits
+
+- **Initial load.** Enabling offload after a default WebGPU load can release resident weights, but the whole model must fit during loading. Offload stays enabled for the lifetime of the pipeline. Supply replacement components directly to `from_pretrained` to skip their defaults.
+- **Local storage.** With `"cpu"`, the browser verifies the selected weights in IndexedDB before returning. It can initialize WebGPU without uploading weights or keeping a full copy in JavaScript memory. The default path streams weights directly to the GPU and can keep some data, such as packed embeddings, on the host.
+- **Cache failures.** Insufficient storage can prevent a `"cpu"` load. A default WebGPU load can succeed without a complete cache, in which case enabling offload can fail. If the browser evicts required weights, the next local read fails instead of downloading them again. Separate kernels, adapters and replacement components may still need downloads.
+- **During generation.** Leave room for the largest active component, any exclusions, intermediate tensors and outputs. Smaller images, fewer frames, shorter audio or a smaller GGUF quantization can help.
 
 ## More features
 
@@ -399,7 +418,9 @@ pipe.enable_model_cpu_offload()
 | `checkAvailability` returns `ok: false` | Show `reason`: usually no WebGPU, or a GPU without the features the model needs. Suggest Chrome or Edge. |
 | `Call load_components() before generating` | Reload a disposed wrapper with `await pipe.load_components()` or create a new pipeline. |
 | `<repo> is gated: accept its terms on the Hub, then pass an access token ...` | The user accepts the model's license on the Hub and enters a token that can read it, passed as `token`. |
-| Out of memory, or the GPU device is lost | Dispose other pipelines, load with `device_map: "cpu"` and enable offload before generation, or use a smaller size or quantization. |
+| Out of GPU memory | Dispose unused pipelines. Reload with `device_map: "cpu"` and [enable offload](#choosing-a-placement) before generation. Reduce the output size or use a smaller quantization if a single stage still exceeds available memory. |
+| GPU device lost | Dispose the old pipeline and create a new one with a fresh device. If memory pressure caused the loss, enable offload as above. |
+| Local storage unavailable or weights missing from the cache | Check IndexedDB access and available storage. Dispose the affected pipeline and reload it to restore missing weights. |
 | Slow generation | Suggest the `chrome://flags/#enable-unsafe-webgpu` flag, a smaller size, or a few-step LoRA. |
 
 ## Links
