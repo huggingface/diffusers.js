@@ -25,7 +25,7 @@ const RENAMES: readonly (readonly [RegExp, string])[] = [
   [/^(text|time)_embedding\.0$/, "condition_embedder.$1_embedder.linear_1"], [/^(text|time)_embedding\.2$/, "condition_embedder.$1_embedder.linear_2"],
 ];
 
-/** Build an adapter from a LoRA state dict; `baseShapes` is `wanTransformerWeightShapes`. */
+/** Match the adapter's linear layers against the denoiser's weight plan. */
 export function wanLoraFromStateDict(tensors: ReadonlyMap<string, LoraTensor>, metadata: Readonly<Record<string, string>> | null,
   baseShapes: Readonly<Record<string, readonly number[]>>): WanLoraAdapter {
   const original = [...tensors.keys()].some((key) => key.startsWith("diffusion_model."));

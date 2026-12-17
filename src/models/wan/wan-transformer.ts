@@ -8,7 +8,7 @@
  * then takes its modulation rows and the prompt it conditions on as inputs, so one compiled
  * graph serves the conditional and unconditional passes.
  *
- * Arithmetic is float32 unless the steps' linear layers were loaded as float16 (`wanStepLinear`):
+ * Arithmetic is float32 unless the steps' linear layers were loaded as float16:
  * those layers and the attention between them then run on half tensors. The sums into the token
  * stream, the norms that read it and the modulation are float32, as in Diffusers
  * (`hidden_states.float()`, `FP32LayerNorm`), which rounds the stream to half between them; here
@@ -39,11 +39,11 @@ const layers = kernelGroup({
 const cacheOps = kernelGroup({
   copy: "com.xenova.StridedCopy", sub: "ai.onnx.Sub", reduceL1: "ai.onnx.ReduceL1",
 });
-async function wanOps(dtype: "float16" | "float32", packed: boolean) {
+async function wanOps({ stepDtype, half }: WanTransformerWeights) {
   const [ops, cast, matmul] = await Promise.all([
     layers(),
-    dtype === "float16" ? pinnedKernel("ai.onnx.Cast") : undefined,
-    packed ? pinnedKernel("com.xenova.GgufLinear") : undefined,
+    stepDtype === "float16" ? pinnedKernel("ai.onnx.Cast") : undefined,
+    half ? pinnedKernel("com.xenova.GgufLinear") : undefined,
   ]);
   return { ...ops, cast, matmul };
 }
@@ -67,31 +67,26 @@ export interface WanTransformerConfig {
   added_kv_proj_dim: number | null;
 }
 
-/** A weight or bias of a linear layer the steps run: what `dtype: "float16"` loads as float16. */
-export const wanStepLinear = (name: string): boolean => !name.startsWith("condition_embedder.") && !name.includes("norm") && /\.(weight|bias)$/.test(name);
-
-/** The denoiser's weights on the device: f32 or f16 tensors, and half-precision matrices as packed words of `half`. */
-export interface WanTransformerWeights {
-  readonly weights: Record<string, KernelGpuTensor>;
+/** Packed matrices retain their checkpoint format and compute in float32. */
+interface WanTransformerWeights {
+  readonly tensors: Record<string, KernelGpuTensor>;
+  readonly shapes: Record<string, readonly number[]>;
   readonly half: "f16" | "bf16" | undefined;
+  readonly stepDtype: "float32" | "float16";
 }
 
-/** The denoiser's weights, saved in half precision with some tensors F32 as Diffusers' `fp16` variants
- *  are (the modules a model keeps in fp32). Half-precision matrices stay packed words, which the matrix
- *  products read as `half`; half-precision vectors and every F32 tensor upload as f32. With `dtype`
- *  float16 the steps' linear layers (`wanStepLinear`) upload as float16 instead, whatever they were saved as. */
-export async function loadWanTransformerWeights(context: KernelContext, source: ShardedSafeTensors, config: WanTransformerConfig,
-  dtype: "float32" | "float16"): Promise<WanTransformerWeights> {
-  const shapes = wanTransformerWeightShapes(config);
-  let half = undefined as "F16" | "BF16" | undefined;
-  const weights = await uploadWeights(context, source, shapes, { dtypes: ["F16", "BF16", "F32"], convert: (name, saved) => {
-    if (dtype === "float16" && wanStepLinear(name)) return "float16";
+/** Only the step projections follow the requested precision. Conditioning and norms compute in float32. */
+export async function loadWanTransformerWeights(context: KernelContext, source: ShardedSafeTensors,
+  { shapes, stepWeights }: ReturnType<typeof wanTransformerWeightPlan>, stepDtype: WanTransformerWeights["stepDtype"]): Promise<WanTransformerWeights> {
+  let half: WanTransformerWeights["half"];
+  const tensors = await uploadWeights(context, source, shapes, { dtypes: ["F16", "BF16", "F32"], convert: (name, saved) => {
+    if (stepDtype === "float16" && stepWeights.has(name)) return "float16";
     if (saved === "F32" || shapes[name]!.length < 2) return "float32";
-    if (half && half !== saved) throw new Error("A component's half-precision weights must all be F16 or all BF16");
-    half = saved;
-    return undefined;
+    const format = saved === "F16" ? "f16" : "bf16";
+    if (half && half !== format) throw new Error("A component's half-precision weights must all be F16 or all BF16");
+    half = format;
   } });
-  return { weights, half: half && (half === "F16" ? "f16" : "bf16") };
+  return { tensors, shapes, half, stepDtype };
 }
 
 /** One active LoRA layer of a linear, on the device in the precision that linear computes in:
@@ -110,33 +105,41 @@ export interface WanTransformerLoraLayer {
 /** Active LoRA layers keyed by the linear they adapt (`blocks.0.attn1.to_q`). */
 export type WanTransformerLora = Readonly<Record<string, readonly WanTransformerLoraLayer[]>>;
 
-export function wanTransformerWeightShapes(c: WanTransformerConfig): Record<string, readonly number[]> {
+export function wanTransformerWeightPlan(c: WanTransformerConfig) {
   if (c.image_dim !== null || c.added_kv_proj_dim !== null || c.qk_norm !== "rms_norm_across_heads") {
     throw new Error("WanTransformer3DModel: only the text-to-video configuration (no image conditioning, rms_norm_across_heads) is supported");
   }
   const d = c.num_attention_heads * c.attention_head_dim, patch = c.patch_size[0] * c.patch_size[1] * c.patch_size[2];
-  const out: Record<string, readonly number[]> = { "patch_embedding.weight": [d, c.in_channels, ...c.patch_size], "scale_shift_table": [1, 2, d] };
-  const linear = (name: string, to: number, from: number): void => { out[`${name}.weight`] = [to, from]; out[`${name}.bias`] = [to]; };
-  out["patch_embedding.bias"] = [d];
+  const shapes: Record<string, readonly number[]> = { "scale_shift_table": [1, 2, d] };
+  const stepWeights = new Set<string>();
+  const linear = (name: string, to: number, ...from: number[]) => {
+    shapes[`${name}.weight`] = [to, ...from];
+    shapes[`${name}.bias`] = [to];
+  };
+  const stepLinear = (name: string, to: number, ...from: number[]) => {
+    linear(name, to, ...from);
+    stepWeights.add(`${name}.weight`).add(`${name}.bias`);
+  };
+  stepLinear("patch_embedding", d, c.in_channels, ...c.patch_size);
   linear("condition_embedder.time_embedder.linear_1", d, c.freq_dim);
   linear("condition_embedder.time_embedder.linear_2", d, d);
   linear("condition_embedder.time_proj", 6 * d, d);
   linear("condition_embedder.text_embedder.linear_1", d, c.text_dim);
   linear("condition_embedder.text_embedder.linear_2", d, d);
-  linear("proj_out", c.out_channels * patch, d);
+  stepLinear("proj_out", c.out_channels * patch, d);
   for (let i = 0; i < c.num_layers; ++i) {
     const p = `blocks.${i}`;
-    out[`${p}.scale_shift_table`] = [1, 6, d];
+    shapes[`${p}.scale_shift_table`] = [1, 6, d];
     for (const attn of ["attn1", "attn2"]) {
-      for (const projection of ["to_q", "to_k", "to_v", "to_out.0"]) linear(`${p}.${attn}.${projection}`, d, d);
-      out[`${p}.${attn}.norm_q.weight`] = [d];
-      out[`${p}.${attn}.norm_k.weight`] = [d];
+      for (const projection of ["to_q", "to_k", "to_v", "to_out.0"]) stepLinear(`${p}.${attn}.${projection}`, d, d);
+      shapes[`${p}.${attn}.norm_q.weight`] = [d];
+      shapes[`${p}.${attn}.norm_k.weight`] = [d];
     }
-    if (c.cross_attn_norm) { out[`${p}.norm2.weight`] = [d]; out[`${p}.norm2.bias`] = [d]; }
-    linear(`${p}.ffn.net.0.proj`, c.ffn_dim, d);
-    linear(`${p}.ffn.net.2`, d, c.ffn_dim);
+    if (c.cross_attn_norm) { shapes[`${p}.norm2.weight`] = [d]; shapes[`${p}.norm2.bias`] = [d]; }
+    stepLinear(`${p}.ffn.net.0.proj`, c.ffn_dim, d);
+    stepLinear(`${p}.ffn.net.2`, d, c.ffn_dim);
   }
-  return out;
+  return { shapes, stepWeights };
 }
 
 /** `WanRotaryPosEmbed` as one cos and one sin per rotated pair, `[frames * height * width, headDim / 2]`:
@@ -162,8 +165,7 @@ type StepPart = "step" | "head" | "tail" | "skip";
 export class WanTransformer {
   readonly #context: KernelContext;
   readonly #config: WanTransformerConfig;
-  readonly #weights: Record<string, KernelGpuTensor>;
-  readonly #half: "f16" | "bf16" | undefined;
+  readonly #weights: WanTransformerWeights;
   readonly #lora: WanTransformerLora;
   readonly #frames: number;
   readonly #height: number;
@@ -185,14 +187,13 @@ export class WanTransformer {
 
   /** `frames`, `height`, `width`: the latent video's size. `threshold`: Diffusers' `FirstBlockCacheConfig.threshold`, for its
    *  first-block cache. `lora`: the active LoRA layers, each checked against the linear it adapts. */
-  constructor(context: KernelContext, config: WanTransformerConfig, { weights, half }: WanTransformerWeights, frames: number, height: number, width: number,
+  constructor(context: KernelContext, config: WanTransformerConfig, weights: WanTransformerWeights, frames: number, height: number, width: number,
     { threshold, lora = {} }: { threshold?: number; lora?: WanTransformerLora } = {}) {
     const [pt, ph, pw] = config.patch_size;
     if (frames % pt || height % ph || width % pw || config.attention_head_dim % 2) throw new Error("Wan latent size must be a multiple of the patch size");
     this.#context = context;
     this.#config = config;
     this.#weights = weights;
-    this.#half = half;
     this.#lora = lora;
     this.#frames = frames / pt;
     this.#height = height / ph;
@@ -213,7 +214,6 @@ export class WanTransformer {
 
   get #tokens(): number { return this.#frames * this.#height * this.#width; }
   get #dim(): number { return this.#config.num_attention_heads * this.#config.attention_head_dim; }
-  get #stepDtype(): "float32" | "float16" { return this.#weights["proj_out.weight"]?.dtype === "float16" ? "float16" : "float32"; }
   #stream(): KernelGpuTensor { return this.#context.zeros({ dtype: "float32", shape: [this.#tokens, this.#dim] }); }
 
   #promptCache() {
@@ -247,7 +247,7 @@ export class WanTransformer {
     if (!Number.isInteger(rows) || rows <= 0 || promptEmbeds.some((embeds) => embeds.length !== rows * c.text_dim)) {
       throw new Error("Wan prompt embeddings must all be [rows, text_dim]");
     }
-    const ops = await wanOps(this.#stepDtype, !!this.#half), graphs: KernelGraph[] = [];
+    const ops = await wanOps(this.#weights), graphs: KernelGraph[] = [];
     try {
       const text = await this.#compile({ prompt_embeds: { dtype: "float32", shape: [rows, c.text_dim] } }, (g, { prompt_embeds }) => {
         const { gemm } = this.#layers(g, ops);
@@ -268,7 +268,7 @@ export class WanTransformer {
       const rowBytes = Float32Array.BYTES_PER_ELEMENT * Math.max(c.freq_dim, projectionWidth);
       const maxRows = Math.floor(Math.min(maxBufferSize, maxStorageBufferBindingSize) / rowBytes);
       // Preserve the per-row rounding used by the float16 denoiser.
-      const timeRows = this.#stepDtype === "float16" ? 1 : Math.max(1, Math.min(pending.length, maxRows));
+      const timeRows = this.#weights.stepDtype === "float16" ? 1 : Math.max(1, Math.min(pending.length, maxRows));
       const time = await this.#compile({ time_embed: { dtype: "float32", shape: [timeRows, c.freq_dim] } }, (g, { time_embed }) => {
         const { gemm } = this.#layers(g, ops);
         const silu = (x: KernelSymbolicTensor) => g.op(ops.silu, { x }, { attrs: { alpha: 1 } }).y;
@@ -276,7 +276,7 @@ export class WanTransformer {
         return { temb, timestep_proj: gemm("condition_embedder.time_proj", silu(temb)) };
       });
       graphs.push(time);
-      const table = async (name: string): Promise<Float32Array> => await this.#weights[name]!.read() as Float32Array;
+      const table = async (name: string): Promise<Float32Array> => await this.#weights.tensors[name]!.read() as Float32Array;
       const tables = await Promise.all(Array.from({ length: c.num_layers }, (_, i) => table(`blocks.${i}.scale_shift_table`)));
       const outTable = await table("scale_shift_table");
       const embeddings = new Float32Array(timeRows * c.freq_dim);
@@ -346,33 +346,31 @@ export class WanTransformer {
   /** What a graph needs of the weights: each by name, and the linear layer (weight, bias, an optional
    *  tanh GELU and the active LoRA layers' updates). */
   #layers(g: KernelGraphBuilder, ops: WanOps) {
-    const shapes = wanTransformerWeightShapes(this.#config);
+    const { shapes, tensors, half } = this.#weights;
     const scratch = (dtype: KernelTensorSpec["dtype"], shape: readonly number[]): KernelSymbolicTensor => g.scratch({ dtype, shape });
-    const weight = requireWeight(this.#weights, "Wan transformer");
+    const weight = requireWeight(tensors, "Wan transformer");
     const cast = (x: KernelSymbolicTensor, dtype: "float32" | "float16"): KernelSymbolicTensor =>
       x.dtype === dtype ? x : g.op(ops.cast!, { input: x }, { attrs: { to: dtype === "float16" ? 10 : 1 } }).output;
     const gemm = (name: string, x: KernelSymbolicTensor, activation?: "tanh"): KernelSymbolicTensor => {
       const [out, ...rest] = shapes[`${name}.weight`]!, input = rest.reduce((a, b) => a * b, 1), rows = x.shape[0]!;
       if (x.shape[1] !== input) throw new Error(`${name} expected ${input} features, got ${x.shape[1]}`);
-      const matrix = weight(`${name}.weight`);
+      const matrix = weight(`${name}.weight`), dtype = matrix.dtype === "float16" ? "float16" : "float32";
+      const a = cast(x, dtype);
       // The active LoRA layers' updates, summed.
       const update = (this.#lora[name] ?? []).map((layer) => {
-        const lora = layer.down.dtype as "float32" | "float16";
-        const down = g.op(ops.gemm, { a: cast(x, lora), b: layer.down }, { attrs: { transB: 1 }, outputs: { y: scratch(lora, [rows, layer.down.shape[0]!]) } }).y;
+        const down = g.op(ops.gemm, { a, b: layer.down }, { attrs: { transB: 1 }, outputs: { y: scratch(dtype, [rows, layer.down.shape[0]!]) } }).y;
         return g.op(ops.gemm, { a: down, b: layer.up, c: layer.bias }, { attrs: { transB: 1, alpha: layer.scale, ...(layer.bias ? { beta: layer.biasScale } : {}) },
-          outputs: { y: scratch(lora, [rows, out!]) } }).y;
+          outputs: { y: scratch(dtype, [rows, out!]) } }).y;
       }).reduce<KernelSymbolicTensor | undefined>((sum, term) => sum ? g.op(ops.add, { a: sum, b: term }).c : term, undefined);
       if (matrix.dtype === "uint32") {
         // The packed half words decode inside the matrix product, which adds the bias, then the update, and applies the activation.
-        return g.op(ops.matmul!, { aT: x, bitsT: matrix, bT: weight(`${name}.bias`), rT: update }, {
-          args: { M: rows, inFeatures: input, outFeatures: out!, format: this.#half!, ...(activation ? { activation } : {}) },
+        return g.op(ops.matmul!, { aT: a, bitsT: matrix, bT: weight(`${name}.bias`), rT: update }, {
+          args: { M: rows, inFeatures: input, outFeatures: out!, format: half!, ...(activation ? { activation } : {}) },
           outputs: { yT: scratch("float32", [rows, out!]) } }).yT;
       }
-      // A dense layer computes in its weights' precision.
-      const dtype = matrix.dtype as "float32" | "float16";
-      const dense = g.op(ops.gemm, { a: cast(x, dtype), b: matrix.view({ shape: [out!, input] }), c: weight(`${name}.bias`) },
+      const dense = g.op(ops.gemm, { a, b: matrix.view({ shape: [out!, input] }), c: weight(`${name}.bias`) },
         { attrs: { transB: 1 }, outputs: { y: scratch(dtype, [rows, out!]) } }).y;
-      const adapted = update ? g.op(ops.add, { a: dense, b: cast(update, dtype) }).c : dense;
+      const adapted = update ? g.op(ops.add, { a: dense, b: update }).c : dense;
       return activation ? g.op(ops.gelu, { x: adapted }, { attrs: { approximate: "tanh" } }).y : adapted;
     };
     return { scratch, weight, cast, gemm };
@@ -383,9 +381,8 @@ export class WanTransformer {
   async #compileStep(part: StepPart): Promise<KernelGraph> {
     const c = this.#config, D = this.#dim, heads = c.num_attention_heads, hd = c.attention_head_dim, L = this.#tokens, R = this.#contextRows;
     const [pt, ph, pw] = c.patch_size, cache = this.#cache, { cos, sin } = this.#rope;
-    // The precision the steps' linear layers, and so the attention between them, compute in.
-    const dtype = this.#stepDtype;
-    const [ops, reuse] = await Promise.all([wanOps(dtype, !!this.#half), cache ? cacheOps() : undefined]);
+    const dtype = this.#weights.stepDtype;
+    const [ops, reuse] = await Promise.all([wanOps(this.#weights), cache ? cacheOps() : undefined]);
     const inputs: Record<string, KernelTensorSpec> = { modulation: { dtype: "float32", shape: [6 * c.num_layers + 2, D] } };
     if (part !== "skip") inputs.context = { dtype: "float32", shape: [R, D] };
     const F = this.#frames, H = this.#height, W = this.#width;

@@ -38,13 +38,12 @@ export type SamplingBuffers = { readonly sample: KernelGpuTensor } & (
   | { readonly mode: "guided"; readonly prediction: KernelGpuTensor; readonly scale: Uint32Array }
 );
 
-interface QwenImage21TransformerOptions {
-  readonly sampling?: SamplingBuffers;
+export interface QwenImage21TransformerOptions {
+  readonly sampling: SamplingBuffers;
   readonly quant?: Readonly<Record<string, GgufQuantWeight<KernelGpuTensor>>>;
   readonly lora?: LoraGpuLayers;
   /** The pipeline shares one packed GPU tensor across images, CFG branches and repeated edits. */
-  readonly images?: readonly (QwenImage21ImagePlacement & { readonly latents: Float32Array })[]
-    | { readonly placements: readonly QwenImage21ImagePlacement[]; readonly packed: KernelGpuTensor };
+  readonly images?: { readonly placements: readonly QwenImage21ImagePlacement[]; readonly packed: KernelGpuTensor };
   /** Where the image prefix's keys and values are kept, to share with other transformers. */
   readonly imagePrefix?: PrefixCache;
 }
@@ -98,9 +97,7 @@ export class QwenImage21Transformer {
   readonly #conditionLatents: KernelGpuTensor | undefined;
   /** Per text segment after the first: its additive causal mask `[rows, start + rows]`. */
   readonly #masks = new Map<number, KernelGpuTensor>();
-  readonly #latentHeight: number;
-  readonly #latentWidth: number;
-  readonly #sampling: SamplingBuffers | undefined;
+  readonly #sampling: SamplingBuffers;
   #stepGraph?: KernelGraph;
   /** Per timestep: the shared four-way modulation `[2, 4 * dim]` and the output
    *  scale `[2, dim]`, for the sampled row and the t=0 condition row. */
@@ -111,34 +108,34 @@ export class QwenImage21Transformer {
     context: KernelContext,
     config: QwenImage21TransformerConfig,
     weights: Record<string, KernelGpuTensor>,
-    promptEmbeds: Float32Array | KernelGpuTensor,
+    promptEmbeds: KernelGpuTensor,
     latentHeight: number,
     latentWidth: number,
-    options: QwenImage21TransformerOptions = {},
+    options: QwenImage21TransformerOptions,
   ) {
     this.#sampling = options.sampling;
-    const promptRows = promptEmbeds instanceof Float32Array ? promptEmbeds.length / config.context_in_dim : promptEmbeds.shape[0];
-    if (!(promptEmbeds instanceof Float32Array) && (promptEmbeds.dtype !== "float32" || promptEmbeds.shape.length !== 2
-      || promptEmbeds.shape[1] !== config.context_in_dim)) throw new Error("Invalid Qwen-Image prompt embedding shape or dtype");
+    const { sample } = options.sampling;
+    if (sample.dtype !== "float32" || sample.shape.length !== 2 || sample.shape[0] !== latentHeight * latentWidth
+      || sample.shape[1] !== config.in_channels) throw new Error("Qwen-Image latent shape mismatch");
+    const [promptRows, channels] = promptEmbeds.shape;
+    if (promptEmbeds.dtype !== "float32" || promptEmbeds.shape.length !== 2
+      || channels !== config.context_in_dim) throw new Error("Invalid Qwen-Image prompt embedding shape or dtype");
     if (!Number.isInteger(promptRows) || promptRows <= 0 || latentHeight <= 0 || latentWidth <= 0) {
       throw new Error("Invalid Qwen-Image prompt or latent geometry");
     }
     // Lay the prefix out: text runs, with each image's latent block in place of its slots.
     const segments: PrefixSegment[] = [];
-    const images = options.images ?? [];
-    const packed = "packed" in images ? images.packed : undefined;
-    const placements = "packed" in images ? images.placements : images;
-    const latentParts = "packed" in images ? [] : images.map(image => image.latents);
+    const { placements = [], packed } = options.images ?? {};
     let promptRow = 0, prefixRow = 0, textRow = 0, conditionRow = 0, imageEnd = 0;
     const addText = (end: number): void => {
       if (end <= promptRow) return;
       segments.push({ kind: "text", start: prefixRow, rows: end - promptRow, source: textRow, promptStart: promptRow });
       prefixRow += end - promptRow; textRow += end - promptRow; promptRow = end;
     };
-    for (const [i, image] of placements.entries()) {
+    for (const image of placements) {
       const tokens = image.height * image.width;
       if (!Number.isInteger(image.start) || image.start < promptRow || tokens <= 0 || tokens % LATENT_TOKENS_PER_SLOT
-        || image.start + tokens / LATENT_TOKENS_PER_SLOT > promptRows || (!packed && latentParts[i].length !== tokens * config.in_channels)) {
+        || image.start + tokens / LATENT_TOKENS_PER_SLOT > promptRows) {
         throw new Error("Qwen-Image condition images must be ordered, inside the prompt, and match their latent grid");
       }
       addText(image.start);
@@ -169,15 +166,8 @@ export class QwenImage21Transformer {
     this.#prefixLength = prefixLength;
     this.#segments = segments;
     this.#textRows = textRow;
-    this.#latentHeight = latentHeight;
-    this.#latentWidth = latentWidth;
-    const joinRows = (parts: readonly Float32Array[], length: number): Float32Array => {
-      if (parts.length === 1) return parts[0];
-      const out = new Float32Array(length);
-      let offset = 0;
-      for (const part of parts) { out.set(part, offset); offset += part.length; }
-      return out;
-    };
+    this.#promptEmbeds = promptEmbeds;
+    if (packed) this.#conditionLatents = context.fromGpuBuffer(packed.buffer, packed);
     const blocks: QwenImage21RopeBlock[] = segments.map((segment) =>
       segment.kind === "text" ? { text: segment.rows } : { image: [segment.height, segment.width] });
     this.#rope = qwenImage21RopeTables([...blocks, { image: [latentHeight, latentWidth] }], config.axes_dims_rope);
@@ -188,13 +178,6 @@ export class QwenImage21Transformer {
     const own = (tensor: KernelGpuTensor) => { this.#owned.push(tensor); return tensor; };
     const upload = (shape: number[], data: Float32Array) => own(context.constant({ shape, data }));
     try {
-      this.#promptEmbeds = promptEmbeds instanceof Float32Array
-        ? upload([promptRows, config.context_in_dim], promptEmbeds) : promptEmbeds;
-      if (packed) {
-        this.#conditionLatents = context.fromGpuBuffer(packed.buffer, { dtype: "float32", shape: packed.shape, byteOffset: packed.byteOffset });
-      } else if (conditionRow) {
-        this.#conditionLatents = upload([conditionRow, config.in_channels], joinRows(latentParts, conditionRow * config.in_channels));
-      }
       for (const { kind, start, rows } of segments) {
         if (kind !== "text" || start === 0) continue;
         this.#masks.set(start, upload([rows, start + rows], qwenImage21OffsetCausalMask(start, rows)));
@@ -274,22 +257,9 @@ export class QwenImage21Transformer {
     });
   }
 
-  /** `whileRunning` runs once the step is on the GPU, before its result is read: compile the
-   *  next stages need, which would otherwise leave the GPU idle after this step. */
-  async forward(latents: Float32Array, timestep: number, whileRunning?: () => Promise<unknown>): Promise<Float32Array> {
-    const c = this.#config;
-    const L = this.#latentHeight * this.#latentWidth;
-    if (latents.length !== L * c.in_channels) throw new Error("Qwen-Image latent shape mismatch");
-    return (await this.#run(timestep, { latents }, whileRunning, true))!;
-  }
-
   /** Queue a prediction or Euler update against the generation's resident sample. */
   async step(timestep: number, sigmas: Float32Array, whileRunning?: () => Promise<unknown>, prepareNext = false): Promise<void> {
-    if (!this.#sampling) throw new Error("Qwen-Image sampling buffers are missing");
-    await this.#run(timestep, this.#sampling.mode === "conditional" ? {} : { sigmas }, whileRunning, false, prepareNext);
-  }
-
-  async #run(timestep: number, feeds: Record<string, Float32Array>, whileRunning: (() => Promise<unknown>) | undefined, readNoise: boolean, prepareNext = false) {
+    const feeds = this.#sampling.mode === "conditional" ? {} : { sigmas };
     const S = this.#prefixLength, first = this.#prefixCached ? S : this.#imagePrefix?.recorded ? this.#imageRows : 0;
     const joint = first < S;
     const graph = this.#stepGraph ??= await this.#compileStep(first);
@@ -297,16 +267,13 @@ export class QwenImage21Transformer {
     const running = graph.run({ ...feeds, modulation, out_scale: outScale });
     const next = joint && prepareNext ? this.#compileStep(S) : undefined;
     try {
-      const [, noise, imageGraph] = await Promise.all([
-        running, readNoise ? graph.outputs.result.read() : undefined, next, whileRunning?.(),
-      ]);
+      const [, imageGraph] = await Promise.all([running, next, whileRunning?.()]);
       if (joint) {
         graph.destroy();
         this.#stepGraph = imageGraph;
         this.#prefixCached = true;
         if (this.#imagePrefix) this.#imagePrefix.recorded = true;
       }
-      return noise as Float32Array | undefined;
     } catch (error) {
       await next?.then(prepared => prepared.destroy(), () => {});
       throw error;
@@ -347,7 +314,8 @@ export class QwenImage21Transformer {
    *  runs prefix and target rows and records the prefix keys and values; from the prefix's end
    *  only the target rows run, attending to the recorded prefix. */
   async #compileStep(first: number) {
-    const c = this.#config, S = this.#prefixLength, L = this.#latentHeight * this.#latentWidth;
+    const sampling = this.#sampling;
+    const c = this.#config, S = this.#prefixLength, L = sampling.sample.shape[0];
     const N = S + L, D = c.num_attention_heads * c.attention_head_dim, M = N - first, joint = first < S;
     const heads = c.num_attention_heads, hd = c.attention_head_dim, pairs = hd / 2, fixed = this.#imageRows;
     // Rows modulated at t=0: the prefix rows this step runs.
@@ -366,16 +334,15 @@ export class QwenImage21Transformer {
       this.#owned.push(tables.cos, tables.sin);
     }
     const { cos, sin } = tables;
-    const sampling = this.#sampling;
-    const updatesSample = sampling && sampling.mode !== "conditional";
+    const updatesSample = sampling.mode !== "conditional";
     const options = { context: this.#context, precomputeConstants: false, inputs: {
-      ...(sampling ? {} : { latents: { dtype: "float32" as const, shape: [L, c.in_channels] } }),
-      ...(updatesSample ? { sigmas: { dtype: "float32" as const, shape: [2] } } : {}), modulation: { dtype: "float32", shape: [2, 4 * D] },
+      ...(updatesSample ? { sigmas: { dtype: "float32" as const, shape: [2] } } : {}),
+      modulation: { dtype: "float32", shape: [2, 4 * D] },
       out_scale: { dtype: "float32", shape: [2, D] },
     } } as const;
     // Keep weight expansion transient so successive layers can reuse the same scratch.
-    return compileGraph(options, (g, { latents: input, modulation, out_scale: outScale, sigmas }) => {
-      const latents = sampling?.sample ?? input!;
+    return compileGraph(options, (g, { modulation, out_scale: outScale, sigmas }) => {
+      const latents = sampling.sample;
       const { weight: wt, project: gemm } = this.#projections(g, ops);
       const scratch = (shape: readonly number[]) => g.scratch({ dtype: "float32", shape });
       const ln = (x: GraphTensor): GraphTensor => g.op(ops.layerNorm, {
@@ -510,9 +477,8 @@ export class QwenImage21Transformer {
       }
       const outNorm = modulate(ln(hidden), outScale, D, 0);
       const channels = c.out_channels;
-      const destination = sampling?.mode === "conditional" ? sampling.prediction : undefined;
+      const destination = sampling.mode === "conditional" ? sampling.prediction : undefined;
       const allNoise = gemm("proj_out", outNorm, leadingRows ? undefined : destination);
-      if (!sampling) return { result: allNoise.view({ elementOffset: leadingRows * channels, shape: [L, channels] }) };
       // A prefix can end between storage-buffer alignment boundaries. Copy its target
       // rows by element index; the cached image-only graph projects straight to its destination.
       const noise = leadingRows ? g.op(ops.copy, { srcT: allNoise }, {

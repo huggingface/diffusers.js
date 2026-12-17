@@ -8,6 +8,7 @@
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
+import { timestepEmbedding } from "../embeddings.ts";
 import { aceStepLayers, aceStepOps, DIFFUSERS_ATTENTION, readBf16AsFloat32, rotaryTables, slidingWindowMask, type HostTensor, type Tensor } from "./ace-step-layers.ts";
 import { aceStepLayerTypes } from "./ace-step-condition-encoder.ts";
 
@@ -104,17 +105,9 @@ export function loadAceStepTransformer(context: KernelContext, files: ComponentW
   });
 }
 
-/** Diffusers' `Timesteps(256, flip_sin_to_cos=True, downscale_freq_shift=0)` of `t * 1000`, rounded
- *  as torch computes it in float32: `[cos, sin]` of the scaled time over 128 frequencies. */
-export function aceStepTimestepSinusoid(t: number): Float32Array {
-  const f = Math.fround, half = TIME_CHANNELS / 2, out = new Float32Array(TIME_CHANNELS);
-  const scaled = f(f(t) * TIME_SCALE), base = f(-Math.log(10000));
-  for (let j = 0; j < half; ++j) {
-    const angle = f(scaled * f(Math.exp(f(f(base * j) / half))));
-    out[j] = Math.cos(angle);
-    out[half + j] = Math.sin(angle);
-  }
-  return out;
+/** Round before and after scaling to match PyTorch's float32 timestep. */
+function aceStepTimestepSinusoid(t: number): Float32Array {
+  return timestepEmbedding(Math.fround(Math.fround(t) * TIME_SCALE), TIME_CHANNELS, "float32");
 }
 
 /**

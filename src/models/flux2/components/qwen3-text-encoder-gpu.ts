@@ -255,7 +255,7 @@ export class Qwen3TextEncoderGpu {
   async encode(
     inputIds: Uint32Array,
     { scope = null, validTokenCount = inputIds.length }: { scope?: GpuResourceScope | null; validTokenCount?: number } = {},
-  ): Promise<{ hiddenStackT: KernelGpuTensor; seq: number; stackDim: number }> {
+  ): Promise<KernelGpuTensor> {
     if (!Number.isInteger(validTokenCount) || validTokenCount <= 0 || validTokenCount > inputIds.length) {
       throw new Error(`validTokenCount must be an integer in [1, ${inputIds.length}]`);
     }
@@ -279,7 +279,7 @@ export class Qwen3TextEncoderGpu {
           hiddenStackT.byteOffset, Math.ceil(stack.byteLength / 4) * 4);
         this.#context.device.queue.submit([encoder.finish()]);
         scope?.track(hiddenStackT);
-        return { hiddenStackT, seq, stackDim: stack.shape[1] };
+        return hiddenStackT;
       } catch (error) {
         hiddenStackT.destroy();
         throw error;

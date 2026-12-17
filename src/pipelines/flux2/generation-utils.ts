@@ -26,9 +26,7 @@ interface RunFlux2DenoisingStepsOptions {
   scheduler: FlowMatchEulerDiscreteScheduler;
   hsPackedT: KernelGpuTensor;
   encoderHiddenStatesT: KernelGpuTensor;
-  imgIds: Float32Array;
-  txtIds: Float32Array;
-  latents: Pick<Flux2PackedLatents, "imageSeq" | "patchedC">;
+  latents: Pick<Flux2PackedLatents, "patchH" | "patchW" | "imageSeq" | "patchedC">;
   logStep?: ((step: number, timestep: number) => void) | null;
   onStepEnd?: ((step: number, timestep: number, context: { latents: KernelGpuTensor }) => unknown | Promise<unknown>) | null;
   /** True completion callback: fires when step's GPU work has actually finished (non-blocking
@@ -59,9 +57,7 @@ export async function runFlux2DenoisingSteps({
   scheduler,
   hsPackedT,
   encoderHiddenStatesT,
-  imgIds,
-  txtIds,
-  latents,
+  latents: { patchH, patchW, imageSeq, patchedC },
   logStep = null,
   onStepEnd = null,
   onStepDone = null,
@@ -85,10 +81,10 @@ export async function runFlux2DenoisingSteps({
       }
       const t = scheduler.timesteps[step] / 1000;
       logStep?.(step, t);
-      const predT = await transformer.forward({ hiddenStatesT: hsPackedT, contextT, timestep: t, imgIds, txtIds });
+      const predT = await transformer.forward({ hiddenStatesT: hsPackedT, contextT, timestep: t, patchH, patchW });
       const prediction = transformer.context.fromGpuBuffer(predT.buffer, predT);
       await axpy({ xT: sample, yT: prediction }, {
-        args: { count: latents.imageSeq * latents.patchedC, alpha: scheduler.stepDelta(step) }, output: "gpu",
+        args: { count: imageSeq * patchedC, alpha: scheduler.stepDelta(step) }, output: "gpu",
       });
       fences?.mark((stepMs) => onStepDone!(step, stepMs));
       await onStepEnd?.(step, scheduler.timesteps[step], { latents: sample });

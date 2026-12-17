@@ -9,12 +9,13 @@ import { bf16ToF16Lookup, packedBf16 } from "../../loaders/bf16.ts";
 import { fp32AffineSpec, packedWordSpec } from "./bf16-gpu-upload.ts";
 import { interleaveScalesBiases, valuesPerWord, writeInterleavedScalesBiases } from "./mlx-quant.ts";
 import { loadComponent, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
-import { buildRopeTables, timestepEmbedding } from "../embeddings.ts";
+import { buildRopeTables, fluxPositionIds, timestepEmbedding } from "../embeddings.ts";
 import type { ComputeOptions } from "../../utils/device.ts";
+import { rollbackAndRethrow } from "../../utils/cleanup-errors.ts";
 import { flux2TransformerPolicy, type Flux2TransformerPolicy, type Flux2Runtime } from "./flux2-runtime-policy.ts";
 import { denseF16PackedTiles } from "./kernels/com.xenova/dense-f16-packed-tiles.ts";
 import {
-  bf16BiasIsNegHalfScale, hashIds, resolveTransformerQuantization, type Flux2QuantizationConfig,
+  bf16BiasIsNegHalfScale, resolveTransformerQuantization, type Flux2QuantizationConfig,
 } from "./flux2-transformer-utils.ts";
 import {
   compileDenoiser, denoiserOps, type FluxDenoiserOps, type Flux2DenseLayer, type Flux2TransformerGraphWeights,
@@ -68,8 +69,8 @@ interface ForwardArgs {
   hiddenStatesT: KernelGpuTensor;
   contextT: KernelGpuTensor;
   timestep: number;
-  imgIds: Float32Array;
-  txtIds: Float32Array;
+  patchH: number;
+  patchW: number;
 }
 
 interface QuantTarget {
@@ -435,33 +436,28 @@ export class Flux2Transformer2DModelGpu {
       ({ w, config }, ops) => new Flux2Transformer2DModelGpu({ rt, context, ops, config, w: w as unknown as Flux2TransformerWeights }));
   }
 
-  #ropeTensors(textSeq: number, imageSeq: number, txtIds: Float32Array, imgIds: Float32Array): { cosT: KernelGpuTensor; sinT: KernelGpuTensor } {
-    const totalSeq = textSeq + imageSeq;
-    const headDim = this.config.attention_head_dim;
-    const axes = this.config.axes_dims_rope;
-    const { rope_theta: theta = 2000 } = this.config;
-    const key = `${totalSeq}:${headDim}:${axes.join(",")}:${theta}:${hashIds(txtIds)}:${hashIds(imgIds)}`;
+  #ropeTensors(textSeq: number, patchH: number, patchW: number) {
+    const key = `${textSeq}:${patchH}:${patchW}`;
     let cached = this.#ropeCache.get(key);
     if (cached) return cached;
 
-    const fullIds = new Float32Array(totalSeq * 4);
-    fullIds.set(txtIds, 0);
-    fullIds.set(imgIds, textSeq * 4);
-    const { cos, sin } = buildRopeTables({ ids: fullIds, seqLen: totalSeq, axesDim: axes, theta });
-    cached = {
-      cosT: this.context.constant({ data: cos, shape: [totalSeq, headDim] }),
-      sinT: this.context.constant({ data: sin, shape: [totalSeq, headDim] }),
-    };
-    // A small FIFO, so generating many distinct resolutions in one session cannot grow GPU memory
-    // without limit; evicted tables are destroyed.
+    const seqLen = textSeq + patchH * patchW;
+    const { cos, sin } = buildRopeTables({
+      ids: fluxPositionIds(textSeq, patchH, patchW), seqLen,
+      axesDim: this.config.axes_dims_rope, theta: this.config.rope_theta ?? 2000,
+    });
+    const shape = [seqLen, this.config.attention_head_dim];
+    const cosT = this.context.constant({ data: cos, shape });
+    try {
+      cached = { cosT, sinT: this.context.constant({ data: sin, shape }) };
+    } catch (error) {
+      rollbackAndRethrow(error, [cosT], tensor => tensor.destroy());
+    }
     if (this.#ropeCache.size >= MAX_ROPE_CACHE_ENTRIES) {
-      const oldestKey = this.#ropeCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        const oldest = this.#ropeCache.get(oldestKey)!;
-        oldest.cosT.destroy();
-        oldest.sinT.destroy();
-        this.#ropeCache.delete(oldestKey);
-      }
+      const [oldestKey, oldest] = this.#ropeCache.entries().next().value!;
+      oldest.cosT.destroy();
+      oldest.sinT.destroy();
+      this.#ropeCache.delete(oldestKey);
     }
     this.#ropeCache.set(key, cached);
     return cached;
@@ -473,10 +469,11 @@ export class Flux2Transformer2DModelGpu {
    * or rotary buffers rebuilds the session. The session owns and reuses the
    * output tensor, so callers must leave it alive.
    */
-  async forward({ hiddenStatesT, contextT, timestep, imgIds, txtIds }: ForwardArgs): Promise<KernelGpuTensor> {
+  async forward({ hiddenStatesT, contextT, timestep, patchH, patchW }: ForwardArgs): Promise<KernelGpuTensor> {
     const queued = this.#submitted.then(async () => {
       if (!this.w) throw new Error("Flux2 transformer weights have been destroyed");
-      const { cosT, sinT } = this.#ropeTensors(contextT.shape[0], hiddenStatesT.shape[0], txtIds, imgIds);
+      if (patchH * patchW !== hiddenStatesT.shape[0]) throw new Error("FLUX.2 patch grid does not match the latent sequence");
+      const { cosT, sinT } = this.#ropeTensors(contextT.shape[0], patchH, patchW);
       let session = this.#session;
       if (!session || session.latents !== hiddenStatesT || session.context !== contextT || session.cosT !== cosT || session.sinT !== sinT) {
         this.#releaseSession();

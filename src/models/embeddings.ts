@@ -14,6 +14,18 @@ export function timestepEmbedding(timestep: number, dim: number, precision: "flo
   return out;
 }
 
+/** FLUX text tokens advance along the last axis, followed by image patches in row-major order. */
+export function fluxPositionIds(textLength: number, height: number, width: number, imageScale = 1): Float32Array {
+  const ids = new Float32Array((textLength + height * width) * 4);
+  for (let i = 0; i < textLength; ++i) ids[4 * i + 3] = i;
+  for (let i = 0; i < height * width; ++i) {
+    const offset = 4 * (textLength + i);
+    ids[offset + 1] = Math.floor(i / width) * imageScale;
+    ids[offset + 2] = (i % width) * imageScale;
+  }
+  return ids;
+}
+
 /** Rotary embeddings for a token grid with one coordinate per axis.
  * Concatenate the axes and repeat each frequency twice, matching Diffusers'
  * get_1d_rotary_pos_embed with repeat_interleave_real enabled.

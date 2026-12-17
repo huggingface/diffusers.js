@@ -3,15 +3,16 @@
 
 import { createContext, type KernelContext, type KernelGpuTensor } from "@huggingface/kernels";
 import { createGpuResourceScope, type GpuResourceScope } from "../../utils/gpu-resources.ts";
+import { vaeFiles } from "../../loaders/component-weights.ts";
 import { placement } from "../../loaders/checkpoints.ts";
 import { waitForReleases } from "../../loaders/resident-weights.ts";
-import { flux2Stage, pipelineIoOptions, type Flux2Stage, type PipelineLoadGpuOptions } from "../../models/flux2/pipeline-loader-gpu.ts";
+import { flux2Stage, pipelineIoOptions, type Flux2Stage } from "../../models/flux2/pipeline-loader-gpu.ts";
 import { Qwen3TextEncoderGpu } from "../../models/flux2/components/qwen3-text-encoder-gpu.ts";
 import { AutoencoderKLFlux2Gpu } from "../../models/autoencoders/autoencoder_kl_flux2_gpu.ts";
 import type { Weight, WeightOptions } from "../../loaders/weight-plan.ts";
 import { Flux2Transformer2DModelGpu } from "../../models/flux2/flux2-transformer-gpu.ts";
 import { AutoencoderKLFlux2, vaeScaleFactor } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
-import { Flux2Transformer2DModel, Qwen2Tokenizer, Qwen3ForCausalLM, type ReadJson } from "../../models/flux2/flux2-components.ts";
+import { Flux2Transformer2DModel, Qwen2Tokenizer, Qwen3ForCausalLM, textEncoderFiles, transformerFiles, type ReadJson } from "../../models/flux2/flux2-components.ts";
 import { replacedLatents } from "../callable.ts";
 import { resolveGenerator } from "../../utils/generator.ts";
 import { flux2BufferFit } from "./flux2-support.ts";
@@ -24,13 +25,12 @@ import {
 } from "./generation-utils.ts";
 import { makeGpuPhaseFences } from "./gpu-phase-fences.ts";
 import { fluxImageGrid, makeFlux2PackedLatents } from "../../models/flux2/latent-utils.ts";
-import { formatFlux2TokenSummary, prepareFlux2PromptInputIds, type Flux2TokenizerConfig } from "./prompt-utils.ts";
-import { makeImageIds, makeTextIds } from "./rope-4d.ts";
+import { tokenizeFlux2Prompt } from "./prompt-utils.ts";
 import type { Flux2Runtime } from "../../models/flux2/flux2-runtime-policy.ts";
 import type { ResourceRoot, ResourceRootIo } from "../../utils/model-io/resource-root-io.ts";
 import { FlowMatchEulerDiscreteScheduler, type FlowMatchEulerConfig } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import type {
-  Flux2Component, Flux2EncodedPrompt, Flux2GpuPipeline, Flux2KleinPipeline, Flux2KleinPipelineCallOptions, Flux2LoadedComponents,
+  Flux2Component, Flux2GpuPipeline, Flux2KleinPipeline, Flux2KleinPipelineCallOptions, Flux2LoadedComponents, PipelineLoadOptions,
 } from "./flux2-klein-pipeline.ts";
 import type { LoadProgressEvent, PipelineProgressCallback } from "../progress.ts";
 
@@ -76,9 +76,6 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
   get textEncoder() { return this.#text?.current ?? null; }
   get transformer() { return this.#denoiser?.current ?? null; }
   get vae() { return this.#decoder?.current ?? null; }
-  get tokenizer() { return this.components.tokenizer?.tokenizer ?? null; }
-  get tokenizerConfig(): (Flux2TokenizerConfig & Record<string, unknown>) | null { return this.components.tokenizer?.config ?? null; }
-  get chatTemplate() { return this.components.tokenizer?.chat_template ?? null; }
 
   enable_model_cpu_offload(): void {
     const stages = [this.#text, this.#denoiser, this.#decoder].filter(stage =>
@@ -130,23 +127,20 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
 
     const log = phaseLog(rt, progress);
     let hiddenStackT: KernelGpuTensor;
-    let textSeq: number;
-    let stackDim: number;
     if (encoderHiddenStatesT) {
       const device = promptStates.get(encoderHiddenStatesT);
       if (!device) throw new Error("prompt_embeds must be a GPU tensor from encode_prompt");
       hiddenStackT = encoderHiddenStatesT;
       if (device !== rt.context.device) throw new Error("prompt_embeds belong to a different device");
       if (hiddenStackT.shape.length !== 2) throw new Error("prompt_embeds must have shape [sequence, joint_attention_dim]");
-      [textSeq, stackDim] = hiddenStackT.shape;
       log?.("text_encoder", "text encode cache");
     } else {
-      ({ hiddenStackT, seq: textSeq, stackDim } = await this.encodePrompt(prompt!, { progress, scope, signal }));
+      hiddenStackT = await this.encodePrompt(prompt!, { progress, scope, signal });
     }
 
     signal?.throwIfAborted();
     const transformer = await this.#requireTransformer(signal);
-    const jointDim = transformer.config.joint_attention_dim;
+    const stackDim = hiddenStackT.shape[1], jointDim = transformer.config.joint_attention_dim;
     if (stackDim !== jointDim) throw new Error(`prompt_embeds has width ${stackDim}; expected joint_attention_dim ${jointDim}`);
 
     log?.("transformer", "scheduler");
@@ -159,8 +153,6 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
       scheduler,
       hsPackedT,
       encoderHiddenStatesT: hiddenStackT,
-      imgIds: makeImageIds(latents.patchH, latents.patchW),
-      txtIds: makeTextIds(textSeq),
       latents,
       signal,
       logStep: (step, t) => log?.("transformer", `step ${step + 1}/${steps} submitted (t=${t.toFixed(4)})`),
@@ -201,35 +193,24 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
   async encodePrompt(
     prompt: string,
     { progress = null, scope = null, signal }: { signal?: AbortSignal; progress?: PipelineProgressCallback | null; scope?: GpuResourceScope | null } = {},
-  ): Promise<Flux2EncodedPrompt> {
-    // Wrapped here as well: the staged two-phase load calls encodePrompt directly, and that phase
-    // holds the text encoder, the largest component, so its lines need the residency too.
+  ): Promise<KernelGpuTensor> {
+    const { tokenizer } = this.components;
+    if (!tokenizer || !this.#text) throw new Error("This pipeline was loaded without a text encoder: pass prompt_embeds");
     const log = phaseLog(this.rt, progress);
-    if (!this.tokenizer || !this.chatTemplate || !this.tokenizerConfig) {
-      throw new Error("This pipeline was loaded without a text encoder: pass prompt_embeds");
-    }
     log?.("text_encoder", "tokenize");
-    const promptIds = await prepareFlux2PromptInputIds(this.tokenizer, prompt, {
-      chatTemplate: this.chatTemplate,
-      tokenizerConfig: this.tokenizerConfig,
-    });
-    log?.("text_encoder", `tokens: ${formatFlux2TokenSummary(promptIds)}`);
+    const { inputIds, tokenCount, sourceTokenCount } = tokenizeFlux2Prompt(tokenizer, prompt);
+    const truncated = sourceTokenCount > tokenCount ? ` (truncated from ${sourceTokenCount})` : "";
+    log?.("text_encoder", `tokens: ${tokenCount}/${inputIds.length}${truncated}`);
 
-    const textEncoder = await this.#text?.use(signal);
-    if (!textEncoder) throw new Error("This pipeline was loaded without a text encoder: pass prompt_embeds");
+    const textEncoder = await this.#text.use(signal);
     try {
-      // Completion fences bracket the encode enqueue: the leading no-op mark absorbs whatever is
-      // still draining (the text encoder's own upload copies), so the second mark's delta is the
-      // encode itself — reported when the GPU actually finishes, not at submission.
+      // Start after pending uploads so the measured interval covers only the encode.
       const fences = log ? makeGpuPhaseFences(this.rt) : null;
       fences?.mark(() => {});
       log?.("text_encoder", "text encode submitted");
-      const encoded = await textEncoder.encode(promptIds.inputIds, {
-        scope,
-        validTokenCount: promptIds.tokenCount,
-      });
+      const encoded = await textEncoder.encode(inputIds, { scope, validTokenCount: tokenCount });
       fences?.mark((phaseMs) => log?.("text_encoder", `text encode done — ${phaseMs.toFixed(0)}ms`));
-      promptStates.set(encoded.hiddenStackT, this.rt.context.device);
+      promptStates.set(encoded, this.rt.context.device);
       return encoded;
     } finally {
       await this.#done(this.#text);
@@ -247,18 +228,18 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
   static async fromSnapshot(
     rt: Flux2PipelineRuntime,
     snapshotDir: ResourceRoot,
-    options: PipelineLoadGpuOptions = {},
+    options: PipelineLoadOptions,
     io: ResourceRootIo,
   ): Promise<Flux2KleinPipelineGpu> {
-    const { onProgress = null, components = null } = options;
+    const { progress_callback, signal: caller } = options;
     // A stream stops when either the caller aborts or the pipeline is disposed.
     const streams = new AbortController();
-    const signal = options.signal ? AbortSignal.any([options.signal, streams.signal]) : streams.signal;
-    const ioOptions = pipelineIoOptions({ ...options, signal });
+    const signal = caller ? AbortSignal.any([caller, streams.signal]) : streams.signal;
+    const ioOptions = pipelineIoOptions(options.fetch, signal);
     const report = (event: LoadProgressEvent): void => {
-      if (!onProgress) return;
+      if (!progress_callback) return;
       const memory = rt.context.memory;
-      onProgress({ ...event, gpuLiveBytes: memory.liveBytes, gpuPeakBytes: memory.peakBytes });
+      progress_callback({ ...event, gpuLiveBytes: memory.liveBytes, gpuPeakBytes: memory.peakBytes });
     };
     let supportMs = 0;
     const loader = {
@@ -275,28 +256,27 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
     // Only omitted components use the snapshot defaults. An explicit null skips even the config.
     const read: ReadJson = (root, rel) => io.readJsonResource(root, rel, ioOptions);
     const [scheduler, vae, textEncoder, transformer] = await Promise.all([
-      components?.scheduler ?? io.readJsonResource<FlowMatchEulerConfig>(snapshotDir, "scheduler/scheduler_config.json", ioOptions)
+      options.scheduler ?? io.readJsonResource<FlowMatchEulerConfig>(snapshotDir, "scheduler/scheduler_config.json", ioOptions)
         .then((config) => FlowMatchEulerDiscreteScheduler.from_config(config)),
-      components?.vae === undefined ? AutoencoderKLFlux2.read(snapshotDir, read) : components.vae,
-      components?.text_encoder === undefined ? Qwen3ForCausalLM.read(snapshotDir, read) : components.text_encoder,
-      components?.transformer === undefined ? Flux2Transformer2DModel.read(snapshotDir, read) : components.transformer,
+      options.vae === undefined ? AutoencoderKLFlux2.read(snapshotDir, read) : options.vae,
+      options.text_encoder === undefined ? Qwen3ForCausalLM.read(snapshotDir, read) : options.text_encoder,
+      options.transformer === undefined ? Flux2Transformer2DModel.read(snapshotDir, read) : options.transformer,
     ]);
     const loadTokenizer = async (): Promise<Qwen2Tokenizer> => {
       const started = performance.now();
-      const tokenizer = components?.tokenizer ?? await Qwen2Tokenizer.read(snapshotDir, io, ioOptions);
-      report({ phase: "tokenizer", wallMs: performance.now() - started, ...(components?.tokenizer ? { fromCache: true } : {}) });
+      const tokenizer = options.tokenizer ?? await Qwen2Tokenizer.read(snapshotDir, io, ioOptions);
+      report({ phase: "tokenizer", wallMs: performance.now() - started, ...(options.tokenizer ? { fromCache: true } : {}) });
       return tokenizer;
     };
-    const tokenizerP = textEncoder ? loadTokenizer() : Promise.resolve(components?.tokenizer ?? null);
+    const tokenizerP = textEncoder ? loadTokenizer() : Promise.resolve(options.tokenizer ?? null);
 
-    const text = textEncoder ? flux2Stage(loader, "text_encoder", textEncoder.source.root, `${Qwen3ForCausalLM.subfolder}/model.safetensors`,
+    const text = textEncoder ? flux2Stage(loader, "text_encoder", textEncoder.source.root, textEncoderFiles().weights,
       () => Qwen3TextEncoderGpu.planWeights(rt, textEncoder.config),
       weights => Qwen3TextEncoderGpu.fromMlxSafeTensors({ rt, config: textEncoder.config, ...weights })) : undefined;
-    const denoiser = transformer ? flux2Stage(loader, "transformer", transformer.source.root,
-      `${Flux2Transformer2DModel.subfolder}/diffusion_pytorch_model.safetensors`,
+    const denoiser = transformer ? flux2Stage(loader, "transformer", transformer.source.root, transformerFiles().weights,
       header => Flux2Transformer2DModelGpu.planWeights(rt, transformer.config, header),
       weights => Flux2Transformer2DModelGpu.fromMlxSafeTensors({ rt, config: transformer.config, ...weights })) : undefined;
-    const decoder = vae ? flux2Stage(loader, "vae", vae.source.root, "vae/diffusion_pytorch_model.safetensors",
+    const decoder = vae ? flux2Stage(loader, "vae", vae.source.root, vaeFiles.weights,
       header => AutoencoderKLFlux2Gpu.planWeights(rt, vae.config, header), async weights =>
       AutoencoderKLFlux2Gpu.fromBf16SafeTensors({ rt, context: await createContext({ device: rt.context.device }),
         config: vae.config, ...weights })) : undefined;

@@ -9,7 +9,7 @@
 // the timestep the step jumps to (a flow map: the step-distilled checkpoint). Every modulation is
 // one vector per mode, so a step's per-token work is the blocks alone. Activations are f32.
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { buildRopeTables, timestepEmbedding } from "../embeddings.ts";
+import { buildRopeTables, fluxPositionIds, timestepEmbedding } from "../embeddings.ts";
 import { attentionScale } from "../attention.ts";
 import { kernelGroup } from "../../kernels/pinned-kernel.ts";
 import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
@@ -96,20 +96,16 @@ export async function createFlux3Transformer(context: KernelContext, c: Flux3Tra
   const mlpInner = Math.trunc(inner * c.mlp_ratio), eps = c.eps;
   const imageSeq = latentH * latentW, totalSeq = textSeq + imageSeq;
   const shapes = flux3TransformerWeightShapes(c);
-  const textIds = new Float32Array(textSeq * 4), imageIds = new Float32Array(imageSeq * 4);
-  for (let row = 0; row < textSeq; ++row) textIds[row * 4 + 3] = row;
-  for (let row = 0; row < imageSeq; ++row) {
-    imageIds[row * 4 + 1] = Math.floor(row / latentW) * FLUX3_IMAGE_ROPE_SCALE;
-    imageIds[row * 4 + 2] = (row % latentW) * FLUX3_IMAGE_ROPE_SCALE;
-  }
-  const jointIds = new Float32Array(totalSeq * 4);
-  jointIds.set(textIds); jointIds.set(imageIds, textSeq * 4);
-  const table = (ids: Float32Array, rows: number) => {
-    const { cos, sin } = buildRopeTables({ ids, seqLen: rows, axesDim: c.axes_dims_rope, theta: c.rope_theta ?? 10000 });
-    const shape = [rows, headDim];
-    return [{ data: cos, shape }, { data: sin, shape }] as const;
+  const rope = buildRopeTables({
+    ids: fluxPositionIds(textSeq, latentH, latentW, FLUX3_IMAGE_ROPE_SCALE), seqLen: totalSeq,
+    axesDim: c.axes_dims_rope, theta: c.rope_theta ?? 10000,
+  });
+  if (rope.headDim !== headDim) throw new Error("FLUX.3 rotary axes must span the attention head");
+  const table = (first: number, rows: number) => {
+    const view = (data: Float32Array) => ({ data: data.subarray(first * headDim, (first + rows) * headDim), shape: [rows, headDim] });
+    return [view(rope.cos), view(rope.sin)] as const;
   };
-  const txtRope = table(textIds, textSeq), imgRope = table(imageIds, imageSeq), jointRope = table(jointIds, totalSeq);
+  const txtRope = table(0, textSeq), imgRope = table(textSeq, imageSeq), jointRope = table(0, totalSeq);
   const timeShape = { dtype: "float32", shape: [1, c.timestep_channels] } as const;
   const zeroTime = { data: timestepEmbedding(0, c.timestep_channels, "float32"), shape: timeShape.shape };
   // Keep widened projections in reusable step scratch. Hoisting them would retain a full FP32 copy of each weight.

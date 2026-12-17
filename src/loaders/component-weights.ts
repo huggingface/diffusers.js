@@ -139,9 +139,11 @@ export async function readComponentWeights<T>(
   }
 }
 
+export const vaeFiles = { config: "vae/config.json", weights: "vae/diffusion_pytorch_model.safetensors" } as const;
+
 export function openVaeSafeTensors({ root, fetch }: { readonly root: ResourceRoot; readonly fetch?: ResourceReadOptions["fetch"] },
   signal?: AbortSignal, reads?: ReadCounter, select?: (reader: LazySafeTensors) => readonly string[]): Promise<LazySafeTensors> {
-  return openPipelineSafe(root, "vae/diffusion_pytorch_model.safetensors", reads, signal, fetch, select);
+  return openPipelineSafe(root, vaeFiles.weights, reads, signal, fetch, select);
 }
 
 /** Read a single-file VAE checkpoint and close it once the uploads settle. */

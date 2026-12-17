@@ -61,19 +61,6 @@ export function bf16BiasIsNegHalfScale(scalesBytes: Uint8Array, biasesBytes: Uin
   return true;
 }
 
-// Key the RoPE tables by length and two rolling hashes with different multipliers.
-// A collision would reuse another sequence's angles.
-export function hashIds(ids: ArrayLike<number>): string {
-  let h1 = 2166136261 >>> 0;
-  let h2 = 0x811c9dc5 >>> 0;
-  for (let i = 0; i < ids.length; ++i) {
-    const v = (Math.trunc(ids[i]) + 0x9e3779b9 + (i << 6) + (i >>> 2)) >>> 0;
-    h1 = (Math.imul(h1 ^ v, 16777619) >>> 0);
-    h2 = (Math.imul(h2 ^ v, 2246822519) >>> 0);
-  }
-  return `${ids.length.toString(16)}_${h1.toString(16)}_${h2.toString(16)}`;
-}
-
 function inferQuantBitsFromWeight(safeTensors: TensorInfoReader, name: string, inFeatures: number): number {
   const shape = safeTensors.info(name).shape;
   if (shape.length !== 2) throw new Error(`${name} must be a rank-2 tensor`);

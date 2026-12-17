@@ -4,12 +4,14 @@ import { Callable, checkDenoisingOptions, type DenoisingOptions } from "../calla
 import { resolveSnapshot } from "../../loaders/hub.ts";
 import { RawImage } from "../../utils/raw-image.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
+import type { ResourceReadOptions } from "../../utils/model-io/resource-root-io.ts";
 import type { AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
-import { Flux2Transformer2DModel, Qwen2Tokenizer, Qwen3ForCausalLM, type Flux2Components } from "../../models/flux2/flux2-components.ts";
+import { Qwen2Tokenizer, textEncoderFiles, transformerFiles, type Flux2Components, type Flux2Transformer2DModel, type Qwen3ForCausalLM } from "../../models/flux2/flux2-components.ts";
 import type { Flux2DecodedImage } from "./generation-utils.ts";
 import { Flux2KleinPipelineGpu, flux2PipelineRuntime } from "./pipeline-gpu.ts";
 import { flux2CheckSupport } from "./flux2-support.ts";
-import { FLUX2_CACHE_NAME, type PipelineLoadGpuOptions } from "../../models/flux2/pipeline-loader-gpu.ts";
+import { vaeFiles } from "../../loaders/component-weights.ts";
+import { FLUX2_TEXT_SEQUENCE_LENGTH } from "./prompt-utils.ts";
 import type { Generator } from "../../utils/generator.ts";
 import type { PipelineProgressCallback } from "../progress.ts";
 import { deviceContext, type StreamedLoadOptions } from "../streamed-pipeline.ts";
@@ -38,7 +40,7 @@ export interface Flux2KleinPipelineCallOptions extends DenoisingOptions<Flux2Kle
   prompt_embeds?: KernelGpuTensor;
   /** `"latent"` returns Diffusers' VAE latents: denormalized and unpatchified, `[32, height / 8, width / 8]`. */
   output_type?: "pil" | "latent";
-  max_sequence_length?: 512;
+  max_sequence_length?: typeof FLUX2_TEXT_SEQUENCE_LENGTH;
   /**
    * Not in Diffusers: free the transformer once its last denoise step has run, BEFORE the VAE decode
    * allocates, so the peak is the larger of denoise and decode rather than their sum. The price is
@@ -61,23 +63,12 @@ export interface Flux2GpuPipeline {
   scheduler: FlowMatchEulerDiscreteScheduler;
   readonly components: Flux2LoadedComponents;
   generate(options: Flux2KleinPipelineCallOptions, pipe: Flux2KleinPipeline): Promise<Flux2DecodedImage | Float32Array>;
-  encodePrompt(prompt: string, options?: { progress?: PipelineProgressCallback | null }): Promise<Flux2EncodedPrompt>;
+  encodePrompt(prompt: string, options?: { progress?: PipelineProgressCallback | null }): Promise<KernelGpuTensor>;
   destroy(): unknown;
 }
 
 /** The components a load streamed; null where it skipped one. */
 export type Flux2LoadedComponents = Pick<Flux2KleinPipeline, "transformer" | "text_encoder" | "tokenizer" | "vae">;
-
-/** A prompt already turned into text-encoder hidden states.
- *
- *  `hiddenStackT` is a GPU tensor on the pipeline's context, allocated OUTSIDE any scope. On a
- *  lent device that context outlives the pipeline, which is the point: the staged flow frees the
- *  text encoder and then hands these states to a second pipeline on the same device. */
-export interface Flux2EncodedPrompt {
-  hiddenStackT: KernelGpuTensor;
-  seq: number;
-  stackDim: number;
-}
 
 /** How a call's output is typed: latents for `output_type: "latent"`, images otherwise. */
 export interface Flux2KleinPipeline {
@@ -103,8 +94,8 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
     const gpu = await pipelineDevice();
     if ("reason" in gpu) return { ok: false, reason: gpu.reason };
     try {
-      const result = await flux2CheckSupport(modelRoot, getPipelineIo(), gpu.device, makePipelineLoadOptions(options));
-      return result.ok ? { ok: true } : { ok: false, reason: result.reason ?? "This model can't run on this GPU." };
+      const reason = await flux2CheckSupport(modelRoot, getPipelineIo(), gpu.device, options.fetch);
+      return reason ? { ok: false, reason } : { ok: true };
     } catch {
       // Headers unreadable (offline / CORS / no range support): don't block — the real load surfaces it.
       return { ok: true };
@@ -123,23 +114,20 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
    */
   static async from_pretrained(modelRootOrId: string, options: PipelineLoadOptions = {}): Promise<Flux2KleinPipeline> {
     // Every file this load reads from the snapshot, before any of it is uploaded.
-    const encoding = options.text_encoder !== null;
     const modelRoot = await resolveSnapshot(modelRootOrId, { pipeline: "Flux2KleinPipeline", revision: options.revision, files: [
       "model_index.json",
       ...(options.scheduler ? [] : ["scheduler/scheduler_config.json"]),
-      ...(encoding && !options.tokenizer ? Qwen2Tokenizer.files : []),
-      ...(encoding && !options.text_encoder ? [`${Qwen3ForCausalLM.subfolder}/config.json`, `${Qwen3ForCausalLM.subfolder}/`] : []),
-      ...(options.transformer === undefined
-        ? [`${Flux2Transformer2DModel.subfolder}/config.json`, `${Flux2Transformer2DModel.subfolder}/quantization_config.json`, `${Flux2Transformer2DModel.subfolder}/`]
-        : []),
-      ...(options.vae === undefined ? ["vae/config.json", "vae/"] : []),
+      ...(options.text_encoder !== null && !options.tokenizer ? Qwen2Tokenizer.files : []),
+      ...(options.text_encoder === undefined ? Object.values(textEncoderFiles()) : []),
+      ...(options.transformer === undefined ? Object.values(transformerFiles()) : []),
+      ...(options.vae === undefined ? Object.values(vaeFiles) : []),
     ] });
     // On the caller's device the pipeline's context is the device's lasting one, so the states
     // `encode_prompt` leaves there outlive this pipeline. Its own device is released with it.
     const own = options.device ? undefined : await createPipelineDevice();
     try {
       const runtime = flux2PipelineRuntime(own?.context ?? await deviceContext(options.device!));
-      const pipeline = await Flux2KleinPipelineGpu.fromSnapshot(runtime, modelRoot, makePipelineLoadOptions(options), getPipelineIo());
+      const pipeline = await Flux2KleinPipelineGpu.fromSnapshot(runtime, modelRoot, options, getPipelineIo());
       return new Flux2KleinPipeline({ runtime: { destroy: async () => own?.release(), queueIdle: runtime.queueIdle }, pipeline, ownsRuntime: !!own });
     } catch (error) {
       await own?.release();
@@ -187,6 +175,9 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
   async _call(options: Flux2KleinPipelineCallOptions): Promise<Flux2PipelineOutput<RawImage[] | Float32Array>> {
     const gpuPipeline = this.#requireGpuPipeline();
     checkDenoisingOptions(options);
+    if (options.max_sequence_length !== undefined && options.max_sequence_length !== FLUX2_TEXT_SEQUENCE_LENGTH) {
+      throw new Error(`max_sequence_length must be ${FLUX2_TEXT_SEQUENCE_LENGTH}`);
+    }
     const { prompt, prompt_embeds, output_type = "pil" } = options;
     // As Diffusers' check_inputs.
     if (prompt !== undefined && prompt_embeds !== undefined) throw new Error("Cannot forward both `prompt` and `prompt_embeds`: pass one or the other");
@@ -207,8 +198,8 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
    * keep the device alive across both phases, and `destroy()` them once used.
    */
   async encode_prompt(prompt: string, options: { progress_callback?: PipelineProgressCallback | null } = {}): Promise<{ prompt_embeds: KernelGpuTensor }> {
-    const encoded = await this.#requireGpuPipeline().encodePrompt(prompt, { progress: options.progress_callback ?? null });
-    return { prompt_embeds: encoded.hiddenStackT };
+    const prompt_embeds = await this.#requireGpuPipeline().encodePrompt(prompt, { progress: options.progress_callback ?? null });
+    return { prompt_embeds };
   }
 
   async dispose(): Promise<void> {
@@ -227,19 +218,5 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
 /** The pipeline's load options: Diffusers' `revision` and component overrides. */
 export interface PipelineLoadOptions extends StreamedLoadOptions, Flux2Components {
   /** Not in Diffusers: the `fetch` every file of the checkpoint is read with. */
-  fetch?: NonNullable<PipelineLoadGpuOptions["fetch"]>;
-}
-
-function makePipelineLoadOptions(options: PipelineLoadOptions): PipelineLoadGpuOptions {
-  const { transformer, text_encoder, tokenizer, vae, scheduler } = options;
-  return {
-    device_map: options.device_map,
-    onProgress: options.progress_callback,
-    fetch: options.fetch,
-    cacheName: FLUX2_CACHE_NAME,
-    signal: options.signal,
-    requireRangeRequests: true,
-    // Keep explicit nulls so a staged load can skip components.
-    components: { transformer, text_encoder, tokenizer, vae, scheduler },
-  };
+  fetch?: ResourceReadOptions["fetch"];
 }

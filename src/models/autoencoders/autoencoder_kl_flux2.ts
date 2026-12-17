@@ -1,4 +1,5 @@
 import type { ResourceReadOptions, ResourceRoot } from "../../utils/model-io/resource-root-io.ts";
+import { vaeFiles } from "../../loaders/component-weights.ts";
 import { ComponentBase, componentReads, readJson, resolveComponentSnapshot, type FromPretrainedOptions } from "../../loaders/hub.ts";
 
 export interface AutoencoderKLFlux2Config {
@@ -20,11 +21,11 @@ export class AutoencoderKLFlux2 extends ComponentBase<AutoencoderKLFlux2Config,
   static async from_pretrained(pretrained_model_name_or_path: string,
     options: FromPretrainedOptions & { token?: string } = {}): Promise<AutoencoderKLFlux2> {
     const { subfolder = "vae", revision } = options;
-    const root = await resolveComponentSnapshot("AutoencoderKLFlux2", pretrained_model_name_or_path, subfolder, "vae", { revision });
+    const root = await resolveComponentSnapshot("AutoencoderKLFlux2", pretrained_model_name_or_path, subfolder, "vae", { revision, files: Object.values(vaeFiles) });
     return AutoencoderKLFlux2.read(root, readJson, componentReads(options));
   }
 
   static async read(root: ResourceRoot, read: typeof readJson, options: ResourceReadOptions = {}): Promise<AutoencoderKLFlux2> {
-    return new AutoencoderKLFlux2(await read<AutoencoderKLFlux2Config>(root, "vae/config.json", options), { root, fetch: options.fetch });
+    return new AutoencoderKLFlux2(await read<AutoencoderKLFlux2Config>(root, vaeFiles.config, options), { root, fetch: options.fetch });
   }
 }
