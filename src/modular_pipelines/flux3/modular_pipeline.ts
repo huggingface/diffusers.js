@@ -10,10 +10,12 @@
 import { FlowMatchEulerDiscreteScheduler, linearSigmas } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { checkDenoisingOptions, denoiseEuler, type DenoisingOptions } from "../../pipelines/callable.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../../pipelines/streamed-pipeline.ts";
+import { assertCanUpdate } from "../standard-modular-pipeline.ts";
 import { packTokens, resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage } from "../../utils/raw-image.ts";
 import { GGUFQuantizationConfig } from "../../quantizers/quantization.ts";
-import { loadComponents, resolvePipeline, readModularPipelineSnapshot } from "../../loaders/hub.ts";
+import { loadComponents, resolvePipeline, readModularPipelineSnapshot, snapshotOptions } from "../../loaders/hub.ts";
+import { identityGgufMap } from "../../loaders/gguf-weights.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../../pipelines/availability.ts";
 import { AutoencoderKLFlux2, vaeScaleFactor } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
 import { fluxImageGrid } from "../../models/flux2/latent-utils.ts";
@@ -67,7 +69,7 @@ async function resolveFlux3(path: string, options: LoadOptions) {
 export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3DistilledCallOptions], Promise<RawImage[]>, "text_encoder" | "transformer" | "vae"> {
   readonly #root: string;
   readonly #defaultGguf: string | undefined;
-  readonly #signal: AbortSignal | undefined;
+  #pendingLoads = 0;
   readonly #token: string | undefined;
   #transformer: Flux3Transformer2DModel | null = null;
   #text_encoder: Qwen3VLForConditionalGeneration | null = null;
@@ -87,7 +89,6 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
     super(options);
     this.#root = root;
     this.#defaultGguf = defaultGguf;
-    this.#signal = options.signal;
     this.#token = options.token;
     this.update_components(options);
   }
@@ -114,22 +115,28 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
   /** Diffusers' `load_components`: read the components' configs and tokenizer, except those
    *  `update_components` supplied, the denoiser coming from the repo's GGUF. */
   async load_components(): Promise<void> {
-    const root = this.#root;
-    const token = this.#token;
-    const components = await loadComponents({
-      transformer: this.#transformer ?? Flux3Transformer2DModel.from_single_file(this.#defaultGguf!, { config: root, quantization_config: new GGUFQuantizationConfig(), token }),
-      text_encoder: this.#text_encoder ?? Qwen3VLForConditionalGeneration.from_pretrained(root, { token }),
-      tokenizer: this.#tokenizer ?? Qwen3VLProcessor.from_pretrained(root, { subfolder: "text_encoder", token }),
-      vae: this.#vae ?? AutoencoderKLFlux2.from_pretrained(root, { token }),
-    }, this.#signal);
-    this.update_components(components);
-    await this.attachContext();
-    await this.#loadText(components.text_encoder);
-    await this.#residentTransformer.preload({
-      ...components.transformer.source, selectGguf: () => Object.keys(flux3TransformerWeightShapes(components.transformer.config)),
-    });
-    await this.#residentVae.preload(reads => AutoencoderKLFlux2Gpu.prepare(this.device, components.vae, reads, { roundF32: true }));
-    this.sealCheckpoints();
+    ++this.#pendingLoads;
+    try {
+      const root = this.#root;
+      const signal = this.loadSignal, options = snapshotOptions(signal, this.#token);
+      const components = await loadComponents({
+        transformer: this.#transformer ?? Flux3Transformer2DModel.from_single_file(this.#defaultGguf!, { ...options, config: root, quantization_config: new GGUFQuantizationConfig() }),
+        text_encoder: this.#text_encoder ?? Qwen3VLForConditionalGeneration.from_pretrained(root, options),
+        tokenizer: this.#tokenizer ?? Qwen3VLProcessor.from_pretrained(root, { ...options, subfolder: "text_encoder" }),
+        vae: this.#vae ?? AutoencoderKLFlux2.from_pretrained(root, options),
+      }, signal);
+      this.#applyComponents(components);
+      await this.attachContext();
+      await this.#loadText(components.text_encoder);
+      await this.#residentTransformer.preload({
+        ...components.transformer.source,
+        selectGguf: source => [...identityGgufMap(source, flux3TransformerWeightShapes(components.transformer.config), "FLUX.3").keys()],
+      });
+      await this.#residentVae.preload(reads => AutoencoderKLFlux2Gpu.prepare(this.device, components.vae, reads, { roundF32: true }));
+      this.sealCheckpoints();
+    } finally {
+      --this.#pendingLoads;
+    }
   }
 
   #loadText({ source, config: { text_config } }: Qwen3VLForConditionalGeneration): Promise<void> {
@@ -142,6 +149,11 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
 
   /** Diffusers' `update_components`: replace any component, or the scheduler; a replaced one's resident weights are freed. */
   update_components(components: Components): void {
+    assertCanUpdate(this.#pendingLoads > 0);
+    this.#applyComponents(components);
+  }
+
+  #applyComponents(components: Components): void {
     const { transformer, text_encoder, tokenizer, vae, scheduler } = components;
     if (text_encoder?.source.gguf_file !== undefined) throw new Error("FLUX.3 streams its text encoder from a snapshot; a gguf_file text encoder is not supported");
     this.#scheduler = scheduler ?? this.#scheduler;

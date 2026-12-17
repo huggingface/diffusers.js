@@ -15,7 +15,7 @@ import { destroyGgufWeights } from "../../loaders/gguf-weights.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
 import { UniPCMultistepScheduler, type UniPCMultistepConfig } from "../../schedulers/scheduling_unipc_multistep.ts";
 import { loadGgufEmbeddings } from "../../loaders/embedding-table.ts";
-import { encodeUmt5, loadUmt5Gguf, umt5WeightShapes } from "../../models/wan/umt5-encoder.ts";
+import { encodeUmt5, loadUmt5Gguf, umt5GgufMap } from "../../models/wan/umt5-encoder.ts";
 import {
   WanTransformer,
   loadWanTransformerWeights,
@@ -90,7 +90,7 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
   scheduler: UniPCMultistepScheduler;
   readonly #text = this.textEncoder(
     reads => loadGgufEmbeddings(this.text_encoder.source.gguf_file, this.text_encoder.config.vocab_size, this.text_encoder.config.d_model, reads,
-      () => Object.keys(umt5WeightShapes(this.text_encoder.config))),
+      source => [...umt5GgufMap(source, this.text_encoder.config).keys()]),
     (context, reads) => loadUmt5Gguf(context, this.text_encoder.source.gguf_file, this.text_encoder.config, reads),
     destroyGgufWeights);
   readonly #residentTransformer = this.component("transformer", (context, reads) => {
@@ -138,14 +138,14 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
     dtype?: ComputeDtype;
   } = {}): Promise<WanPipeline> {
     if (options.dtype) wanDtype(options.dtype, options.transformer);
-    const { root, repoId, entry, textEncoderGguf, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot<UniPCMultistepConfig>(
+    const { root, componentOptions, repoId, entry, textEncoderGguf, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot<UniPCMultistepConfig>(
       resolveWan(pretrained_model_name_or_path, options));
     const gguf_file = options.text_encoder ? undefined : repoId ? await resolveTextEncoderGguf(textEncoderGguf) : options.text_encoder_gguf_file;
     const components = await loadComponents({
-      transformer: options.transformer ?? (entry?.transformer ? WanTransformer3DModel.from_pretrained(repoId!, { ...entry.transformer, dtype: options.dtype })
-        : WanTransformer3DModel.from_pretrained(root, { variant: options.variant, dtype: options.dtype })),
-      text_encoder: options.text_encoder ?? UMT5EncoderModel.from_pretrained(root, { gguf_file }),
-      vae: options.vae ?? AutoencoderKLWan.from_pretrained(root),
+      transformer: options.transformer ?? (entry?.transformer ? WanTransformer3DModel.from_pretrained(repoId!, { ...componentOptions, ...entry.transformer, dtype: options.dtype })
+        : WanTransformer3DModel.from_pretrained(root, { ...componentOptions, variant: options.variant, dtype: options.dtype })),
+      text_encoder: options.text_encoder ?? UMT5EncoderModel.from_pretrained(root, { ...componentOptions, gguf_file }),
+      vae: options.vae ?? AutoencoderKLWan.from_pretrained(root, componentOptions),
       tokenizer: readTokenizer(),
       scheduler: options.scheduler ?? readSchedulerConfig().then(UniPCMultistepScheduler.from_config),
     }, options.signal);

@@ -150,13 +150,13 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
    * `progress_callback` reports loading progress and `signal` can cancel reads.
    */
   static async from_pretrained(pretrained_model_name_or_path: string, options: StreamedLoadOptions & Partial<AceStepComponents> = {}): Promise<AceStepPipeline> {
-    const { root, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(
+    const { root, componentOptions, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(
       resolvePipeline(pretrained_model_name_or_path, "AceStepPipeline", options));
     const components = await loadComponents({
-      transformer: options.transformer ?? AceStepTransformer1DModel.from_pretrained(root),
-      condition_encoder: options.condition_encoder ?? AceStepConditionEncoder.from_pretrained(root),
-      text_encoder: options.text_encoder ?? Qwen3Model.from_pretrained(root),
-      vae: options.vae ?? AutoencoderOobleck.from_pretrained(root),
+      transformer: options.transformer ?? AceStepTransformer1DModel.from_pretrained(root, componentOptions),
+      condition_encoder: options.condition_encoder ?? AceStepConditionEncoder.from_pretrained(root, componentOptions),
+      text_encoder: options.text_encoder ?? Qwen3Model.from_pretrained(root, componentOptions),
+      vae: options.vae ?? AutoencoderOobleck.from_pretrained(root, componentOptions),
       tokenizer: readTokenizer(),
       scheduler: options.scheduler ?? readSchedulerConfig().then(FlowMatchEulerDiscreteScheduler.from_config),
     }, options.signal);

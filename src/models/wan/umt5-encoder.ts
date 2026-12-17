@@ -9,6 +9,7 @@ import { kernelGroup } from "../../kernels/pinned-kernel.ts";
 import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import { ggufProjections, projectionOps } from "../projections.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
+import type { GGUFTensorIndex } from "../../utils/gguf/reader.ts";
 
 const umt5Ops = kernelGroup({
   add: "ai.onnx.Add", mul: "ai.onnx.Mul", gelu: "ai.onnx.Gelu", gather: "ai.onnx.Gather",
@@ -53,12 +54,18 @@ export function umt5WeightShapes(c: UMT5Config): Record<string, readonly number[
   return out;
 }
 
+export function umt5GgufMap(source: GGUFTensorIndex, c: UMT5Config) {
+  if (source.metadata["general.architecture"] !== "t5encoder") throw new Error("UMT5 text encoder GGUF must have t5encoder architecture");
+  return identityGgufMap(source, umt5WeightShapes(c), "UMT5", UMT5_EMBEDDING);
+}
+
 /** Every layer's weights as GPU packs (dense F32 for the norms and bias tables). The embedding
  *  table stays packed in host memory. */
 export function loadUmt5Gguf(context: KernelContext, path: string, c: UMT5Config, reads?: ReadCounter): Promise<GgufWeights<KernelGpuTensor>> {
   return loadKernelGgufFile(context, path, source => {
-    if (source.metadata["general.architecture"] !== "t5encoder") throw new Error("UMT5 text encoder GGUF must have t5encoder architecture");
-    return identityGgufMap(source, umt5WeightShapes(c), "UMT5", { skip: new Set([UMT5_EMBEDDING]), checkWidenable: true });
+    const mapped = umt5GgufMap(source, c);
+    mapped.delete(UMT5_EMBEDDING);
+    return mapped;
   }, { reads });
 }
 

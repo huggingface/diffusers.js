@@ -41,9 +41,9 @@ const lut16 = (pack: PackFormat, lut: PackLayout["lut"], grid?: Uint8Array | Int
  * scales per superblock; Q4_K's compact pack keeps its packed metadata words as is). The sub-4-bit
  * lattices, IQ4 and the FP4 types pack their codes as nibbles read through a 16-entry table, exactly.
  * Every other block-quant requantizes to Q8_0; Q4_1 has no device repack and goes through the CPU.
- * Any other type (the float, integer and ternary types) loads dense.
+ * Other supported types load dense.
  */
-const PACK_LAYOUTS = new Map<number, PackLayout>([
+export const PACK_LAYOUTS: ReadonlyMap<number, PackLayout> = new Map<number, PackLayout>([
   [GGML_TYPE.Q4_0, { format: "q4_0", pack: "q4_0_to_q4", wordsPerBlock: 4, scalesPerBlock: 1, scales: "half" }],
   [GGML_TYPE.Q4_1, q8(null)],
   [GGML_TYPE.Q5_0, q8("q5_0_to_q8")],
@@ -69,9 +69,6 @@ const PACK_LAYOUTS = new Map<number, PackLayout>([
   [GGML_TYPE.MXFP4, lut32("mxfp4_to_lut", 6)],
   [GGML_TYPE.NVFP4, lut16("nvfp4_to_lut", 6, undefined, "half")],
 ]);
-
-/** The float types, which load dense; two dense halves of one fused tensor split on the host. */
-export const FLOAT_TYPES = new Set<number>([GGML_TYPE.F32, GGML_TYPE.F16, GGML_TYPE.BF16]);
 
 function uploadWords(context: KernelContext, bytes: Uint8Array) {
   const words = uint32Words(bytes);
@@ -172,7 +169,6 @@ export async function readWeightMap<T extends { destroy(): void }>(source: GGUFR
     for (const [name, { shape, targets }] of mapped) {
       signal?.throwIfAborted();
       const info = source.info(name);
-      // Ternary blocks (TQ1_0, TQ2_0) have no pack: they widen to dense f32 like the float types.
       const dense = !PACK_LAYOUTS.has(info.type);
       if (dense && targets.length !== 1) throw new Error(`GGUF ${name}: a dense fused tensor is not supported`);
       if (dense) {

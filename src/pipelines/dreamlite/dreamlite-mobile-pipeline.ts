@@ -116,12 +116,12 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
    * `progress_callback` reports loading progress and `signal` can cancel reads.
    */
   static async from_pretrained(pretrained_model_name_or_path: string, options: StreamedLoadOptions & Partial<DreamLiteMobileComponents> = {}): Promise<DreamLiteMobilePipeline> {
-    const { root, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(
+    const { root, componentOptions, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(
       resolvePipeline(pretrained_model_name_or_path, "DreamLiteMobilePipeline", options));
     const components = await loadComponents({
-      unet: options.unet ?? DreamLiteUNetModel.from_pretrained(root),
-      text_encoder: options.text_encoder ?? Qwen3VLForConditionalGeneration.from_pretrained(root),
-      vae: options.vae ?? AutoencoderTiny.from_pretrained(root, { subfolder: "vae" }),
+      unet: options.unet ?? DreamLiteUNetModel.from_pretrained(root, componentOptions),
+      text_encoder: options.text_encoder ?? Qwen3VLForConditionalGeneration.from_pretrained(root, componentOptions),
+      vae: options.vae ?? AutoencoderTiny.from_pretrained(root, { ...componentOptions, subfolder: "vae" }),
       tokenizer: readTokenizer(),
       scheduler: options.scheduler ?? readSchedulerConfig().then(FlowMatchEulerDiscreteScheduler.from_config),
     }, options.signal);

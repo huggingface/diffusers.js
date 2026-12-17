@@ -2,6 +2,7 @@
  *  `load_lora_weights`, `set_adapters`, `delete_adapters`, `unload_lora_weights` and `enable_lora`/`disable_lora`. */
 export class LoraAdapters<Adapter> {
   readonly #loaded = new Map<string, Adapter>();
+  readonly #pending = new Map<string, symbol>();
   #active: { name: string; weight: number }[] = [];
   enabled = true;
 
@@ -23,10 +24,24 @@ export class LoraAdapters<Adapter> {
 
   /** `load_lora_weights`: the adapter, named `name` or `default_<n>`, becomes the only active one, at weight 1. */
   async load(name: string | undefined, read: () => Promise<Adapter>): Promise<void> {
-    name ??= `default_${this.#loaded.size}`;
-    if (this.#loaded.has(name)) throw new Error(`Adapter with name ${name} already exists. Please use a different name.`);
-    this.#loaded.set(name, await read());
-    this.#active = [{ name, weight: 1 }];
+    const taken = (key: string) => this.#loaded.has(key) || this.#pending.has(key);
+    if (name === undefined || name === null) {
+      let index = this.#loaded.size + this.#pending.size;
+      do { name = `default_${index++}`; } while (taken(name));
+    } else if (taken(name)) {
+      throw new Error(`Adapter with name ${name} already exists. Please use a different name.`);
+    }
+    // A delete or unload can free the name for another read before this one finishes.
+    const reservation = Symbol();
+    this.#pending.set(name, reservation);
+    try {
+      const adapter = await read();
+      if (this.#pending.get(name) !== reservation) return;
+      this.#loaded.set(name, adapter);
+      this.#active = [{ name, weight: 1 }];
+    } finally {
+      if (this.#pending.get(name) === reservation) this.#pending.delete(name);
+    }
   }
 
   /** `set_adapters`: activate these adapters, each at its weight (default 1). */
@@ -50,6 +65,7 @@ export class LoraAdapters<Adapter> {
   /** `delete_adapters`: drop the named adapters and deactivate them. */
   delete(adapterNames: string | readonly string[]): void {
     for (const name of typeof adapterNames === "string" ? [adapterNames] : adapterNames) {
+      this.#pending.delete(name);
       this.#loaded.delete(name);
       this.#active = this.#active.filter((active) => active.name !== name);
     }
@@ -57,6 +73,7 @@ export class LoraAdapters<Adapter> {
 
   /** `unload_lora_weights`: drop every adapter. */
   unload(): void {
+    this.#pending.clear();
     this.#loaded.clear();
     this.#active = [];
   }

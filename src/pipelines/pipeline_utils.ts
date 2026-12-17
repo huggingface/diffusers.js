@@ -1,4 +1,4 @@
-import { pipelineClassOf } from "../loaders/hub.ts";
+import { factoryOptions, pipelineClassOf } from "../loaders/hub.ts";
 import { SUPPORTED_MODELS, type ForCheckpoint } from "../loaders/registry.ts";
 import type { PipelineAvailability } from "./availability.ts";
 import { PIPELINES } from "./registry.ts";
@@ -33,8 +33,9 @@ export class DiffusionPipeline {
 
   /** As in Diffusers, the pipeline the checkpoint's `model_index.json` names. */
   static async from_pretrained<Id extends string>(path: Id, options?: PipelineOptionsOf<Id>): Promise<PipelineOf<Id>> {
-    const pipeline = await pipelineClass(path, options);
-    return pipeline.from_pretrained(path, options as object) as Promise<PipelineOf<Id>>;
+    const load = factoryOptions(options);
+    const pipeline = await pipelineClass(path, load);
+    return pipeline.from_pretrained(path, load) as Promise<PipelineOf<Id>>;
   }
 
   /** Resolve the pipeline and report whether the device supports the checkpoint. */

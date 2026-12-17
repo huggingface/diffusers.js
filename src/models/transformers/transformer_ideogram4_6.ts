@@ -25,9 +25,9 @@ interface Ideogram46TransformerConfig {
 /** `Ideogram46Transformer2DModel`: the denoiser, from the NF4 checkpoint. */
 export class Ideogram46Transformer2DModel extends ComponentBase<Ideogram46TransformerConfig, ComponentWeightFiles> {
   static async from_pretrained(pretrained_model_name_or_path: string,
-    { subfolder = "transformer", revision, token }: FromPretrainedOptions & { token?: string } = {}): Promise<Ideogram46Transformer2DModel> {
+    options: FromPretrainedOptions & { token?: string } = {}): Promise<Ideogram46Transformer2DModel> {
     const { config, source } = await readComponentFiles<Ideogram46TransformerConfig>(
-      "Ideogram46Pipeline", "Ideogram46Transformer2DModel", pretrained_model_name_or_path, subfolder, "transformer", revision, token,
+      "Ideogram46Transformer2DModel", pretrained_model_name_or_path, "transformer", options, "Ideogram46Pipeline",
     );
     return new Ideogram46Transformer2DModel(config, source);
   }

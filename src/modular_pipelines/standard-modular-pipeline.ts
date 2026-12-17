@@ -5,6 +5,10 @@ interface ModularCall<Pipe> { output?: string; callback_on_step_end?: StepEndCal
 
 type ComponentsOf<Components> = { readonly [Name in keyof Components]: Components[Name] | null };
 
+export function assertCanUpdate(loading: boolean) {
+  if (loading) throw new Error("Wait for load_components() to finish before calling update_components()");
+}
+
 export abstract class StandardModularPipeline<
   Components extends object,
   LoadOptions extends object,
@@ -90,6 +94,7 @@ export abstract class StandardModularPipeline<
 
   /** Check the entire update before changing any live component or saving it for reload. */
   update_components(components: Partial<Components>): void {
+    assertCanUpdate(!!this.#loading);
     const changes = Object.fromEntries(Object.entries(components).filter(([, value]) => value !== undefined));
     if (this.#pipe) {
       const blocked = Object.keys(changes).find(name => !this.#replaceable.includes(name));

@@ -268,7 +268,7 @@ export function isDequantizableType(type: number): boolean {
 
 /** True if a tensor of this type can be turned into F32 via dequantizeOrWidenGGUF (block-quant or scalar). */
 export function canWidenToF32(type: number): boolean {
-  return isDequantizableType(type)
+  return Object.hasOwn(DEQUANTIZERS, type)
     || type === GGML_TYPE.F32 || type === GGML_TYPE.F16 || type === GGML_TYPE.BF16
     || isNonFloatingGGUFScalar(type);
 }

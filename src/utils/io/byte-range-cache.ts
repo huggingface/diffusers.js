@@ -127,6 +127,19 @@ export function defaultByteRangeCache(dbName: string): ByteRangeCache | null {
   // Skip unreadable blobs until a successful write replaces them.
   const undecodable = new Set<string>();
 
+  // A reopened database may no longer contain the same records.
+  let connection: Promise<IDBDatabase> | undefined;
+  function database() {
+    const current = openIdb(dbName);
+    if (connection !== current) {
+      rangeIndex.clear();
+      lastChunk = null;
+      undecodable.clear();
+      connection = current;
+    }
+    return current;
+  }
+
   async function readRecord<T>(db: IDBDatabase, key: string, begin: number, end: number,
     decode: (value: Blob | ArrayBuffer) => Promise<T>, signal?: AbortSignal): Promise<T | null> {
     const id = `${key}:${begin}:${end}`;
@@ -218,12 +231,12 @@ export function defaultByteRangeCache(dbName: string): ByteRangeCache | null {
     acceptsEphemeralBytes: true,
     async getInto(key, begin, end, destination, signal) {
       if (destination.length !== end - begin) throw new RangeError("Wrong destination length");
-      const db = await openIdb(dbName);
+      const db = await database();
       const parts = covering(await rangesFor(db, key), begin, end);
       return parts !== null && copy(db, key, parts, begin, destination, signal);
     },
     async get(key, begin, end) {
-      const db = await openIdb(dbName);
+      const db = await database();
       const exact = await readExact(db, key, begin, end);
       if (exact) return exact;
       const parts = covering(await rangesFor(db, key), begin, end);
@@ -244,7 +257,7 @@ export function defaultByteRangeCache(dbName: string): ByteRangeCache | null {
       return bytes?.subarray(begin - start, end - start) ?? null;
     },
     async put(key, begin, end, bytes) {
-      const db = await openIdb(dbName);
+      const db = await database();
       const buffer = toArrayBuffer(bytes);
       const id = `${key}:${begin}:${end}`;
       const store = async (value: Blob | ArrayBuffer): Promise<void> => {
@@ -276,24 +289,24 @@ export function defaultByteRangeCache(dbName: string): ByteRangeCache | null {
       storeArrayBuffers = true;
     },
     async getMeta(key) {
-      const db = await openIdb(dbName);
+      const db = await database();
       const result = await idbRequest(db.transaction(META_STORE_NAME, "readonly").objectStore(META_STORE_NAME).get(key));
       return result ?? null;
     },
     async putMeta(key, value) {
-      const db = await openIdb(dbName);
+      const db = await database();
       await idbRequest(db.transaction(META_STORE_NAME, "readwrite").objectStore(META_STORE_NAME).put(value, key));
     },
     async ranges(key) {
-      return rangesFor(await openIdb(dbName), key);
+      return rangesFor(await database(), key);
     },
     async keys() {
-      const db = await openIdb(dbName);
+      const db = await database();
       const keys = await idbRequest(db.transaction(META_STORE_NAME, "readonly").objectStore(META_STORE_NAME).getAllKeys());
       return keys.filter((key): key is string => typeof key === "string");
     },
     async delete(key) {
-      const db = await openIdb(dbName);
+      const db = await database();
       rangeIndex.delete(key);
       if (lastChunk?.key === key) lastChunk = null;
       // Chunk keys are [key, begin, end]; an array upper-bound member ([]) sorts after every number,
@@ -320,19 +333,35 @@ function idbRequest<T>(req: IDBRequest<T>): Promise<T> {
 function openIdb(dbName: string): Promise<IDBDatabase> {
   const cached = _dbPromises.get(dbName);
   if (cached) return cached;
-  const p = new Promise<IDBDatabase>((resolve, reject) => {
+  function forget() {
+    if (_dbPromises.get(dbName) === connection) _dbPromises.delete(dbName);
+  }
+  const connection = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(dbName, 2);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(DB_STORE_NAME)) db.createObjectStore(DB_STORE_NAME);
       if (!db.objectStoreNames.contains(META_STORE_NAME)) db.createObjectStore(META_STORE_NAME);
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = forget;
+      db.onversionchange = () => {
+        forget();
+        db.close();
+      };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
-    req.onblocked = () => reject(new Error("indexedDB open blocked"));
+    req.onblocked = () => {
+      // A blocked request can still succeed after its caller has moved on.
+      req.onsuccess = () => req.result.close();
+      reject(new Error("indexedDB open blocked"));
+    };
   });
-  _dbPromises.set(dbName, p);
-  return p;
+  _dbPromises.set(dbName, connection);
+  connection.catch(forget);
+  return connection;
 }
 
 /**

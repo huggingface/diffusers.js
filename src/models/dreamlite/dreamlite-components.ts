@@ -4,9 +4,9 @@ import { checkDreamLiteUNetConfig, type DreamLiteUNetConfig } from "./dreamlite-
 
 /** Diffusers' `DreamLiteUNetModel`: the denoiser. */
 export class DreamLiteUNetModel extends ComponentBase<DreamLiteUNetConfig, ComponentWeightFiles> {
-  static async from_pretrained(pretrained_model_name_or_path: string, { subfolder = "unet", revision }: FromPretrainedOptions = {}): Promise<DreamLiteUNetModel> {
-    const { config, source } = await readComponentFiles<DreamLiteUNetConfig>("DreamLiteMobilePipeline", "DreamLiteUNetModel",
-      pretrained_model_name_or_path, subfolder, "unet", revision);
+  static async from_pretrained(pretrained_model_name_or_path: string, options: FromPretrainedOptions = {}): Promise<DreamLiteUNetModel> {
+    const { config, source } = await readComponentFiles<DreamLiteUNetConfig>(
+      "DreamLiteUNetModel", pretrained_model_name_or_path, "unet", options, "DreamLiteMobilePipeline");
     checkDreamLiteUNetConfig(config);
     return new DreamLiteUNetModel(config, source);
   }

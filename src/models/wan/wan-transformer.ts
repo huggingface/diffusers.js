@@ -27,6 +27,7 @@ import { kernelGroup, pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { timestepEmbedding } from "../embeddings.ts";
 import { requireWeight } from "../../loaders/component-weights.ts";
+import { rollbackAndRethrow } from "../../utils/cleanup-errors.ts";
 
 const layers = kernelGroup({
   add: "ai.onnx.Add", gelu: "ai.onnx.Gelu",
@@ -168,6 +169,7 @@ export class WanTransformer {
   readonly #height: number;
   readonly #width: number;
   readonly #rope: { cos: KernelGpuTensor; sin: KernelGpuTensor };
+  readonly #owned: KernelGpuTensor[] = [];
   /** A step's graph, or its parts under the first-block cache, compiled on first use. */
   readonly #graphs: Partial<Record<StepPart, KernelGraph>> = {};
   /** Per prompt: its projection `[rows, dim]`. */
@@ -197,9 +199,16 @@ export class WanTransformer {
     this.#width = width / pw;
     const shape = [this.#tokens, config.attention_head_dim / 2];
     const { cos, sin } = wanRopeTables(this.#frames, this.#height, this.#width, config.attention_head_dim);
-    this.#rope = { cos: context.constant({ shape, data: cos }), sin: context.constant({ shape, data: sin }) };
-    this.#cache = threshold === undefined ? undefined : { threshold, head: this.#stream(), residual: this.#stream(), previous: this.#stream(),
-      tail: this.#stream(), prompts: [] };
+    const own = (tensor: KernelGpuTensor) => { this.#owned.push(tensor); return tensor; };
+    try {
+      this.#rope = { cos: own(context.constant({ shape, data: cos })), sin: own(context.constant({ shape, data: sin })) };
+      if (threshold !== undefined) {
+        const stream = () => own(this.#stream());
+        this.#cache = { threshold, head: stream(), residual: stream(), previous: stream(), tail: stream(), prompts: [] };
+      }
+    } catch (error) {
+      rollbackAndRethrow(error, this.#owned, tensor => tensor.destroy());
+    }
   }
 
   get #tokens(): number { return this.#frames * this.#height * this.#width; }
@@ -207,11 +216,21 @@ export class WanTransformer {
   get #stepDtype(): "float32" | "float16" { return this.#weights["proj_out.weight"]?.dtype === "float16" ? "float16" : "float32"; }
   #stream(): KernelGpuTensor { return this.#context.zeros({ dtype: "float32", shape: [this.#tokens, this.#dim] }); }
 
+  #promptCache() {
+    const previous = this.#stream();
+    try {
+      const tail = this.#stream();
+      this.#owned.push(previous, tail);
+      return { previous, tail, size: 0 };
+    } catch (error) {
+      rollbackAndRethrow(error, [previous], tensor => tensor.destroy());
+    }
+  }
+
   dispose(): void {
     for (const graph of Object.values(this.#graphs)) graph?.destroy();
-    const cache = this.#cache;
-    for (const tensor of [this.#rope.cos, this.#rope.sin, ...cache ? [cache.head, cache.residual, cache.previous, cache.tail,
-      ...cache.prompts.flatMap((kept) => kept ? [kept.previous, kept.tail] : [])] : []]) tensor.destroy();
+    for (const tensor of this.#owned) tensor.destroy();
+    this.#owned.length = 0;
   }
 
   /** Compile on this transformer's context. Weight-only passes replay with each run, so the lifetime planner reuses their buffers. */
@@ -311,7 +330,7 @@ export class WanTransformer {
       const sum = async (name: string): Promise<number> => (await head.outputs[name].read() as Float32Array).reduce((total, row) => total + row, 0);
       // Diffusers: absmean(residual - previous) / absmean(previous) > threshold runs the other blocks.
       if (!last || await sum("change") / last.size > cache.threshold) {
-        const kept = cache.prompts[prompt] ??= { previous: this.#stream(), tail: this.#stream(), size: 0 };
+        const kept = cache.prompts[prompt] ??= this.#promptCache();
         copy(cache.residual, kept.previous);
         kept.size = await sum("size");
         graph = await run("tail", { context, modulation });

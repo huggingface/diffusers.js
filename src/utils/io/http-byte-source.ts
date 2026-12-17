@@ -137,52 +137,48 @@ export async function openHttpByteSourceForUrl(
   return openHttpByteSource(href, options, sourceOptions);
 }
 
-// Learn the resource's size + range support: HEAD first (cheapest), falling back to a 1-byte
-// ranged GET when HEAD is rejected — signed-URL hosts (e.g. the Hub's CAS bridge redirect target)
-// sign GET only and 403 every HEAD; a 206's Content-Range carries the total ("bytes 0-0/TOTAL").
+// Some signed URLs reject HEAD. Others allow HEAD but hide Accept-Ranges from the browser.
+// In either case a one-byte GET can establish range support without downloading the file.
 async function probeSizeAndRanges(
   url: string,
   fetchImpl: NonNullable<HttpByteSourceOptions["fetch"]>,
   signal: AbortSignal | undefined,
+  checkRanges = true,
 ): Promise<HttpResourceProbe> {
   let head: Response | null = null;
   try {
     head = await fetchImpl(url, { method: "HEAD", signal });
-  } catch { /* some hosts reset HEAD outright — fall through to the range probe */ }
+  } catch { /* Some hosts reset HEAD outright. */ }
+  signal?.throwIfAborted();
+  let size: number | null = null;
+  let resourceIdentity: string | undefined;
   if (head?.ok) {
     const totalHeader = head.headers.get("content-length");
-    const size = totalHeader === null ? null : Number(totalHeader);
-    if (totalHeader !== null && !Number.isFinite(size)) {
+    size = totalHeader === null ? null : Number(totalHeader);
+    if (size !== null && (!Number.isSafeInteger(size) || size < 0)) {
       throw new Error(`Invalid content-length header: ${totalHeader}`);
     }
-    return {
-      size,
-      acceptsRanges: (head.headers.get("accept-ranges") ?? "").toLowerCase().includes("bytes"),
-      resourceIdentity: responseResourceIdentity(head, url),
-    };
+    resourceIdentity = responseResourceIdentity(head, url);
+    const ranges = head.headers.get("accept-ranges")?.trim().toLowerCase();
+    if (ranges || !checkRanges || size === 0) {
+      const acceptsRanges = ranges?.split(/\s*,\s*/).includes("bytes") ?? false;
+      return { size, acceptsRanges, resourceIdentity };
+    }
   }
   const probe = await fetchImpl(url, { headers: { Range: "bytes=0-0" }, signal });
-  if (probe.status === 206) {
-    await probe.arrayBuffer(); // the single probed byte
-    const total = Number(probe.headers.get("content-range")?.split("/").pop());
-    return {
-      size: Number.isFinite(total) ? total : null,
-      acceptsRanges: true,
-      resourceIdentity: responseResourceIdentity(probe, url),
-    };
+  await cancelResponseBody(probe);
+  signal?.throwIfAborted();
+  if (!probe.ok) {
+    throw new Error(`Range probe for ${url} failed (${probe.status}) after HEAD ${head?.status ?? "failed"}`);
   }
-  if (probe.ok) {
-    // 200: the server ignored Range — no range support; don't consume the full body.
-    await cancelResponseBody(probe);
-    const totalHeader = probe.headers.get("content-length");
-    const size = totalHeader === null ? null : Number(totalHeader);
-    return {
-      size: Number.isFinite(size ?? NaN) ? size : null,
-      acceptsRanges: false,
-      resourceIdentity: responseResourceIdentity(probe, url),
-    };
-  }
-  throw new Error(`HEAD ${url} failed${head ? ` (${head.status} ${head.statusText})` : ""} and the range probe returned ${probe.status}`);
+  const acceptsRanges = probe.status === 206;
+  const length = acceptsRanges ? probe.headers.get("content-range")?.split("/")[1] : probe.headers.get("content-length");
+  const total = Number(length ?? NaN);
+  return {
+    size: Number.isSafeInteger(total) && total >= 0 ? total : size,
+    acceptsRanges,
+    resourceIdentity: responseResourceIdentity(probe, url) ?? resourceIdentity,
+  };
 }
 
 /**
@@ -206,7 +202,7 @@ export async function probeRemoteResource(
   const timeout = AbortSignal.timeout(options.timeoutMs ?? 4000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   try {
-    const { size, resourceIdentity } = await probeSizeAndRanges(url, fetchImpl, signal);
+    const { size, resourceIdentity } = await probeSizeAndRanges(url, fetchImpl, signal, false);
     return { size, resourceIdentity };
   } catch {
     return null;
@@ -241,7 +237,7 @@ export async function openHttpByteSource(
   }
 
   if (requireRangeRequests && !acceptsRanges) {
-    throw new Error(`Range requests are required for ${url}, but the server did not advertise Accept-Ranges: bytes`);
+    throw new Error(`Range requests are required for ${url}, but the server does not support byte ranges`);
   }
 
   const activity = { lastByte: 0, stallTimeoutMs: options.stallTimeoutMs };
@@ -294,8 +290,8 @@ export async function openHttpByteSource(
         throw new DirectByteReadUnavailableError("Direct response-body reads require a streaming response body");
       }
 
-      // If the server ignored Range, retain and report only the requested window.
-      // The discarded prefix still counts as download activity.
+      // A full response can stop after the requested window. A 206 must be
+      // consumed to EOF to detect short and oversized bodies.
       const out = destination ?? new Uint8Array(length);
       const start = partial ? 0 : begin;
       let copied = 0;
@@ -309,7 +305,7 @@ export async function openHttpByteSource(
         out.set(chunk.subarray(from - offset, to - offset), copied);
         copied += to - from;
         progress?.(to - from);
-      });
+      }, partial ? undefined : end);
       if (partial && loaded !== length) throw lengthError(loaded);
       if (destination && copied !== length) {
         throw new Error(`Full response has ${loaded} bytes; range [${begin}, ${end}) is unavailable`);
@@ -366,6 +362,7 @@ async function consumeBody(
   response: Response,
   signal: AbortSignal | undefined,
   consume: (chunk: Uint8Array, offset: number) => void,
+  stopAt = Infinity,
 ): Promise<number> {
   if (!response.body?.getReader) {
     const bytes = new Uint8Array(await response.arrayBuffer());
@@ -378,6 +375,7 @@ async function consumeBody(
   try {
     while (true) {
       signal?.throwIfAborted();
+      if (offset >= stopAt) break;
       const { done, value } = await reader.read();
       signal?.throwIfAborted();
       if (done) return offset;
@@ -390,6 +388,8 @@ async function consumeBody(
   } finally {
     reader.releaseLock?.();
   }
+  await cancelResponseBody(response);
+  return offset;
 }
 
 async function cancelResponseBody(response: Response): Promise<void> {

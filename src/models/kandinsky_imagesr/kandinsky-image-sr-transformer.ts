@@ -105,7 +105,7 @@ export async function prepareKandinskyImageSRTransformer(source: KandinskyImageS
   if ("gguf" in source) {
     const file = await openGguf(source.gguf, reads, gguf => {
       checkEmbeddedConfig(gguf, config);
-      return [...identityGgufMap(gguf, shapes, "Kandinsky ImageSR", { checkWidenable: true }).keys()];
+      return [...identityGgufMap(gguf, shapes, "Kandinsky ImageSR").keys()];
     });
     await file.close();
     return;

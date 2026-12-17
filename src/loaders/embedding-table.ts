@@ -2,6 +2,7 @@ import { dequantizeOrWidenGGUF } from "../utils/gguf/reader.ts";
 import { openGguf, type GgufSelection, type PipelineReads } from "./checkpoints.ts";
 import { bf16BytesToFloat32Into } from "../utils/dtypes/float.ts";
 import { checkedWeightDtype, readComponentWeights, type ComponentWeightFiles } from "./component-weights.ts";
+import { checkGgufEntry } from "./gguf-weights.ts";
 
 /** Tables can exceed a single ArrayBuffer. Retain whole rows in their checkpoint format,
  *  widening only the tokens in each prompt. */
@@ -65,10 +66,8 @@ export async function loadGgufEmbeddings(path: string, vocab: number, dim: numbe
   select: GgufSelection) {
   const source = await openGguf(path, reads, select);
   try {
-    const name = "token_embd.weight", info = source.info(name);
-    if (info.shape.length !== 2 || info.shape[0] !== vocab || info.shape[1] !== dim) {
-      throw new Error(`GGUF ${name}: expected [${vocab},${dim}], got [${info.shape}]`);
-    }
+    const name = "token_embd.weight";
+    const info = checkGgufEntry(source, name, [vocab, dim], "Text encoder", "embedding");
     return await loadEmbeddingRows(vocab, dim, info.byteLength / vocab,
       (begin, end, signal) => source.tensorByteRange(name, begin, end, { signal: signal ?? reads.signal }),
       (row, out, offset) => out.set(dequantizeOrWidenGGUF(info.type, row), offset), !!reads.checkpoints?.cpu);

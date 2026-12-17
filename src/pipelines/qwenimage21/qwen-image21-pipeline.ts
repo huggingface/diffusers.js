@@ -198,7 +198,7 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
      *  reads, or null for the base snapshot's BF16 weights. Not in Diffusers. */
     text_encoder_gguf_file?: string | null;
   } = {}): Promise<QwenImage21Pipeline> {
-    const { root, repoRoot, entry, gguf, textEncoderGguf, index, readSchedulerConfig } = await readPipelineSnapshot(
+    const { root, componentOptions, repoRoot, entry, gguf, textEncoderGguf, index, readSchedulerConfig } = await readPipelineSnapshot(
       resolvePipeline(pretrained_model_name_or_path, "QwenImage21Pipeline", options), { tokenizer: false });
     const sampleSigmas = index.sample_sigmas;
     if (sampleSigmas !== undefined && (!Array.isArray(sampleSigmas) || sampleSigmas.length === 0
@@ -207,17 +207,17 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
     }
     if (gguf && !options.transformer) {
       options = { ...options, transformer: await QwenImage21Transformer2DModel.from_single_file(await repoFile(repoRoot, gguf),
-        { config: root, quantization_config: new GGUFQuantizationConfig() }) };
+        { ...componentOptions, config: root, quantization_config: new GGUFQuantizationConfig() }) };
     }
     const textGgufFile = options.text_encoder ? undefined : await resolveTextEncoderGguf(textEncoderGguf);
-    const textEncoderOptions = textGgufFile ? { gguf_file: textGgufFile } : {};
+    const textEncoderOptions = { ...componentOptions, gguf_file: textGgufFile };
     const componentRoot = async (name: "text_encoder" | "vae" | "processor") =>
       entry?.components?.[name] ? resolveRepo(entry.components[name]) : root;
     const components = await loadComponents({
-      transformer: options.transformer ?? QwenImage21Transformer2DModel.from_pretrained(root),
+      transformer: options.transformer ?? QwenImage21Transformer2DModel.from_pretrained(root, componentOptions),
       text_encoder: options.text_encoder ?? componentRoot("text_encoder").then(path => Qwen3VLForConditionalGeneration.from_pretrained(path, textEncoderOptions)),
-      vae: options.vae ?? componentRoot("vae").then(path => AutoencoderKLQwenImage21.from_pretrained(path)),
-      processor: options.processor ?? componentRoot("processor").then(path => Qwen3VLProcessor.from_pretrained(path)),
+      vae: options.vae ?? componentRoot("vae").then(path => AutoencoderKLQwenImage21.from_pretrained(path, componentOptions)),
+      processor: options.processor ?? componentRoot("processor").then(path => Qwen3VLProcessor.from_pretrained(path, componentOptions)),
       scheduler: options.scheduler ?? readSchedulerConfig().then(FlowMatchEulerDiscreteScheduler.from_config),
     }, options.signal);
     const textConfig = components.text_encoder.config;

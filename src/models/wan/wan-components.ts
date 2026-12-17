@@ -30,13 +30,13 @@ export class WanTransformer3DModel extends ComponentBase<WanTransformerConfig, C
    *  Diffusers, is the precision to compute in whatever the file holds (default `"float32"`;
    *  `"bfloat16"` runs in `"float16"` since WebGPU lacks bfloat16 arithmetic). */
   static async from_pretrained(pretrained_model_name_or_path: string,
-    { subfolder = "transformer", revision, variant, dtype = "float32" }: FromPretrainedOptions & { variant?: string; dtype?: ComputeDtype } = {}): Promise<WanTransformer3DModel> {
-    const { config, root } = await readComponentConfig<WanTransformerConfig>("WanTransformer3DModel", pretrained_model_name_or_path, subfolder, "transformer", {
-      pipeline: "WanPipeline", revision,
+    { variant, dtype = "float32", ...options }: FromPretrainedOptions & { variant?: string; dtype?: ComputeDtype } = {}): Promise<WanTransformer3DModel> {
+    const { config, root, reads } = await readComponentConfig<WanTransformerConfig>("WanTransformer3DModel", pretrained_model_name_or_path, "transformer", {
+      ...options, pipeline: "WanPipeline",
       files: ["transformer/config.json", variant ? `transformer/diffusion_pytorch_model.${variant}.safetensors` : "transformer/"],
     });
     return new WanTransformer3DModel(config,
-      { root, weight_map: variant ? null : await readComponentWeightMap(root, "transformer"), variant },
+      { root, weight_map: variant ? null : await readComponentWeightMap(root, "transformer", reads), variant },
       wanDtype(dtype));
   }
 
@@ -57,18 +57,19 @@ export class WanTransformer3DModel extends ComponentBase<WanTransformerConfig, C
 export class UMT5EncoderModel extends ComponentBase<UMT5Config, { readonly gguf_file: string }> {
   /** Read the config from the snapshot's `text_encoder/` and the weights from `gguf_file`. */
   static async from_pretrained(pretrained_model_name_or_path: string,
-    { subfolder = "text_encoder", revision, gguf_file }: FromPretrainedOptions & { gguf_file?: string } = {}): Promise<UMT5EncoderModel> {
+    { gguf_file, ...options }: FromPretrainedOptions & { gguf_file?: string } = {}): Promise<UMT5EncoderModel> {
     if (gguf_file === undefined) throw new Error("UMT5EncoderModel needs gguf_file: the text encoder's weights load from a GGUF");
-    const { config } = await readComponentConfig<UMT5Config>("UMT5EncoderModel", pretrained_model_name_or_path, subfolder, "text_encoder",
-      { pipeline: "WanPipeline", revision, files: ["text_encoder/config.json"] });
+    const { config } = await readComponentConfig<UMT5Config>("UMT5EncoderModel", pretrained_model_name_or_path, "text_encoder",
+      { ...options, pipeline: "WanPipeline", files: ["text_encoder/config.json"] });
     return new UMT5EncoderModel(config, { gguf_file: await resolveSingleFile(gguf_file) });
   }
 }
 
 /** `AutoencoderKLWan`: the video autoencoder. */
 export class AutoencoderKLWan extends ComponentBase<WanVaeConfig, ComponentWeightFiles> {
-  static async from_pretrained(pretrained_model_name_or_path: string, { subfolder = "vae", revision }: FromPretrainedOptions = {}): Promise<AutoencoderKLWan> {
-    const { config, source } = await readComponentFiles<WanVaeConfig>("WanPipeline", "AutoencoderKLWan", pretrained_model_name_or_path, subfolder, "vae", revision);
+  static async from_pretrained(pretrained_model_name_or_path: string, options: FromPretrainedOptions = {}): Promise<AutoencoderKLWan> {
+    const { config, source } = await readComponentFiles<WanVaeConfig>(
+      "AutoencoderKLWan", pretrained_model_name_or_path, "vae", options, "WanPipeline");
     return new AutoencoderKLWan(config, source);
   }
 }

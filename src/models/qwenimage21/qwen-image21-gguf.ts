@@ -1,6 +1,6 @@
 /** Explicit, local GGUF weight mapping for the Qwen Image 2.1 components. */
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
-import { FLOAT_TYPES } from "../../loaders/gguf-pack.ts";
+import { PACK_LAYOUTS } from "../../loaders/gguf-pack.ts";
 import { QWEN3_VL_TEXT_EMBEDDING } from "../text_encoders/qwen3.ts";
 import { qwen3VLDecoderShapes, type Qwen3VLTextConfig } from "../text_encoders/qwen3_vl.ts";
 import { qwenImage21TransformerWeightShapes } from "./qwen-image21-transformer-config.ts";
@@ -67,12 +67,13 @@ export function validateQwenImage21Gguf(source: GGUFTensorIndex, component: Comp
   }
   const mapped = qwenImage21GgufMap(component, shapes);
   for (const [sourceName, { shape, targets }] of mapped) {
-    const info = checkGgufEntry(source, sourceName, shape, "Qwen", true);
+    const embedding = targets[0].name === QWEN3_VL_TEXT_EMBEDDING;
+    const info = checkGgufEntry(source, sourceName, shape, "Qwen", embedding ? "embedding" : "weight");
     if (targets.length === 2 && (!targets[0].name.endsWith(".img_mlp.gate_layer.weight")
       || !targets[1].name.endsWith(".img_mlp.proj.weight"))) {
       throw new Error(`Qwen GGUF ${sourceName}: gate/up order is invalid`);
     }
-    if (targets.length === 2 && FLOAT_TYPES.has(info.type)) {
+    if (targets.length === 2 && !PACK_LAYOUTS.has(info.type)) {
       throw new Error(`Qwen GGUF ${sourceName}: dense fused gate/up is not supported`);
     }
   }

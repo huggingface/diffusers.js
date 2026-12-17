@@ -8,9 +8,9 @@ import type { QwenImage21VaeConfig } from "./qwen-image21-vae-config.ts";
 /** `QwenImage21Transformer2DModel`: the denoiser. */
 export class QwenImage21Transformer2DModel extends ComponentBase<QwenImage21TransformerConfig, ComponentWeightFiles | { readonly gguf: string }> {
   /** From a Hub repo ID or Diffusers snapshot URL; `subfolder` is fixed to `"transformer"`. */
-  static async from_pretrained(pretrained_model_name_or_path: string, { subfolder = "transformer", revision }: FromPretrainedOptions = {}): Promise<QwenImage21Transformer2DModel> {
+  static async from_pretrained(pretrained_model_name_or_path: string, options: FromPretrainedOptions = {}): Promise<QwenImage21Transformer2DModel> {
     const { config, source } = await readComponentFiles<QwenImage21TransformerConfig>(
-      "QwenImage21Pipeline", "QwenImage21Transformer2DModel", pretrained_model_name_or_path, subfolder, "transformer", revision);
+      "QwenImage21Transformer2DModel", pretrained_model_name_or_path, "transformer", options, "QwenImage21Pipeline");
     return new QwenImage21Transformer2DModel(config, source);
   }
 
@@ -32,9 +32,9 @@ export class QwenImage21Transformer2DModel extends ComponentBase<QwenImage21Tran
 
 /** `AutoencoderKLQwenImage21`: the image autoencoder. */
 export class AutoencoderKLQwenImage21 extends ComponentBase<QwenImage21VaeConfig, ComponentWeightFiles> {
-  static async from_pretrained(pretrained_model_name_or_path: string, { subfolder = "vae", revision }: FromPretrainedOptions = {}): Promise<AutoencoderKLQwenImage21> {
+  static async from_pretrained(pretrained_model_name_or_path: string, options: FromPretrainedOptions = {}): Promise<AutoencoderKLQwenImage21> {
     const { config, source } = await readComponentFiles<QwenImage21VaeConfig>(
-      "QwenImage21Pipeline", "AutoencoderKLQwenImage21", pretrained_model_name_or_path, subfolder, "vae", revision);
+      "AutoencoderKLQwenImage21", pretrained_model_name_or_path, "vae", options, "QwenImage21Pipeline");
     return new AutoencoderKLQwenImage21(config, source);
   }
 }

@@ -1,4 +1,4 @@
-import { pipelineClassOf } from "../loaders/hub.ts";
+import { factoryOptions, pipelineClassOf } from "../loaders/hub.ts";
 import type { ForCheckpoint } from "../loaders/registry.ts";
 import type { PipelineAvailability } from "../pipelines/availability.ts";
 import { MODULAR } from "../pipelines/registry.ts";
@@ -39,8 +39,9 @@ export class ModularPipeline {
   }
 
   static async from_pretrained<Id extends string>(path: Id, options?: ModularPipelineOptionsOf<Id>): Promise<ModularPipelineOf<Id>> {
-    const pipeline = await modularClass(path, options);
-    return pipeline.from_pretrained(path, options as object) as Promise<ModularPipelineOf<Id>>;
+    const load = factoryOptions(options);
+    const pipeline = await modularClass(path, load);
+    return pipeline.from_pretrained(path, load) as Promise<ModularPipelineOf<Id>>;
   }
 
   static [Symbol.hasInstance](value: unknown): boolean {

@@ -9,7 +9,7 @@ import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymb
 import { openPipelineSafe } from "../../loaders/component-weights.ts";
 import { getPipelineIo } from "../../pipelines/pipeline-runtime.ts";
 import { assertSourceDtype, sourceBytesToFloat32 } from "../../utils/dtypes/float.ts";
-import { ComponentBase, readJson, resolvePretrained, resolveSnapshot } from "../../loaders/hub.ts";
+import { ComponentBase, componentReads, readJson, resolvePretrained, resolveSnapshot } from "../../loaders/hub.ts";
 import { kernelGroup, pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import { allowedFile } from "../../loaders/registry.ts";
 import { SessionPool } from "../../utils/session-cache.ts";
@@ -75,12 +75,13 @@ export class AutoencoderTiny extends ComponentBase<AutoencoderTinyConfig, { read
   /** Diffusers' `from_pretrained(path, subfolder=...)`, for the decoder layout this port runs: ReLU,
    *  nearest 2x upsampling, three stages of three blocks and a final block. */
   static async #fromDiffusers(pretrained_model_name_or_path: string, subfolder: string,
-    { weight_name, revision }: { weight_name?: string; revision?: string }): Promise<AutoencoderTiny> {
+    options: { weight_name?: string; revision?: string }): Promise<AutoencoderTiny> {
+    const { weight_name, revision } = options;
     if (weight_name !== undefined) throw new Error("weight_name applies to the 16x tiny autoencoders, not a Diffusers subfolder");
     if (!/^[A-Za-z0-9._-]+$/.test(subfolder)) throw new Error(`Invalid subfolder ${subfolder}`);
     const file = `${subfolder}/diffusion_pytorch_model.safetensors`;
     const root = await resolveSnapshot(pretrained_model_name_or_path, { revision, files: [`${subfolder}/config.json`, file] });
-    const c = await readJson<DiffusersTinyConfig>(root, `${subfolder}/config.json`);
+    const c = await readJson<DiffusersTinyConfig>(root, `${subfolder}/config.json`, componentReads(options));
     if (c._class_name !== "AutoencoderTiny" || c.act_fn !== "relu" || c.upsample_fn !== "nearest" || c.upsampling_scaling_factor !== 2
       || c.num_decoder_blocks.join() !== "3,3,3,1" || c.decoder_block_out_channels.length !== 4) {
       throw new Error(`${subfolder}/config.json is not an AutoencoderTiny this release runs`);

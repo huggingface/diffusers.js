@@ -26,15 +26,16 @@ const HUB_ROOT = new RegExp(`^${HF_BASE.replace(/[.]/g, "\\.")}/([^/]+/[^/]+)/re
 
 /** Use the Hub listing to skip missing optional files. Fall back to a direct read
  *  if the snapshot has no listing or the listing is unavailable. */
-export async function repoHasFile(root: string, path: string, request: (url: string) => Promise<Response> = fetch): Promise<boolean | null> {
+export async function listRepoFiles(root: string, signal?: AbortSignal, request: (url: string, init?: RequestInit) => Promise<Response> = fetch): Promise<ReadonlySet<string> | null> {
   const match = HUB_ROOT.exec(root.replace(/\/+$/, ""));
   if (!match) return null;
   try {
-    const response = await request(`${HF_BASE}/api/models/${match[1]}/revision/${match[2]}`);
+    const response = await request(`${HF_BASE}/api/models/${match[1]}/revision/${match[2]}`, { signal });
     if (!response.ok) return null;
     const { siblings } = await response.json() as { siblings?: readonly { rfilename: string }[] };
-    return siblings ? siblings.some(({ rfilename }) => rfilename === path) : null;
+    return siblings ? new Set(siblings.map(({ rfilename }) => rfilename)) : null;
   } catch {
+    signal?.throwIfAborted();
     return null;
   }
 }

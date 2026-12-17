@@ -6,7 +6,7 @@ import type { LazySafeTensors } from "../utils/safetensors/lazy-reader.ts";
 import { ShardedSafeTensors } from "../utils/safetensors/sharded-reader.ts";
 import { openGguf, type GgufSelection, type PipelineReads } from "./checkpoints.ts";
 import { getPipelineIo } from "../pipelines/pipeline-runtime.ts";
-import { readComponentConfig, readOptionalJson, tokenFetch } from "./hub.ts";
+import { readComponentConfig, readOptionalJson, type FromPretrainedOptions, type SnapshotReads } from "./hub.ts";
 import type { SupportedPipeline } from "./registry.ts";
 import type { StreamedComponent as Component } from "../pipelines/streamed-pipeline.ts";
 import { sameShape } from "../utils/tensor.ts";
@@ -74,9 +74,9 @@ function weightFilename(component: Component, variant?: string): string {
 /** Read a component's shard index once, as it loads; null for a single-file component. In a
  *  browser the Hub's file list says which, so a single file never draws a 404 for the index. */
 export async function readComponentWeightMap(root: string, component: Component,
-  fetch?: ResourceReadOptions["fetch"]): Promise<Readonly<Record<string, string>> | null> {
+  reads?: SnapshotReads): Promise<Readonly<Record<string, string>> | null> {
   const path = `${component}/${weightFilename(component)}.index.json`;
-  const index = await readOptionalJson<{ weight_map?: Record<string, string> }>(root, path, fetch);
+  const index = await readOptionalJson<{ weight_map?: Record<string, string> }>(root, path, reads);
   if (!index?.weight_map) return null;
   for (const filename of Object.values(index.weight_map)) {
     if (!/^[A-Za-z0-9._-]+\.safetensors$/.test(filename)) throw new Error(`Invalid safetensors shard name in ${component} index`);
@@ -85,11 +85,10 @@ export async function readComponentWeightMap(root: string, component: Component,
 }
 
 /** A component's `from_pretrained`: its config and weight files, from a snapshot of a supported checkpoint. */
-export async function readComponentFiles<C>(pipeline: SupportedPipeline, name: string, path: string, subfolder: string, expected: Component,
-  revision?: string, token?: string): Promise<{ config: C; source: ComponentWeightFiles }> {
-  const fetch = tokenFetch(token);
-  const { config, root } = await readComponentConfig<C>(name, path, subfolder, expected, { pipeline, revision, fetch });
-  return { config, source: { root, weight_map: await readComponentWeightMap(root, expected, fetch), fetch } };
+export async function readComponentFiles<C>(name: string, path: string, expected: Component,
+  options: FromPretrainedOptions & { token?: string; files?: readonly string[] }, pipeline?: SupportedPipeline): Promise<{ config: C; source: ComponentWeightFiles }> {
+  const { config, root, reads } = await readComponentConfig<C>(name, path, expected, { ...options, pipeline });
+  return { config, source: { root, weight_map: await readComponentWeightMap(root, expected, reads), fetch: reads.fetch } };
 }
 
 export function openPipelineSafe(root: ResourceRoot, file: string, reads?: PipelineReads, signal = reads?.signal,

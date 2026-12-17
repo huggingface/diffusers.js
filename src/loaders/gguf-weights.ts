@@ -7,7 +7,7 @@ import { rollbackAndRethrow } from "../utils/cleanup-errors.ts";
 import { sameShape } from "../utils/tensor.ts";
 import type { ReadCounter } from "../utils/io/counted-reads.ts";
 import type { PinnedKernelContracts } from "../kernels/revisions.ts";
-import { GgufPackBatch, packKernelGgufWeight, readWeightMap } from "./gguf-pack.ts";
+import { GgufPackBatch, PACK_LAYOUTS, packKernelGgufWeight, readWeightMap } from "./gguf-pack.ts";
 
 export interface GgufQuantWeight<T = KernelGpuTensor> {
   bits: T;
@@ -32,31 +32,32 @@ export function checkGgufEntry(
   name: string,
   shape: readonly number[],
   label: string,
-  checkWidenable = false,
+  usage: "embedding" | "weight" = "weight",
 ) {
   if (!source.has(name)) throw new Error(`${label} GGUF is missing ${name}`);
   const info = source.info(name);
   if (!sameShape(shape, info.shape)) {
     throw new Error(`${label} GGUF ${name}: expected [${shape}], got [${info.shape}]`);
   }
-  if (checkWidenable && !canWidenToF32(info.type)) {
+  // Embedding rows are decoded on the host. A projection can instead use a device pack.
+  const gpuPack = usage === "weight" && PACK_LAYOUTS.get(info.type)?.pack;
+  if (!gpuPack && !canWidenToF32(info.type)) {
     throw new Error(`${label} GGUF ${name}: unsupported GGML type ${info.typeName}`);
   }
   return info;
 }
 
-/** Validate every tensor in `shapes` against `source` and build a 1-to-1 upload map.
- *  Names in `skip` are validated in the file (e.g. an embedding table read row by row) and omitted from the upload map. */
+/** A one-to-one map, including the embedding table read row by row on the host. */
 export function identityGgufMap(
   source: GGUFTensorIndex,
   shapes: Readonly<Record<string, readonly number[]>>,
   label: string,
-  { skip, checkWidenable = false }: { skip?: ReadonlySet<string>; checkWidenable?: boolean } = {},
+  embedding?: string,
 ): GgufWeightMap {
   const mapped: GgufWeightMap = new Map();
   for (const [name, shape] of Object.entries(shapes)) {
-    checkGgufEntry(source, name, shape, label, checkWidenable);
-    if (!skip?.has(name)) mapped.set(name, { shape, targets: [{ name, rowOffset: 0 }] });
+    checkGgufEntry(source, name, shape, label, name === embedding ? "embedding" : "weight");
+    mapped.set(name, { shape, targets: [{ name, rowOffset: 0 }] });
   }
   return mapped;
 }

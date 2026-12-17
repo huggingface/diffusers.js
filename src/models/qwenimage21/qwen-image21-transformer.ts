@@ -15,6 +15,7 @@ import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGrap
 import { fullAttention, offsetCausalAttention, transformerOps, transformerProjections, type TransformerOps } from "./qwen-image21-transformer-kernels.ts";
 import type { PrefixCache } from "../../hooks/prefix_cache.ts";
 import { timestepEmbedding } from "../embeddings.ts";
+import { rollbackAndRethrow } from "../../utils/cleanup-errors.ts";
 import {
   QWEN_IMAGE21_TIMESTEP_DIM, qwenImage21RopeTables, qwenImage21TransformerWeightShapes,
   type QwenImage21RopeBlock, type QwenImage21TransformerConfig,
@@ -76,7 +77,7 @@ export class QwenImage21Transformer {
   readonly #quant: Readonly<Record<string, GgufQuantWeight<KernelGpuTensor>>>;
   readonly #lora: LoraGpuLayers;
   readonly #promptEmbeds: KernelGpuTensor;
-  readonly #uploadedPrompt?: KernelGpuTensor;
+  readonly #owned: KernelGpuTensor[] = [];
   /** The RoPE tables of every row, `[rows, headDim / 2]`, and on the device from each step's first row. */
   readonly #rope: { cos: Float32Array; sin: Float32Array };
   readonly #ropeTables = new Map<number, { cos: KernelGpuTensor; sin: KernelGpuTensor }>();
@@ -95,7 +96,6 @@ export class QwenImage21Transformer {
   readonly #textRows: number;
   /** Condition latents, `[conditionTokens, in_channels]`, when there are condition images. */
   readonly #conditionLatents: KernelGpuTensor | undefined;
-  readonly #uploadedConditionLatents?: KernelGpuTensor;
   /** Per text segment after the first: its additive causal mask `[rows, start + rows]`. */
   readonly #masks = new Map<number, KernelGpuTensor>();
   readonly #latentHeight: number;
@@ -178,36 +178,36 @@ export class QwenImage21Transformer {
       for (const part of parts) { out.set(part, offset); offset += part.length; }
       return out;
     };
-    if (promptEmbeds instanceof Float32Array) {
-      this.#uploadedPrompt = context.constant({ shape: [promptRows, config.context_in_dim], data: promptEmbeds });
-      this.#promptEmbeds = this.#uploadedPrompt;
-    } else {
-      this.#promptEmbeds = promptEmbeds;
-    }
-    if (packed) {
-      this.#conditionLatents = context.fromGpuBuffer(packed.buffer, { dtype: "float32", shape: packed.shape, byteOffset: packed.byteOffset });
-    } else if (conditionRow) {
-      this.#uploadedConditionLatents = context.constant({ shape: [conditionRow, config.in_channels], data: joinRows(latentParts, conditionRow * config.in_channels) });
-      this.#conditionLatents = this.#uploadedConditionLatents;
-    }
-    for (const segment of segments) {
-      if (segment.kind !== "text" || segment.start === 0) continue;
-      this.#masks.set(segment.start, context.constant({ shape: [segment.rows, segment.start + segment.rows],
-        data: qwenImage21OffsetCausalMask(segment.start, segment.rows) }));
-    }
     const blocks: QwenImage21RopeBlock[] = segments.map((segment) =>
       segment.kind === "text" ? { text: segment.rows } : { image: [segment.height, segment.width] });
     this.#rope = qwenImage21RopeTables([...blocks, { image: [latentHeight, latentWidth] }], config.axes_dims_rope);
     const dim = config.num_attention_heads * config.attention_head_dim;
-    this.#ones = context.constant({ shape: [dim], data: new Float32Array(dim).fill(1) });
     // Text always follows the images in Qwen-Image's prompt, so rows after the image prefix remain.
     this.#imagePrefix = imageEnd && imageEnd < prefixLength ? options.imagePrefix : undefined;
     this.#imageRows = this.#imagePrefix ? imageEnd : 0;
-    const allocate = (rows: number) => context.zeros({ dtype: "float32", shape: [rows, dim] });
-    this.#imagePrefix?.reserve(imageEnd, config.num_layers, () => allocate(imageEnd));
-    const cached = () => Array.from({ length: config.num_layers }, () => allocate(prefixLength - this.#imageRows));
-    this.#prefixKeys = cached();
-    this.#prefixValues = cached();
+    const own = (tensor: KernelGpuTensor) => { this.#owned.push(tensor); return tensor; };
+    const upload = (shape: number[], data: Float32Array) => own(context.constant({ shape, data }));
+    try {
+      this.#promptEmbeds = promptEmbeds instanceof Float32Array
+        ? upload([promptRows, config.context_in_dim], promptEmbeds) : promptEmbeds;
+      if (packed) {
+        this.#conditionLatents = context.fromGpuBuffer(packed.buffer, { dtype: "float32", shape: packed.shape, byteOffset: packed.byteOffset });
+      } else if (conditionRow) {
+        this.#conditionLatents = upload([conditionRow, config.in_channels], joinRows(latentParts, conditionRow * config.in_channels));
+      }
+      for (const { kind, start, rows } of segments) {
+        if (kind !== "text" || start === 0) continue;
+        this.#masks.set(start, upload([rows, start + rows], qwenImage21OffsetCausalMask(start, rows)));
+      }
+      this.#ones = upload([dim], new Float32Array(dim).fill(1));
+      const allocate = (rows: number) => context.zeros({ dtype: "float32", shape: [rows, dim] });
+      const cached = () => Array.from({ length: config.num_layers }, () => own(allocate(prefixLength - this.#imageRows)));
+      this.#prefixKeys = cached();
+      this.#prefixValues = cached();
+      this.#imagePrefix?.reserve(imageEnd, config.num_layers, () => allocate(imageEnd));
+    } catch (error) {
+      rollbackAndRethrow(error, this.#owned, tensor => tensor.destroy());
+    }
   }
 
   dispose(): void {
@@ -215,14 +215,11 @@ export class QwenImage21Transformer {
     this.#stepGraph = undefined;
     this.#conditioningGraph?.destroy();
     this.#conditioningGraph = undefined;
-    for (const { modulation, outScale } of this.#conditioning.values()) { modulation.destroy(); outScale.destroy(); }
     this.#conditioning.clear();
-    this.#uploadedPrompt?.destroy();
-    this.#uploadedConditionLatents?.destroy();
-    for (const mask of this.#masks.values()) mask.destroy();
-    for (const { cos, sin } of this.#ropeTables.values()) { cos.destroy(); sin.destroy(); }
-    this.#ones.destroy();
-    for (const tensor of [...this.#prefixKeys, ...this.#prefixValues]) tensor.destroy();
+    this.#ropeTables.clear();
+    this.#masks.clear();
+    for (const tensor of this.#owned) tensor.destroy();
+    this.#owned.length = 0;
   }
 
   /** Compute the timestep conditioning for every scheduled timestep up front and
@@ -258,10 +255,10 @@ export class QwenImage21Transformer {
       const entry = { modulation: snapshot(graph.outputs.modulation), outScale: snapshot(graph.outputs.out_scale) };
       this.#context.device.queue.submit([encoder.finish()]);
       this.#conditioning.set(timestep, entry);
+      this.#owned.push(...allocated);
       return entry;
     } catch (error) {
-      for (const tensor of allocated) tensor.destroy();
-      throw error;
+      rollbackAndRethrow(error, allocated, tensor => tensor.destroy());
     }
   }
 
@@ -359,7 +356,14 @@ export class QwenImage21Transformer {
     let tables = this.#ropeTables.get(first);
     if (!tables) {
       const upload = (table: Float32Array) => this.#context.constant({ shape: [M, pairs], data: table.subarray(first * pairs) });
-      this.#ropeTables.set(first, tables = { cos: upload(this.#rope.cos), sin: upload(this.#rope.sin) });
+      const cos = upload(this.#rope.cos);
+      try {
+        tables = { cos, sin: upload(this.#rope.sin) };
+      } catch (error) {
+        rollbackAndRethrow(error, [cos], tensor => tensor.destroy());
+      }
+      this.#ropeTables.set(first, tables);
+      this.#owned.push(tables.cos, tables.sin);
     }
     const { cos, sin } = tables;
     const sampling = this.#sampling;

@@ -5,9 +5,9 @@ import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymb
 import { Tokenizer } from "@huggingface/tokenizers";
 import type { PrefixCache } from "../../hooks/prefix_cache.ts";
 import {
-  ComponentBase, readComponentConfig, readJson, readOptionalJson, resolveSingleFile, resolveSnapshot, tokenFetch, type FromPretrainedOptions,
+  ComponentBase, componentReads, readJson, readOptionalJson, resolveSingleFile, resolveSnapshot, type FromPretrainedOptions,
 } from "../../loaders/hub.ts";
-import { readComponentFiles, readComponentWeightMap, readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
+import { readComponentFiles, readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import type { ResidentLayerGroups } from "../../loaders/resident-weights.ts";
 import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
@@ -60,9 +60,9 @@ function qwen3VLConfig(config: Qwen3VLConfigJson): Qwen3VLConfig {
 /** Transformers' `Qwen3VLModel` with a bitsandbytes NF4 language model. */
 export class Qwen3VLModel extends ComponentBase<Qwen3VLConfig, ComponentWeightFiles> {
   static async from_pretrained(pretrained_model_name_or_path: string,
-    { subfolder = "text_encoder", revision, token }: FromPretrainedOptions & { token?: string } = {}): Promise<Qwen3VLModel> {
+    options: FromPretrainedOptions & { token?: string } = {}): Promise<Qwen3VLModel> {
     const { config, source } = await readComponentFiles<Qwen3VLConfigJson>(
-      "Ideogram46Pipeline", "Qwen3VLModel", pretrained_model_name_or_path, subfolder, "text_encoder", revision, token);
+      "Qwen3VLModel", pretrained_model_name_or_path, "text_encoder", options, "Ideogram46Pipeline");
     const model = qwen3VLConfig(config);
     const quant = model.quantization_config;
     if (quant?.quant_method !== "bitsandbytes" || quant.bnb_4bit_quant_type !== "nf4" || quant.bnb_4bit_use_double_quant) {
@@ -81,12 +81,12 @@ export class Qwen3VLForConditionalGeneration extends ComponentBase<
    *  weights from a GGUF instead (condition images still need the snapshot's vision tower), and
    *  `token` reads a gated repo. */
   static async from_pretrained(pretrained_model_name_or_path: string,
-    { subfolder = "text_encoder", revision, gguf_file, token }: FromPretrainedOptions & { gguf_file?: string; token?: string } = {}): Promise<Qwen3VLForConditionalGeneration> {
-    const fetch = tokenFetch(token);
-    const { config, root } = await readComponentConfig<Qwen3VLConfigJson>("Qwen3VLForConditionalGeneration", pretrained_model_name_or_path, subfolder, "text_encoder",
-      { revision, files: gguf_file === undefined ? ["text_encoder/config.json", "text_encoder/"] : ["text_encoder/config.json"], fetch });
+    { gguf_file, ...options }: FromPretrainedOptions & { gguf_file?: string; token?: string } = {}): Promise<Qwen3VLForConditionalGeneration> {
+    const { config, source } = await readComponentFiles<Qwen3VLConfigJson>(
+      "Qwen3VLForConditionalGeneration", pretrained_model_name_or_path, "text_encoder",
+      { ...options, files: gguf_file === undefined ? undefined : ["text_encoder/config.json"] });
     return new Qwen3VLForConditionalGeneration(qwen3VLConfig(config), {
-      root, weight_map: await readComponentWeightMap(root, "text_encoder", fetch), fetch,
+      ...source,
       ...(gguf_file === undefined ? {} : { gguf_file: await resolveSingleFile(gguf_file) }),
     });
   }
@@ -105,14 +105,15 @@ export class Qwen3VLProcessor {
 
   /** `subfolder` is `"processor"` in Qwen-Image snapshots and `"text_encoder"` in FLUX.3's; `token` reads a gated repo. */
   static async from_pretrained(pretrained_model_name_or_path: string,
-    { subfolder = "processor", revision, token }: FromPretrainedOptions & { token?: string } = {}): Promise<Qwen3VLProcessor> {
+    options: FromPretrainedOptions & { token?: string } = {}): Promise<Qwen3VLProcessor> {
+    const { subfolder = "processor", revision } = options;
     const root = await resolveSnapshot(pretrained_model_name_or_path, {
       revision, files: [`${subfolder}/tokenizer.json`, `${subfolder}/tokenizer_config.json`],
     });
-    const fetch = tokenFetch(token);
+    const reads = componentReads(options);
     const [tokenizerJson, tokenizerConfig, processor] = await Promise.all([
-      readJson<object>(root, `${subfolder}/tokenizer.json`, undefined, fetch), readJson<object>(root, `${subfolder}/tokenizer_config.json`, undefined, fetch),
-      readOptionalJson<{ image_processor?: Qwen3VLProcessor["image_processor"] }>(root, `${subfolder}/processor_config.json`, fetch),
+      readJson<object>(root, `${subfolder}/tokenizer.json`, reads), readJson<object>(root, `${subfolder}/tokenizer_config.json`, reads),
+      readOptionalJson<{ image_processor?: Qwen3VLProcessor["image_processor"] }>(root, `${subfolder}/processor_config.json`, reads),
     ]);
     return new Qwen3VLProcessor(new Tokenizer(tokenizerJson, tokenizerConfig), processor?.image_processor);
   }

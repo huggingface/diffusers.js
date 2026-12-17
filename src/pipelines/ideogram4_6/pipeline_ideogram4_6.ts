@@ -200,7 +200,7 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
    */
   static async from_pretrained(pretrained_model_name_or_path: string,
     options: StreamedLoadOptions & { token?: string } & Partial<Ideogram46Components> & Partial<Ideogram46PipelineConfig> = {}): Promise<Ideogram46Pipeline> {
-    const { root, index, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(
+    const { root, componentOptions, index, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(
       resolvePipeline(pretrained_model_name_or_path, "Ideogram46Pipeline", options));
     const config = { ...DEFAULT_CONFIG };
     for (const key of Object.keys(config) as (keyof Ideogram46PipelineConfig)[]) {
@@ -209,11 +209,10 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
       config[key] = value;
     }
     if (config.std <= 0) throw new Error("Ideogram46Pipeline std must be positive");
-    const { token } = options;
     const components = await loadComponents({
-      transformer: options.transformer ?? Ideogram46Transformer2DModel.from_pretrained(root, { token }),
-      text_encoder: options.text_encoder ?? Qwen3VLModel.from_pretrained(root, { token }),
-      vae: options.vae ?? AutoencoderKLFlux2.from_pretrained(root, { token }),
+      transformer: options.transformer ?? Ideogram46Transformer2DModel.from_pretrained(root, componentOptions),
+      text_encoder: options.text_encoder ?? Qwen3VLModel.from_pretrained(root, componentOptions),
+      vae: options.vae ?? AutoencoderKLFlux2.from_pretrained(root, componentOptions),
       tokenizer: readTokenizer(),
       scheduler: options.scheduler ?? readSchedulerConfig().then(FlowMatchEulerDiscreteScheduler.from_config),
     }, options.signal);

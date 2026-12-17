@@ -6,7 +6,7 @@ import { createBearerFetch } from "../utils/io/hub-url.ts";
 import { pathExists } from "../utils/io/file-io.ts";
 import { getPipelineIo } from "../pipelines/pipeline-runtime.ts";
 import type { ResourceReadOptions } from "../utils/model-io/resource-root-io.ts";
-import { repoFile, repoHasFile, resolveLocation, resolveRepo } from "./hf-hub-cache.ts";
+import { listRepoFiles, repoFile, resolveLocation, resolveRepo } from "./hf-hub-cache.ts";
 import type { FlowMatchEulerConfig } from "../schedulers/scheduling_flow_match_euler_discrete.ts";
 import type { GGUFQuantizationConfig } from "../quantizers/quantization.ts";
 import { allowedFile, supportedGgufFile, supportedModel, supportedTextEncoderGgufFile } from "./registry.ts";
@@ -29,14 +29,31 @@ export interface FromPretrainedOptions {
   revision?: string;
 }
 
+export interface SnapshotReads extends Pick<ResourceReadOptions, "signal" | "fetch"> {
+  readonly listings?: Map<string, ReturnType<typeof listRepoFiles>>;
+}
+
+// The pipeline shares its reader across components without adding public component options.
+const snapshot = Symbol();
+export function snapshotOptions(signal?: AbortSignal, token?: string): FromPretrainedOptions & { [snapshot]: SnapshotReads } {
+  return { [snapshot]: { signal, fetch: tokenFetch(token), listings: new Map() } };
+}
+
+export function componentReads(options: FromPretrainedOptions & { token?: string; [snapshot]?: SnapshotReads }): SnapshotReads {
+  return options[snapshot] ?? { fetch: tokenFetch(options.token) };
+}
+
 /** Send the access token only to the Hub, including when a download redirects. */
 export function tokenFetch(token: string | undefined): ResourceReadOptions["fetch"] {
   return token ? createBearerFetch(token) : undefined;
 }
 
 /** Read a JSON file from a snapshot. */
-export function readJson<T>(root: string | URL, rel: string, signal?: AbortSignal, fetch?: ResourceReadOptions["fetch"]): Promise<T> {
-  return getPipelineIo().readJsonResource<T>(root, rel, { signal, fetch });
+export async function readJson<T>(root: string | URL, rel: string, { signal, fetch }: SnapshotReads = {}): Promise<T> {
+  signal?.throwIfAborted();
+  const json = await getPipelineIo().readJsonResource<T>(root, rel, { signal, fetch });
+  signal?.throwIfAborted();
+  return json;
 }
 
 /** Missing indexes allow fallback. An unreadable or gated index must stop the load. */
@@ -58,10 +75,24 @@ export async function readModelIndex(
   return index;
 }
 
+// Keep the factory's index reads private to the initial load, even when a
+// modular wrapper saves its options to reload components later.
+const indexes = Symbol();
+interface FactoryOptions {
+  revision?: string;
+  token?: string;
+  signal?: AbortSignal;
+  [indexes]?: Map<string, Record<string, unknown> | null>;
+}
+
+export function factoryOptions(options: FactoryOptions = {}): FactoryOptions {
+  return { ...options, [indexes]: new Map() };
+}
+
 /** Prefer a supported modular index when requested. Wrappers load the standard snapshot. */
 export async function pipelineClassOf(
   path: string,
-  options: { revision?: string; token?: string } & Pick<ResourceReadOptions, "signal" | "fetch">,
+  options: FactoryOptions & Pick<ResourceReadOptions, "fetch">,
   modular?: Partial<Record<SupportedPipeline, unknown>>,
 ): Promise<unknown> {
   const { revision, signal, fetch = tokenFetch(options.token) } = options;
@@ -69,7 +100,11 @@ export async function pipelineClassOf(
   const { root, model } = await resolvePretrained(path, { kind: "pipeline", revision });
   signal?.throwIfAborted();
   if (model) return model.pipeline;
-  const read = async (file: string) => (await readModelIndex(root, file, signal, fetch))?._class_name;
+  const read = async (file: string) => {
+    const index = await readModelIndex(root, file, signal, fetch);
+    options[indexes]?.set(`${root}/${file}`, index);
+    return index?._class_name;
+  };
   const standard = "model_index.json", native = "modular_model_index.json";
   const first = await read(modular ? native : standard);
   if (typeof first === "string" && (!modular || Object.hasOwn(modular, first))) return first;
@@ -81,8 +116,11 @@ export async function pipelineClassOf(
 
 /** A snapshot's `model_index.json` or `modular_model_index.json`, checked to name `pipeline`. */
 async function readCheckedModelIndex(root: string, file: string, pipeline: SupportedPipeline,
-  signal?: AbortSignal, fetch?: ResourceReadOptions["fetch"]): Promise<Record<string, unknown>> {
-  const index = await readModelIndex(root, file, signal, fetch);
+  options: FactoryOptions, fetch?: ResourceReadOptions["fetch"]): Promise<Record<string, unknown>> {
+  options.signal?.throwIfAborted();
+  const cached = options[indexes]?.get(`${root}/${file}`);
+  options[indexes]?.clear();
+  const index = cached === undefined ? await readModelIndex(root, file, options.signal, fetch) : cached;
   if (!index) throw new Error(`${root} is not a Diffusers snapshot (missing ${file})`);
   if (index._class_name !== pipeline) throw new Error(`${root} holds ${String(index._class_name)}, not ${pipeline}`);
   return index;
@@ -91,10 +129,19 @@ async function readCheckedModelIndex(root: string, file: string, pipeline: Suppo
 export { repoFile, resolveRepo };
 
 /** Skip missing optional files. Surface read errors and invalid JSON for listed files. */
-export async function readOptionalJson<T>(root: string, file: string, fetch?: ResourceReadOptions["fetch"]): Promise<T | null> {
-  const present = await repoHasFile(root, file, fetch);
-  if (present === false) return null;
-  return present ? readJson<T>(root, file, undefined, fetch) : getPipelineIo().readJsonResourceOptional<T>(root, file, { fetch });
+export async function readOptionalJson<T>(root: string, file: string, { signal, fetch, listings }: SnapshotReads = {}): Promise<T | null> {
+  signal?.throwIfAborted();
+  let listing = listings?.get(root);
+  if (!listing) {
+    listing = listRepoFiles(root, signal, fetch);
+    listings?.set(root, listing);
+  }
+  const files = await listing;
+  signal?.throwIfAborted();
+  if (files) return files.has(file) ? readJson<T>(root, file, { signal, fetch }) : null;
+  const json = await getPipelineIo().readJsonResourceOptional<T>(root, file, { signal, fetch });
+  signal?.throwIfAborted();
+  return json;
 }
 
 async function isRepoId(value: string): Promise<boolean> {
@@ -132,8 +179,8 @@ export async function resolvePretrained(pretrained_model_name_or_path: string, o
 
 /** A snapshot can accept an external file. A repo's registered files always take precedence. */
 export async function resolvePipeline(path: string, pipeline: SupportedPipeline,
-  options: { revision?: string; gguf_file?: string; text_encoder_gguf_file?: string | null;
-    scheduler?: unknown; transformer?: unknown; signal?: AbortSignal; token?: string },
+  options: FactoryOptions & { gguf_file?: string; text_encoder_gguf_file?: string | null;
+    scheduler?: unknown; transformer?: unknown },
   external?: "gguf_file" | "text_encoder_gguf_file") {
   const resolved = await resolvePretrained(path, { kind: "pipeline", pipeline, revision: options.revision });
   const entry = resolved.model?.kind === "pipeline" ? resolved.model : undefined;
@@ -182,10 +229,12 @@ export async function resolveComponentSnapshot(component: string, path: string, 
 }
 
 /** Read a component's `config.json` from its expected subfolder. */
-export async function readComponentConfig<C>(component: string, path: string, subfolder: string, expected: string,
-  options: { pipeline?: SupportedPipeline; revision?: string; files?: readonly string[]; fetch?: ResourceReadOptions["fetch"] } = {}): Promise<{ config: C; root: string }> {
+export async function readComponentConfig<C>(component: string, path: string, expected: string,
+  options: FromPretrainedOptions & { pipeline?: SupportedPipeline; files?: readonly string[]; token?: string }) {
+  const { subfolder = expected } = options;
   const root = await resolveComponentSnapshot(component, path, subfolder, expected, options);
-  return { config: await readJson<C>(root, `${expected}/config.json`, undefined, options.fetch), root };
+  const reads = componentReads(options);
+  return { config: await readJson<C>(root, `${expected}/config.json`, reads), root, reads };
 }
 
 /** Load the denoiser config from a snapshot and resolve its separate GGUF weights. */
@@ -195,12 +244,12 @@ export async function loadSingleFileGgufConfig<C>(component: string, path: strin
   quantization_config: GGUFQuantizationConfig;
   token?: string;
 }): Promise<{ config: C; source: { readonly gguf: string } }> {
-  const { config, subfolder = "transformer", token } = options;
+  const { config, subfolder = "transformer" } = options;
   const filename = URL_LIKE.test(path) ? new URL(path).pathname : path.split(/[?#]/, 1)[0]!;
   if (!filename.endsWith(".gguf")) throw new Error("from_single_file loads a .gguf file");
   if (subfolder !== "transformer") throw new Error(`${component} reads its config from subfolder "transformer"`);
   const root = await resolveConfigSnapshot(config);
-  return { config: await readJson<C>(root, "transformer/config.json", undefined, tokenFetch(token)), source: { gguf: await resolveSingleFile(path) } };
+  return { config: await readJson<C>(root, "transformer/config.json", componentReads(options)), source: { gguf: await resolveSingleFile(path) } };
 }
 
 /** Load a pipeline's named components in parallel. A supplied instance can replace any loader. */
@@ -219,20 +268,21 @@ export async function readPipelineSnapshot<SchedulerConfig = FlowMatchEulerConfi
   const resolved = await checkpoint;
   const { options } = resolved;
   const root = await componentRoot(resolved);
-  const fetch = tokenFetch(options.token);
-  const index = await readCheckedModelIndex(root, "model_index.json", resolved.pipeline, options.signal, fetch);
+  const componentOptions = snapshotOptions(options.signal, options.token);
+  const reads = componentOptions[snapshot];
+  const index = await readCheckedModelIndex(root, "model_index.json", resolved.pipeline, options, reads.fetch);
   await resolveLocation(root, { files: [
     ...(options.scheduler ? [] : ["scheduler/scheduler_config.json"]),
     ...(tokenizer ? ["tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json"] : []),
   ] });
   return {
-    root, repoRoot: resolved.root, repoId: resolved.repoId, entry: resolved.entry,
+    root, componentOptions, repoRoot: resolved.root, repoId: resolved.repoId, entry: resolved.entry,
     gguf: resolved.gguf, textEncoderGguf: resolved.textEncoderGguf, index,
     readTokenizer: () => Promise.all([
-      readJson<object>(root, "tokenizer/tokenizer.json", options.signal, fetch),
-      readJson<object>(root, "tokenizer/tokenizer_config.json", options.signal, fetch),
+      readJson<object>(root, "tokenizer/tokenizer.json", reads),
+      readJson<object>(root, "tokenizer/tokenizer_config.json", reads),
     ]).then(([json, config]) => new Tokenizer(json, config)),
-    readSchedulerConfig: () => readJson<SchedulerConfig>(root, "scheduler/scheduler_config.json", options.signal, fetch),
+    readSchedulerConfig: () => readJson<SchedulerConfig>(root, "scheduler/scheduler_config.json", reads),
   };
 }
 
@@ -244,7 +294,7 @@ export async function readModularPipelineSnapshot(
   const resolved = await checkpoint;
   const { options } = resolved;
   const root = await componentRoot(resolved, ["modular_model_index.json"]);
-  await readCheckedModelIndex(root, "modular_model_index.json", resolved.pipeline, options.signal, tokenFetch(options.token));
+  await readCheckedModelIndex(root, "modular_model_index.json", resolved.pipeline, options, tokenFetch(options.token));
   let gguf = options.transformer ? undefined : resolved.gguf;
   if (gguf && resolved.entry?.gguf) gguf = await repoFile(resolved.root, gguf);
   options.signal?.throwIfAborted();
