@@ -9,6 +9,11 @@ export interface AutoencoderKLFlux2Config {
   layers_per_block: number;
 }
 
+/** Each VAE block except the last downsamples by two. */
+export function vaeScaleFactor(config: Pick<AutoencoderKLFlux2Config, "block_out_channels">): number {
+  return 2 ** (config.block_out_channels.length - 1);
+}
+
 /** The image autoencoder shared by FLUX.2, FLUX.3 and Ideogram 4.6. */
 export class AutoencoderKLFlux2 extends ComponentBase<AutoencoderKLFlux2Config,
   { readonly root: ResourceRoot; readonly fetch?: ResourceReadOptions["fetch"] }> {

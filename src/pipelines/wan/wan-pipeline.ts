@@ -1,10 +1,10 @@
 /** Wan text-to-video, with the API of Diffusers' `WanPipeline`. */
 import type { Tokenizer } from "@huggingface/tokenizers";
-import { denoise, type DenoisingOptions } from "../callable.ts";
+import { checkDenoisingOptions, denoise, type DenoisingOptions } from "../callable.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../streamed-pipeline.ts";
 import { resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage } from "../../utils/raw-image.ts";
-import { loadComponents, readPipelineSnapshot, resolveLora, resolveTextEncoderGguf } from "../../loaders/hub.ts";
+import { loadComponents, resolvePipeline, readPipelineSnapshot, resolveLora, resolveTextEncoderGguf } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { LoraAdapters } from "../../loaders/lora-adapters.ts";
 import type { ComputeDtype } from "../../quantizers/quantization.ts";
@@ -25,7 +25,7 @@ import {
 } from "../../models/wan/wan-transformer.ts";
 import { WanVaeDecoder, wanVaeDecoderWeightShapes } from "../../models/wan/wan-vae.ts";
 import { loadVaeKernels } from "../../models/autoencoders/vae-layers.ts";
-import { WanTransformer3DModel, UMT5EncoderModel, AutoencoderKLWan } from "../../models/wan/wan-components.ts";
+import { WanTransformer3DModel, UMT5EncoderModel, AutoencoderKLWan, wanDtype } from "../../models/wan/wan-components.ts";
 
 /** The keyword arguments of Diffusers' `WanPipeline.__call__` that this pipeline takes. */
 export interface WanPipelineCallOptions extends DenoisingOptions<WanPipeline> {
@@ -67,6 +67,11 @@ export interface WanPipeline {
 
 export type WanComponents = Pick<WanPipeline, "transformer" | "text_encoder" | "vae" | "scheduler">;
 
+// A snapshot takes the encoder file directly. A repo ID selects from its registered files.
+function resolveWan(path: string, options: { revision?: string; text_encoder_gguf_file?: string }) {
+  return resolvePipeline(path, "WanPipeline", options, "text_encoder_gguf_file");
+}
+
 /**
  * Diffusers' `WanPipeline`:
  *
@@ -107,7 +112,7 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
 
   /** Check checkpoint support and WebGPU availability without fetching weights. */
   static checkAvailability(pretrained_model_name_or_path: string, options: { revision?: string } = {}): Promise<PipelineAvailability> {
-    return checkStreamedPipelineAvailability(pretrained_model_name_or_path, "WanPipeline", options);
+    return checkStreamedPipelineAvailability(resolveWan(pretrained_model_name_or_path, options));
   }
 
   /**
@@ -132,8 +137,9 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
      *  was saved in. Default `"float32"`. */
     dtype?: ComputeDtype;
   } = {}): Promise<WanPipeline> {
+    if (options.dtype) wanDtype(options.dtype, options.transformer);
     const { root, repoId, entry, textEncoderGguf, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot<UniPCMultistepConfig>(
-      pretrained_model_name_or_path, "WanPipeline", options);
+      resolveWan(pretrained_model_name_or_path, options));
     const gguf_file = options.text_encoder ? undefined : repoId ? await resolveTextEncoderGguf(textEncoderGguf) : options.text_encoder_gguf_file;
     const components = await loadComponents({
       transformer: options.transformer ?? (entry?.transformer ? WanTransformer3DModel.from_pretrained(repoId!, { ...entry.transformer, dtype: options.dtype })
@@ -228,20 +234,22 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
     const { prompt, negative_prompt, height = 480, width = 832, num_inference_steps = 50, guidance_scale = 5, latents: inputLatents,
       output_type = "pil", max_sequence_length = 512, attention_kwargs, signal } = options;
     signal?.throwIfAborted();
+    checkDenoisingOptions(options);
     const c = this.transformer.config, vae = this.vae.config;
-    if (!Number.isInteger(height) || !Number.isInteger(width) || height <= 0 || width <= 0 || height % 16 || width % 16) {
-      throw new Error(`\`height\` and \`width\` have to be divisible by 16 but are ${height} and ${width}.`);
+    const spatial = 2 ** vae.temperal_downsample.length;
+    const gridH = spatial * c.patch_size[1], gridW = spatial * c.patch_size[2];
+    if (!Number.isInteger(height) || !Number.isInteger(width) || height <= 0 || width <= 0 || height % gridH || width % gridW) {
+      throw new Error(`height must be a multiple of ${gridH} and width a multiple of ${gridW}, got ${height} and ${width}`);
     }
     if (!Number.isFinite(guidance_scale)) throw new Error("guidance_scale must be finite");
     const loraScale = attention_kwargs?.scale ?? 1;
     if (c.in_channels !== vae.z_dim || c.out_channels !== vae.z_dim || vae.latents_mean.length !== vae.z_dim || vae.latents_std.length !== vae.z_dim) {
       throw new Error("Wan transformer/VAE channel configuration mismatch");
     }
-    // Wan 2.1's VAE: 8x in space; in time one frame, then 4 per latent frame.
-    const temporal = 2 ** vae.temperal_downsample.filter(Boolean).length, spatial = 2 ** vae.temperal_downsample.length;
+    const temporal = 2 ** vae.temperal_downsample.filter(Boolean).length;
     const requested = options.num_frames ?? 81;
     if (!Number.isInteger(requested) || requested <= 0) throw new Error("num_frames must be a positive integer");
-    const latentFrames = Math.floor((requested % temporal === 1 ? requested - 1 : requested) / temporal) + 1;
+    const latentFrames = Math.floor(requested / temporal) + 1;
     const latentH = height / spatial, latentW = width / spatial;
     const count = c.in_channels * latentFrames * latentH * latentW;
     if (inputLatents && inputLatents.length !== count) throw new Error(`latents must hold ${c.in_channels} x ${latentFrames} x ${latentH} x ${latentW} values`);

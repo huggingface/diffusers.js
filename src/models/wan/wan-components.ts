@@ -6,6 +6,13 @@ import type { UMT5Config } from "./umt5-encoder.ts";
 import type { WanTransformerConfig } from "./wan-transformer.ts";
 import type { WanVaeConfig } from "./wan-vae.ts";
 
+/** WebGPU runs bfloat16 as float16. A supplied transformer already chose its precision. */
+export function wanDtype(dtype: ComputeDtype, transformer?: WanTransformer3DModel) {
+  const precision = dtype === "bfloat16" ? "float16" : dtype;
+  if (transformer && transformer.dtype !== precision) throw new Error(`dtype ${dtype} conflicts with the supplied ${transformer.dtype} transformer`);
+  return precision;
+}
+
 /** `WanTransformer3DModel`: the denoiser. */
 export class WanTransformer3DModel extends ComponentBase<WanTransformerConfig, ComponentWeightFiles> {
   /** The precision the denoising steps' linear layers and attention compute in. */
@@ -30,7 +37,7 @@ export class WanTransformer3DModel extends ComponentBase<WanTransformerConfig, C
     });
     return new WanTransformer3DModel(config,
       { root, weight_map: variant ? null : await readComponentWeightMap(root, "transformer"), variant },
-      dtype === "bfloat16" ? "float16" : dtype);
+      wanDtype(dtype));
   }
 
   get is_cache_enabled(): boolean { return this._cache_config !== null; }

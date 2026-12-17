@@ -1,4 +1,4 @@
-/** Correct FP32 denoiser for text-to-image and image-conditioned generation.
+/** FP32 denoiser for text-to-image and image-conditioned generation.
  *
  * The joint sequence is the condition prefix — text rows, with each condition
  * image's latent block in place of its `<|image_pad|>` slots — followed by the
@@ -14,11 +14,13 @@
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraph, type KernelGraphBuilder, type KernelSymbolicTensor as GraphTensor } from "@huggingface/kernels";
 import { fullAttention, offsetCausalAttention, transformerOps, transformerProjections, type TransformerOps } from "./qwen-image21-transformer-kernels.ts";
 import type { PrefixCache } from "../../hooks/prefix_cache.ts";
-import { qwenImage21RopeTables, qwenImage21TimeEmbedding, qwenImage21TransformerWeightShapes } from "./qwen-image21-transformer-config.ts";
-import type { QwenImage21RopeBlock } from "./qwen-image21-transformer-config.ts";
+import { timestepEmbedding } from "../embeddings.ts";
+import {
+  QWEN_IMAGE21_TIMESTEP_DIM, qwenImage21RopeTables, qwenImage21TransformerWeightShapes,
+  type QwenImage21RopeBlock, type QwenImage21TransformerConfig,
+} from "./qwen-image21-transformer-config.ts";
 import type { GgufQuantWeight } from "../../loaders/gguf-weights.ts";
 import type { LoraGpuLayers } from "../../loaders/lora-weights.ts";
-import type { QwenImage21TransformerConfig } from "./qwen-image21-transformer-config.ts";
 
 /** A condition image in the prompt: its latents replace its `<|image_pad|>` rows. */
 interface QwenImage21ImagePlacement {
@@ -29,7 +31,7 @@ interface QwenImage21ImagePlacement {
 }
 
 /** A CFG pair shares its sample and conditional prediction. Only the second graph advances the sample. */
-type SamplingBuffers = { readonly sample: KernelGpuTensor } & (
+export type SamplingBuffers = { readonly sample: KernelGpuTensor } & (
   | { readonly mode: "unguided" }
   | { readonly mode: "conditional"; readonly prediction: KernelGpuTensor }
   | { readonly mode: "guided"; readonly prediction: KernelGpuTensor; readonly scale: Uint32Array }
@@ -237,10 +239,11 @@ export class QwenImage21Transformer {
     const cached = this.#conditioning.get(timestep);
     if (cached) return cached;
     const graph = this.#conditioningGraph ??= await this.#emitConditioning();
-    const timeEmbeds = new Float32Array(512);
-    timeEmbeds.set(qwenImage21TimeEmbedding(timestep));
-    // The condition row is evaluated at t=0, independently of sampled timestep.
-    timeEmbeds.set(qwenImage21TimeEmbedding(0), 256);
+    const dim = QWEN_IMAGE21_TIMESTEP_DIM;
+    const timeEmbeds = new Float32Array(2 * dim);
+    timeEmbeds.set(timestepEmbedding(timestep, dim, "float64"));
+    // At t=0 the condition row has ones for cosine and zeros for sine.
+    timeEmbeds.fill(1, dim, dim + dim / 2);
     await graph.run({ time_embed: timeEmbeds });
     // The next run overwrites these graph outputs. Keep each scheduled pair on the device.
     const encoder = this.#context.device.createCommandEncoder();
@@ -265,7 +268,7 @@ export class QwenImage21Transformer {
   async #emitConditioning() {
     const ops = await transformerOps(this.#weights, this.#quant, !!this.#conditionLatents);
     return compileGraph({ context: this.#context, precomputeConstants: false,
-      inputs: { time_embed: { dtype: "float32", shape: [2, 256] } } }, (g, { time_embed }) => {
+      inputs: { time_embed: { dtype: "float32", shape: [2, QWEN_IMAGE21_TIMESTEP_DIM] } } }, (g, { time_embed }) => {
       const { project } = this.#projections(g, ops);
       const activate = (x: GraphTensor) => g.op(ops.silu, { x }, { attrs: { alpha: 1 } }).y;
       const hidden = activate(project("time_text_embed.timestep_embedder.linear_1", time_embed));
@@ -302,14 +305,7 @@ export class QwenImage21Transformer {
       ]);
       if (joint) {
         graph.destroy();
-        // During true CFG the other branch still needs its joint graph. Keep at most
-        // two step graphs live, including the graph prepared during that joint step.
-        if (this.#sampling?.mode === "conditional") {
-          imageGraph?.destroy();
-          this.#stepGraph = undefined;
-        } else {
-          this.#stepGraph = imageGraph;
-        }
+        this.#stepGraph = imageGraph;
         this.#prefixCached = true;
         if (this.#imagePrefix) this.#imagePrefix.recorded = true;
       }

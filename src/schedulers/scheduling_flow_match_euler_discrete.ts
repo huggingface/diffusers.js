@@ -37,25 +37,29 @@ export function computeEmpiricalMu(imageSeqLen: number, numSteps: number): numbe
   return a * numSteps + b;
 }
 
-// Exponential time shift: σ_shifted = exp(mu) / (exp(mu) + (1/t - 1)^σ).
-// In Flux2 the `sigma` argument is always 1.0 (called as `time_shift(mu, 1.0, sigmas)`).
-export function exponentialTimeShift(mu: number, t: number, sigmaPower?: number): number;
-export function exponentialTimeShift(mu: number, t: Float32Array, sigmaPower?: number): Float32Array;
-export function exponentialTimeShift(
-  mu: number,
-  t: number | Float32Array,
-  sigmaPower = 1.0,
-): number | Float32Array {
-  const e = Math.exp(mu);
-  // Element-wise; t is a Float32Array (or scalar).
-  if (typeof t === "number") {
-    return e / (e + Math.pow(1 / t - 1, sigmaPower));
+/** Image pipelines sample from 1 down to 1 / steps. The scheduler itself ends at 1 / training steps. */
+export function linearSigmas(steps: number, end = 1 / steps): Float32Array {
+  if (!Number.isInteger(steps) || steps <= 0) throw new Error("num_inference_steps must be a positive integer");
+  const delta = steps === 1 ? 0 : (end - 1) / (steps - 1);
+  const sigmas = new Float32Array(steps);
+  for (let i = 0; i < steps; ++i) sigmas[i] = 1 + i * delta;
+  return sigmas;
+}
+
+export function validateImageShift(config: FlowMatchEulerConfig): void {
+  if (!(config.max_image_seq_len > config.base_image_seq_len)) throw new Error("max_image_seq_len must exceed base_image_seq_len");
+  if (config.use_dynamic_shifting && (!Number.isFinite(config.base_shift) || !Number.isFinite(config.max_shift))) {
+    throw new Error("base_shift and max_shift must be finite");
   }
-  const out = new Float32Array(t.length);
-  for (let i = 0; i < t.length; ++i) {
-    out[i] = e / (e + Math.pow(1 / t[i] - 1, sigmaPower));
-  }
-  return out;
+}
+
+/** Diffusers' calculate_shift uses the target image tokens, before any text or reference tokens. */
+export function setImageTimesteps(scheduler: FlowMatchEulerDiscreteScheduler, imageSeqLen: number, steps: number,
+  sigmas?: readonly number[]): void {
+  validateImageShift(scheduler.config);
+  const { base_image_seq_len: baseSeq, max_image_seq_len: maxSeq, base_shift: base, max_shift: max } = scheduler.config;
+  const mu = base + (imageSeqLen - baseSeq) * (max - base) / (maxSeq - baseSeq);
+  scheduler.setTimesteps({ mu, sigmas: sigmas ?? linearSigmas(steps) });
 }
 
 export class FlowMatchEulerDiscreteScheduler {
@@ -86,6 +90,8 @@ export class FlowMatchEulerDiscreteScheduler {
       num_train_timesteps, shift, use_dynamic_shifting, base_image_seq_len, max_image_seq_len, base_shift, max_shift,
       shift_terminal, time_shift_type, invert_sigmas, stochastic_sampling, use_beta_sigmas, use_exponential_sigmas, use_karras_sigmas,
     });
+    if (!Number.isInteger(num_train_timesteps) || num_train_timesteps <= 0) throw new Error("num_train_timesteps must be a positive integer");
+    if (!use_dynamic_shifting && (!Number.isFinite(shift) || shift <= 0)) throw new Error("shift must be positive and finite");
     if (time_shift_type !== "exponential") {
       throw new Error(`Unsupported time_shift_type: ${time_shift_type}`);
     }
@@ -109,11 +115,11 @@ export class FlowMatchEulerDiscreteScheduler {
     return new FlowMatchEulerDiscreteScheduler({ ...config, ...overrides });
   }
 
-  // Mirrors diffusers' `set_timesteps(..., mu=...)` for the subset used by Flux2.
+  // Mirrors Diffusers' `set_timesteps(..., mu=...)`.
   setTimesteps({ numInferenceSteps = null, mu = null, sigmas = null }: SetTimestepsOptions): void {
     const { use_dynamic_shifting, shift, shift_terminal, num_train_timesteps: T } = this.config;
-    if (use_dynamic_shifting && mu === null) {
-      throw new Error("mu is required when use_dynamic_shifting=true");
+    if (use_dynamic_shifting && !Number.isFinite(mu)) {
+      throw new Error("A finite mu is required when use_dynamic_shifting=true");
     }
 
     if (sigmas !== null) {
@@ -122,24 +128,20 @@ export class FlowMatchEulerDiscreteScheduler {
         throw new Error("sigmas length must match numInferenceSteps");
       }
     }
-    if (typeof numInferenceSteps !== "number" || !Number.isInteger(numInferenceSteps) || numInferenceSteps <= 0) {
+    if (numInferenceSteps === null || !Number.isInteger(numInferenceSteps) || numInferenceSteps <= 0) {
       throw new Error("numInferenceSteps must be a positive integer");
     }
 
-    let baseSigmas = sigmas === null
-      ? defaultSigmas(numInferenceSteps, T)
-      : Float32Array.from(sigmas);
-
-    // 2. Dynamic exponential shift.
+    // Work on a private copy so shifting never mutates checkpoint or caller-provided sigmas.
+    const baseSigmas = sigmas === null ? linearSigmas(numInferenceSteps, 1 / T) : Float32Array.from(sigmas);
     if (use_dynamic_shifting) {
-      baseSigmas = exponentialTimeShift(mu!, baseSigmas, 1.0);
-    } else if (shift !== 1.0) {
-      const out = new Float32Array(numInferenceSteps);
+      const e = Math.exp(mu!);
+      for (let i = 0; i < numInferenceSteps; ++i) baseSigmas[i] = e / (e + (1 / baseSigmas[i] - 1));
+    } else if (shift !== 1) {
       for (let i = 0; i < numInferenceSteps; ++i) {
         const s = baseSigmas[i];
-        out[i] = (shift * s) / (1 + (shift - 1) * s);
+        baseSigmas[i] = (shift * s) / (1 + (shift - 1) * s);
       }
-      baseSigmas = out;
     }
 
     // Diffusers stretches the shifted schedule so its last *sampled* sigma
@@ -148,21 +150,17 @@ export class FlowMatchEulerDiscreteScheduler {
     if (shift_terminal !== null && shift_terminal !== 0 && numInferenceSteps > 1) {
       const scale = (1 - baseSigmas[numInferenceSteps - 1]) / (1 - shift_terminal);
       if (!(scale > 0)) throw new Error("shift_terminal cannot stretch this sigma schedule");
-      const stretched = new Float32Array(numInferenceSteps);
-      for (let i = 0; i < numInferenceSteps; ++i) stretched[i] = 1 - (1 - baseSigmas[i]) / scale;
-      baseSigmas = stretched;
+      for (let i = 0; i < numInferenceSteps; ++i) baseSigmas[i] = 1 - (1 - baseSigmas[i]) / scale;
     }
 
-    // 3. timesteps = sigmas · T.
     const timesteps = new Float32Array(numInferenceSteps);
-    for (let i = 0; i < numInferenceSteps; ++i) timesteps[i] = baseSigmas[i] * T;
+    for (let i = 0; i < numInferenceSteps; ++i) {
+      timesteps[i] = baseSigmas[i] * T;
+      if (!Number.isFinite(timesteps[i])) throw new Error(`Non-finite timestep at index ${i}`);
+    }
 
-    // 4. Append terminal 0 (not invert_sigmas).
-    const sigmasWithEnd = new Float32Array(numInferenceSteps + 1);
-    sigmasWithEnd.set(baseSigmas);
-    sigmasWithEnd[numInferenceSteps] = 0;
-
-    this.sigmas = sigmasWithEnd;
+    this.sigmas = new Float32Array(numInferenceSteps + 1);
+    this.sigmas.set(baseSigmas); // The final Euler step ends at sigma zero.
     this.timesteps = timesteps;
     this.numInferenceSteps = numInferenceSteps;
   }
@@ -190,17 +188,4 @@ export class FlowMatchEulerDiscreteScheduler {
     }
     return out;
   }
-}
-
-function defaultSigmas(numInferenceSteps: number, numTrainTimesteps: number): Float32Array {
-  const sigmaMax = 1.0;
-  const sigmaMin = 1.0 / numTrainTimesteps;
-  const sigmas = new Float32Array(numInferenceSteps);
-  if (numInferenceSteps === 1) {
-    sigmas[0] = sigmaMax;
-    return sigmas;
-  }
-  const step = (sigmaMin - sigmaMax) / (numInferenceSteps - 1);
-  for (let i = 0; i < numInferenceSteps; ++i) sigmas[i] = sigmaMax + i * step;
-  return sigmas;
 }

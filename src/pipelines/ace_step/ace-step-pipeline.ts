@@ -1,10 +1,10 @@
 /** ACE-Step text-to-music, with the API of Diffusers' `AceStepPipeline`. */
 import type { Tokenizer } from "@huggingface/tokenizers";
-import { denoise, type DenoisingOptions } from "../callable.ts";
+import { checkDenoisingOptions, denoise, type DenoisingOptions } from "../callable.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../streamed-pipeline.ts";
 import { resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawAudio } from "../../utils/raw-audio.ts";
-import { loadComponents, readPipelineSnapshot } from "../../loaders/hub.ts";
+import { loadComponents, resolvePipeline, readPipelineSnapshot } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { weightsFromShapes } from "../../loaders/component-weights.ts";
@@ -141,7 +141,7 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
 
   /** Check checkpoint support and WebGPU availability without fetching weights. */
   static checkAvailability(pretrained_model_name_or_path: string, options: { revision?: string } = {}): Promise<PipelineAvailability> {
-    return checkStreamedPipelineAvailability(pretrained_model_name_or_path, "AceStepPipeline", options);
+    return checkStreamedPipelineAvailability(resolvePipeline(pretrained_model_name_or_path, "AceStepPipeline", options));
   }
 
   /**
@@ -150,7 +150,8 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
    * `progress_callback` reports loading progress and `signal` can cancel reads.
    */
   static async from_pretrained(pretrained_model_name_or_path: string, options: StreamedLoadOptions & Partial<AceStepComponents> = {}): Promise<AceStepPipeline> {
-    const { root, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(pretrained_model_name_or_path, "AceStepPipeline", options);
+    const { root, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(
+      resolvePipeline(pretrained_model_name_or_path, "AceStepPipeline", options));
     const components = await loadComponents({
       transformer: options.transformer ?? AceStepTransformer1DModel.from_pretrained(root),
       condition_encoder: options.condition_encoder ?? AceStepConditionEncoder.from_pretrained(root),
@@ -183,6 +184,7 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
       output_type = "pt", instruction = TEXT2MUSIC_INSTRUCTION, max_text_length = 256, max_lyric_length = 2048, bpm, keyscale, timesignature,
       task_type = "text2music", timesteps, signal } = options;
     signal?.throwIfAborted();
+    checkDenoisingOptions(options);
     for (const name of ["src_audio", "reference_audio", "audio_codes"]) {
       if ((options as unknown as Record<string, unknown>)[name] != null) throw new Error(`${name} is not supported yet: this release generates from text only`);
     }
@@ -195,7 +197,7 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
     }
     if (bpm !== undefined && !Number.isInteger(bpm)) throw new Error("bpm must be an integer");
     if (timesteps !== undefined && (timesteps.length === 0 || timesteps.some((t) => !Number.isFinite(t)))) throw new Error("timesteps must be a non-empty list of numbers");
-    const given = options.audio_duration ?? 60;
+    const given = options.audio_duration ?? 0;
     if (!Number.isFinite(given)) throw new Error("audio_duration must be a finite number");
     const duration = given > 0 ? given : 60;
     const t = this.transformer.config, latent = t.audio_acoustic_hidden_dim;
@@ -233,7 +235,7 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
     }
     // As in Diffusers, the call sets its schedule on `pipe.scheduler`, where a step callback reads it.
     const schedule = this.scheduler;
-    schedule.setTimesteps({ sigmas: timesteps ? Float32Array.from(timesteps) : timestepSchedule(num_inference_steps, shift) });
+    schedule.setTimesteps({ sigmas: timesteps ?? timestepSchedule(num_inference_steps, shift) });
     const noise = inputLatents ? Float32Array.from(inputLatents) : resolveGenerator(options.generator).randn(count);
 
     this.stage(options, "transformer");

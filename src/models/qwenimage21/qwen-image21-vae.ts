@@ -250,19 +250,15 @@ function qwenImage21VaeBandPlan(c: QwenImage21VaeConfig, latentHeight: number, l
   return { split, windowRows, bands };
 }
 
-/** Feature rows of context each side of a window's core that the up-blocks from
- *  `split` on need: carry an output row range back through their 3x3
- *  convolutions and nearest upsamples. */
+/** Follow the receptive field back from the output to find the extra rows on each side. */
 function qwenImage21VaeWindowHalo(c: QwenImage21VaeConfig, split: number): number {
-  const blocks = c.dim_mult.length, convs = 2 * (c.num_res_blocks + 1);
-  const core0 = 1024, core1 = 2048, scale = 2 ** (blocks - 1 - split);
-  let lo = core0 * scale - 1, hi = core1 * scale + 1; // conv_out
-  for (let block = blocks - 1; block >= split; --block) {
-    if (block < blocks - 1) {
-      lo -= 1; hi += 1; // upsampler convolution
-      lo = Math.floor(lo / 2); hi = Math.floor((hi - 1) / 2) + 1; // nearest upsample
-    }
-    lo -= convs; hi += convs;
+  const last = c.dim_mult.length - 1;
+  const convs = 2 * (c.num_res_blocks + 1);
+  let halo = 1; // conv_out
+  for (let block = last; block >= split; --block) {
+    // Undo the upsampler's 3x3 convolution and then its nearest-neighbor doubling.
+    if (block < last) halo = Math.ceil((halo + 1) / 2);
+    halo += convs;
   }
-  return Math.max(core0 - lo, hi - core1);
+  return halo;
 }

@@ -43,6 +43,17 @@ export interface DenoisingOptions<Pipe> {
   signal?: AbortSignal;
 }
 
+/** Enforce the output count and callback input types for JavaScript callers. */
+export function checkDenoisingOptions({ num_images_per_prompt = 1, num_videos_per_prompt = 1, callback_on_step_end_tensor_inputs: inputs = [] }: {
+  num_images_per_prompt?: number; num_videos_per_prompt?: number; callback_on_step_end_tensor_inputs?: readonly string[];
+}): void {
+  if (num_images_per_prompt !== 1) throw new Error("num_images_per_prompt must be 1");
+  if (num_videos_per_prompt !== 1) throw new Error("num_videos_per_prompt must be 1");
+  if (!Array.isArray(inputs) || inputs.length > 1 || (inputs.length && inputs[0] !== "latents")) {
+    throw new Error('callback_on_step_end_tensor_inputs must be [] or ["latents"]');
+  }
+}
+
 export async function denoise<Pipe>(pipe: Pipe,
   { callback_on_step_end, callback_on_step_end_tensor_inputs = [], progress_callback, signal }: DenoisingOptions<Pipe>,
   schedule: { readonly timesteps: Float32Array | null; stepCpu(modelOutput: Float32Array, stepIndex: number, sample: Float32Array): Float32Array },
@@ -66,19 +77,26 @@ export async function denoise<Pipe>(pipe: Pipe,
 export async function denoiseEuler<Pipe>(pipe: Pipe,
   { callback_on_step_end, callback_on_step_end_tensor_inputs = [], progress_callback, signal }: DenoisingOptions<Pipe>,
   schedule: FlowMatchEulerDiscreteScheduler, sample: Pick<KernelGpuTensor, "size" | "read" | "write">,
-  step: (timestep: number, sigmas: Float32Array, index: number) => Promise<void>): Promise<void> {
+  step: (timestep: number, sigmas: Float32Array, index: number) => Promise<void>,
+  { deferFinalWrite = false } = {}): Promise<Float32Array | undefined> {
   const timesteps = schedule.timesteps!, sigmas = schedule.sigmas!;
   for (const [index, timestep] of timesteps.entries()) {
     signal?.throwIfAborted();
     await step(timestep, sigmas.subarray(index, index + 2), index);
+    let updated: Float32Array | undefined;
     if (callback_on_step_end) {
       const current = callback_on_step_end_tensor_inputs.length ? await sample.read() as Float32Array : undefined;
       const result = await callback_on_step_end(pipe, index, timestep, current ? { latents: current } : {});
       // A callback can edit its input in place or return a replacement.
-      const updated = replacedLatents(result, sample.size) ?? current;
-      if (updated) sample.write(updated);
+      updated = replacedLatents(result, sample.size) ?? current;
+      if (updated && !deferFinalWrite) sample.write(updated);
     }
     progress_callback?.("denoise", index + 1, timesteps.length);
+    // A pipeline can return the last callback buffer directly or apply it at decode time.
+    if (deferFinalWrite && updated) {
+      if (index + 1 === timesteps.length) return updated;
+      sample.write(updated);
+    }
   }
 }
 

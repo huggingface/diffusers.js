@@ -1,5 +1,5 @@
 import { pipelineClassOf } from "../loaders/hub.ts";
-import type { ForCheckpoint } from "../loaders/registry.ts";
+import { SUPPORTED_MODELS, type ForCheckpoint } from "../loaders/registry.ts";
 import type { PipelineAvailability } from "./availability.ts";
 import { PIPELINES } from "./registry.ts";
 
@@ -19,9 +19,12 @@ export type AnyDiffusionPipeline = PipelineClasses[keyof PipelineClasses];
  *  pipeline to tell apart with `instanceof`. */
 export type PipelineOf<Id extends string> = ForCheckpoint<Id, PipelineClasses>;
 
-function pipelineClass(path: string, className: unknown): Pipelines[keyof Pipelines] {
+async function pipelineClass(path: string, options: PipelineOptions[keyof PipelineOptions] = {}) {
+  const className = await pipelineClassOf(path, options);
   if (typeof className === "string" && Object.hasOwn(PIPELINES, className)) return PIPELINES[className as keyof Pipelines];
-  if (String(className).endsWith("ModularPipeline")) throw new Error(`${path} is a modular pipeline: load it with ModularPipeline`);
+  if (Object.values(SUPPORTED_MODELS).some(model => model.kind === "pipeline" && model.pipeline === className)) {
+    throw new Error(`${path} is a modular pipeline: load it with ModularPipeline`);
+  }
   throw new Error(`${path} is a ${String(className)}, which is not supported`);
 }
 
@@ -29,18 +32,16 @@ export class DiffusionPipeline {
   private constructor() {}
 
   /** As in Diffusers, the pipeline the checkpoint's `model_index.json` names. */
-  static async from_pretrained<Id extends string>(pretrained_model_name_or_path: Id, given?: PipelineOptionsOf<Id>): Promise<PipelineOf<Id>> {
-    const options: PipelineOptions[keyof PipelineOptions] = given ?? {};
-    const className = await pipelineClassOf(pretrained_model_name_or_path, options, "standard");
-    const pipeline = pipelineClass(pretrained_model_name_or_path, className);
-    return await (pipeline.from_pretrained as (path: string, options: object) => Promise<unknown>)(pretrained_model_name_or_path, options) as PipelineOf<Id>;
+  static async from_pretrained<Id extends string>(path: Id, options?: PipelineOptionsOf<Id>): Promise<PipelineOf<Id>> {
+    const pipeline = await pipelineClass(path, options);
+    return pipeline.from_pretrained(path, options as object) as Promise<PipelineOf<Id>>;
   }
 
   /** Resolve the pipeline and report whether the device supports the checkpoint. */
-  static async checkAvailability(pretrained_model_name_or_path: string, options: { revision?: string; gguf_file?: string } = {}): Promise<PipelineAvailability> {
+  static async checkAvailability(path: string, options: { revision?: string; gguf_file?: string } = {}): Promise<PipelineAvailability> {
     try {
-      const className = await pipelineClassOf(pretrained_model_name_or_path, options, "standard");
-      return await pipelineClass(pretrained_model_name_or_path, className).checkAvailability(pretrained_model_name_or_path, options);
+      const pipeline = await pipelineClass(path, options);
+      return await pipeline.checkAvailability(path, options);
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : String(error) };
     }

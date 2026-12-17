@@ -2,16 +2,16 @@
 import type { Tokenizer } from "@huggingface/tokenizers";
 import type { KernelGpuTensor } from "@huggingface/kernels";
 import { normalQuantile } from "../../utils/math/torch-rng.ts";
-import { denoiseEuler, type DenoisingOptions } from "../callable.ts";
+import { checkDenoisingOptions, denoiseEuler, type DenoisingOptions } from "../callable.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../streamed-pipeline.ts";
 import { resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage } from "../../utils/raw-image.ts";
-import { loadComponents, readPipelineSnapshot, resolveLora } from "../../loaders/hub.ts";
+import { loadComponents, resolvePipeline, readPipelineSnapshot, resolveLora } from "../../loaders/hub.ts";
 import { LoraAdapters } from "../../loaders/lora-adapters.ts";
 import { readLora, uploadLora, type LoraAdapter } from "../../loaders/lora-weights.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
-import { AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
+import { AutoencoderKLFlux2, vaeScaleFactor } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
 import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
 import { QWEN3_VL_BASE_EMBEDDING } from "../../models/text_encoders/qwen3.ts";
 import { nf4WeightNames } from "../../quantizers/bnb/nf4.ts";
@@ -112,14 +112,11 @@ export function tokenizeIdeogram46Prompt(tokenizer: Tokenizer, prompt: string, m
 
 export function checkInputs(options: Ideogram46PipelineCallOptions, minSide: number, unit: number, channels: number): ImageGrid {
   const { height = DEFAULT_SIZE, width = DEFAULT_SIZE, num_inference_steps = DEFAULT_STEPS, guidance_scale = 1,
-    num_images_per_prompt = 1, output_type = "pil", callback_on_step_end_tensor_inputs: inputs = [] } = options;
+    output_type = "pil" } = options;
   if (typeof options.prompt !== "string") throw new Error("prompt must be a string");
   if (options.reference_images != null) throw new Error("reference_images is not supported yet: this release generates from text only");
-  if (num_images_per_prompt !== 1) throw new Error("num_images_per_prompt must be 1");
+  checkDenoisingOptions(options);
   if (output_type !== "pil" && output_type !== "latent") throw new Error('output_type must be "pil" or "latent"');
-  if (!Array.isArray(inputs) || inputs.length > 1 || (inputs.length && inputs[0] !== "latents")) {
-    throw new Error('callback_on_step_end_tensor_inputs must be [] or ["latents"]');
-  }
   if (guidance_scale !== 1) throw new Error("guidance_scale other than 1 is not supported yet: the released model samples without guidance");
   if (!Number.isInteger(num_inference_steps) || num_inference_steps < 1) throw new Error(`num_inference_steps must be >= 1, got ${num_inference_steps}`);
   if ((options.height === undefined) !== (options.width === undefined)) throw new Error("Pass both height and width, or neither.");
@@ -192,7 +189,7 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
 
   /** Check checkpoint support and WebGPU availability without fetching weights. */
   static checkAvailability(pretrained_model_name_or_path: string, options: { revision?: string } = {}): Promise<PipelineAvailability> {
-    return checkStreamedPipelineAvailability(pretrained_model_name_or_path, "Ideogram46Pipeline", options);
+    return checkStreamedPipelineAvailability(resolvePipeline(pretrained_model_name_or_path, "Ideogram46Pipeline", options));
   }
 
   /**
@@ -203,7 +200,8 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
    */
   static async from_pretrained(pretrained_model_name_or_path: string,
     options: StreamedLoadOptions & { token?: string } & Partial<Ideogram46Components> & Partial<Ideogram46PipelineConfig> = {}): Promise<Ideogram46Pipeline> {
-    const { root, index, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(pretrained_model_name_or_path, "Ideogram46Pipeline", options);
+    const { root, index, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(
+      resolvePipeline(pretrained_model_name_or_path, "Ideogram46Pipeline", options));
     const config = { ...DEFAULT_CONFIG };
     for (const key of Object.keys(config) as (keyof Ideogram46PipelineConfig)[]) {
       const value = options[key] ?? index[key] ?? config[key];
@@ -229,7 +227,7 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
     });
   }
 
-  get vae_scale_factor(): number { return 2 ** (this.vae.config.block_out_channels.length - 1); }
+  get vae_scale_factor(): number { return vaeScaleFactor(this.vae.config); }
 
   /**
    * Diffusers' `load_lora_weights`: `path` is a `.safetensors` file, or a directory or snapshot URL

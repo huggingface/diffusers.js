@@ -1,45 +1,36 @@
 /** Qwen-Image 2.1 text-to-image and image editing, with the API of Diffusers' `QwenImage21Pipeline`. */
-import { compileGraph, type KernelContext, type KernelGpuTensor } from "@huggingface/kernels";
+import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
 import { pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { roundToBf16 } from "../../utils/math/torch-rng.ts";
-import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
+import { FlowMatchEulerDiscreteScheduler, setImageTimesteps, validateImageShift } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { AutoencoderTiny, AutoencoderTinyCoder, tinyDecoderWeights } from "../../models/autoencoders/autoencoder-tiny.ts";
-import { replacedLatents, type DenoisingOptions } from "../callable.ts";
+import { checkDenoisingOptions, denoiseEuler, type DenoisingOptions } from "../callable.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../streamed-pipeline.ts";
 import { packTokens, resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage, type ImageLike } from "../../utils/raw-image.ts";
 import { AutoencoderKLQwenImage21, QwenImage21Transformer2DModel } from "../../models/qwenimage21/qwen-image21-components.ts";
-import { loadComponents, readPipelineSnapshot, repoFile, resolveRepo, resolveLora, resolveTextEncoderGguf } from "../../loaders/hub.ts";
+import { loadComponents, resolvePipeline, readPipelineSnapshot, repoFile, resolveRepo, resolveLora, resolveTextEncoderGguf } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { GGUFQuantizationConfig } from "../../quantizers/quantization.ts";
 import { LoraAdapters } from "../../loaders/lora-adapters.ts";
-import { ResidentLayerGroups } from "../../loaders/resident-weights.ts";
 import { loadGgufEmbeddings } from "../../loaders/embedding-table.ts";
 import {
-  encodeQwen3VLTextStreamed, loadQwen3VLEmbeddings, loadQwen3VLLayers, qwen3VLMropePositions, qwen3VLVisionWeights,
+  encodeQwen3VLTextStreamed, loadQwen3VLEmbeddings, loadQwen3VLLayers, qwen3VLVisionWeights,
   Qwen3VLForConditionalGeneration, Qwen3VLProcessor, Qwen3VLTextEncoder,
-  type Qwen3VLTextConfig, type Qwen3VLTextPrompt,
+  type Qwen3VLTextPrompt,
 } from "../../models/text_encoders/qwen3_vl.ts";
-import { QwenImage21Transformer } from "../../models/qwenimage21/qwen-image21-transformer.ts";
-import { PrefixCache } from "../../hooks/prefix_cache.ts";
+import { QwenImage21Transformer, type SamplingBuffers } from "../../models/qwenimage21/qwen-image21-transformer.ts";
 import { readLora, uploadLora, type LoraAdapter } from "../../loaders/lora-weights.ts";
 import { QWEN_IMAGE21_CONDITIONING_WEIGHTS, qwenImage21TransformerWeightShapes } from "../../models/qwenimage21/qwen-image21-transformer-config.ts";
 import { QwenImage21VaeDecoder } from "../../models/qwenimage21/qwen-image21-vae.ts";
 import { loadVaeKernels, type VaeKernels } from "../../models/autoencoders/vae-layers.ts";
 import { QwenImage21VaeEncoder } from "../../models/qwenimage21/qwen-image21-vae-encoder.ts";
 import { qwenImage21VaeDecoderWeightShapes, qwenImage21VaeEncoderWeightShapes, type QwenImage21VaeConfig } from "../../models/qwenimage21/qwen-image21-vae-config.ts";
-import {
-  qwenImage21ConditionSize, qwenImage21VaePixels, qwenImage21VisionPixels, resizeQwenImage21Rgba,
-  type QwenImage21ImageInput,
-} from "../../models/qwenimage21/qwen-image21-image.ts";
-import { prepareQwenImage21ConditionPixels } from "../../models/qwenimage21/qwen-image21-image-kernels.ts";
-import {
-  loadQwenImage21VisionEncoder, qwenImage21VisionConfig,
-  type QwenImage21VisionConfig, type QwenImage21VisionEncoding,
-} from "../../models/qwenimage21/qwen-image21-vision.ts";
-import { tokenizeQwenImage21Prompt, type QwenImage21TokenizedPrompt } from "./qwen-image21-prompt.ts";
-import { makeQwenImage21Schedule } from "./qwen-image21-scheduler.ts";
+import { qwenImage21ConditionSize } from "../../models/qwenimage21/qwen-image21-image.ts";
+import { loadQwenImage21VisionEncoder, qwenImage21VisionConfig, type QwenImage21VisionConfig } from "../../models/qwenimage21/qwen-image21-vision.ts";
+import { QwenImage21Conditions, type ConditionImage, type ConditionVae, type EncodedPrompt } from "./qwen-image21-conditioning.ts";
+import { tokenizeQwenImage21Prompt } from "./qwen-image21-prompt.ts";
 import { readComponentWeights } from "../../loaders/component-weights.ts";
 import { loadQwenKernelGguf, qwenTextGgufMap, validateQwenImage21Gguf } from "../../models/qwenimage21/qwen-image21-gguf.ts";
 import { destroyGgufWeights, type GgufWeights } from "../../loaders/gguf-weights.ts";
@@ -53,9 +44,8 @@ export interface QwenImage21PipelineCallOptions extends DenoisingOptions<QwenIma
   prompt: string;
   /** Condition image(s) to edit or compose from, referred to as "Picture 1", "Picture 2", ...
    *  in the prompt. A RawImage, ImageData or any 8-bit image with 3 or 4 channels. Not in
-   *  Diffusers: a call with the last call's images (and output_resolution and VAE) reuses their
-   *  encodings and the text encoder's keys and values for them, which no prompt text changes,
-   *  and with the same LoRA state the denoiser's too. */
+   *  Diffusers: repeated edits with the same images, output_resolution and VAE reuse image
+   *  encodings. A resident text encoder can also reuse the leading image tokens' keys and values. */
   image?: ImageLike | readonly ImageLike[];
   negative_prompt?: string;
   true_cfg_scale?: number;
@@ -88,93 +78,32 @@ export interface QwenImage21Pipeline {
   (options: QwenImage21PipelineCallOptions & { output_type?: "pil" }): Promise<QwenImagePipelineOutput>;
 }
 
-/** One image's grid in the shared, token-major condition tensor. */
-type ConditionGrid = { height: number; width: number };
+type Autoencoder = AutoencoderKLQwenImage21 | AutoencoderTiny;
+type Vision = { config: QwenImage21VisionConfig; imageTokenId: number };
 
-/** The picture cache and each active edit hold one reference. Replacing the cache can
- * release its reference while another prompt is still consuming the same GPU features. */
-class QwenImage21Conditions {
-  readonly vision: QwenImage21VisionEncoding<GPUBuffer>[] = [];
-  readonly textPrefix = new PrefixCache();
-  readonly imagePrefix = new PrefixCache();
-  imagePrefixKey = "";
-  #text: { prompts: readonly QwenImage21TokenizedPrompt[]; buffer: GPUBuffer } | undefined;
-  #references = 1;
-  readonly grids: readonly ConditionGrid[];
-  readonly packedLatents: KernelGpuTensor;
+const releaseVae = (vae: VaeKernels) => vae.context.destroy();
+const releaseTiny = (coder: AutoencoderTinyCoder) => coder.dispose();
 
-  constructor(context: KernelContext, grids: readonly ConditionGrid[], channels: number) {
-    this.grids = grids;
-    const rows = grids.reduce((total, { height, width }) => total + height * width, 0);
-    this.packedLatents = context.zeros({ dtype: "float32", shape: [rows, channels] });
-  }
-
-  /** The last edit's completed text outputs, one packed snapshot independent of component offload. */
-  reuseText(device: GPUDevice, prompts: readonly QwenImage21TokenizedPrompt[], outputs: readonly KernelGpuTensor[]): boolean {
-    const saved = this.#text;
-    if (!saved || saved.prompts.length !== prompts.length || !prompts.every(({ inputIds, dropIndex }, i) => {
-      const previous = saved.prompts[i];
-      return previous.dropIndex === dropIndex && previous.inputIds.length === inputIds.length
-        && inputIds.every((id, row) => id === previous.inputIds[row]);
-    })) return false;
-    const encoder = device.createCommandEncoder();
-    let offset = 0;
-    for (const tensor of outputs) {
-      encoder.copyBufferToBuffer(saved.buffer, offset, tensor.buffer, tensor.byteOffset, tensor.byteLength);
-      offset += tensor.byteLength;
-    }
-    device.queue.submit([encoder.finish()]);
-    return true;
-  }
-
-  rememberText(device: GPUDevice, prompts: readonly QwenImage21TokenizedPrompt[], outputs: readonly KernelGpuTensor[]): void {
-    const size = outputs.reduce((total, tensor) => total + tensor.byteLength, 0);
-    if (size > device.limits.maxBufferSize) return;
-    const buffer = device.createBuffer({ size, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
-    try {
-      const encoder = device.createCommandEncoder();
-      let offset = 0;
-      for (const tensor of outputs) {
-        encoder.copyBufferToBuffer(tensor.buffer, tensor.byteOffset, buffer, offset, tensor.byteLength);
-        offset += tensor.byteLength;
-      }
-      device.queue.submit([encoder.finish()]);
-    } catch (error) {
-      buffer.destroy();
-      throw error;
-    }
-    this.#text?.buffer.destroy();
-    this.#text = { prompts, buffer };
-  }
-
-  /** The pipeline cache is the sole owner, so a new edit can replace either prefix. */
-  get idle(): boolean { return this.#references === 1; }
-
-  retain(): this {
-    ++this.#references;
-    return this;
-  }
-
-  release(): void {
-    if (--this.#references) return;
-    for (const image of this.vision) {
-      image.features.destroy();
-      for (const buffer of image.deepstack) buffer.destroy();
-    }
-    this.#text?.buffer.destroy();
-    this.packedLatents.destroy();
-    this.textPrefix.release();
-    this.imagePrefix.release();
-  }
+interface ImageVae extends ConditionVae {
+  model: Autoencoder;
+  preload(): Promise<void>;
+  decode(planar: Float32Array | KernelGpuTensor, height: number, width: number): Promise<Uint8Array>;
+  prepareDecode?(height: number, width: number): Promise<void>;
+  decoder: { done(offload: boolean): void };
 }
 
-/** Qwen-Image's latents are 16x: a tiny autoencoder must be one of the 16x ones. */
-function tinyAt16x<T extends AutoencoderKLQwenImage21 | AutoencoderTiny>(vae: T): T {
-  if (vae instanceof AutoencoderTiny && vae.config.scale_factor_spatial !== 16) throw new Error("vae must be a 16x AutoencoderTiny such as TAEQI2.1");
-  return vae;
+/** Qwen-Image requires a tiny autoencoder with 16× spatial compression. */
+export function isTinyVae(vae: Autoencoder): vae is AutoencoderTiny {
+  if (!(vae instanceof AutoencoderTiny)) return false;
+  if (vae.config.scale_factor_spatial !== 16) throw new Error("vae must be a 16x AutoencoderTiny such as TAEQI2.1");
+  return true;
 }
 
 export type QwenImage21Components = Pick<QwenImage21Pipeline, "transformer" | "text_encoder" | "processor" | "vae" | "scheduler">;
+
+// Only Turbo checkpoints supply a sampling schedule.
+const savedSchedules = new WeakMap<QwenImage21Pipeline, readonly number[]>();
+export function isTurbo(pipe: QwenImage21Pipeline) { return savedSchedules.has(pipe); }
 
 /**
  * Diffusers' `QwenImage21Pipeline`. Load it with `from_pretrained`, then call it:
@@ -188,24 +117,22 @@ export type QwenImage21Components = Pick<QwenImage21Pipeline, "transformer" | "t
 export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCallOptions], Promise<QwenImagePipelineOutput<RawImage[] | Float32Array>>, "text_encoder" | "transformer" | "vae"> {
   readonly transformer: QwenImage21Transformer2DModel;
   readonly text_encoder: Qwen3VLForConditionalGeneration;
-  #vae: AutoencoderKLQwenImage21 | AutoencoderTiny;
+  #vae: ImageVae;
   #decoderOnly?: AutoencoderKLQwenImage21;
   readonly processor: Qwen3VLProcessor;
-  #scheduler: FlowMatchEulerDiscreteScheduler;
+  #scheduler!: FlowMatchEulerDiscreteScheduler;
   /** The text encoder's vision tower, for condition images. */
-  readonly #vision: { config: QwenImage21VisionConfig; imageTokenId: number } | undefined;
-  readonly #sampleSigmas: readonly number[] | undefined;
+  readonly #vision?: Vision;
   readonly #lora = new LoraAdapters<LoraAdapter>();
+  #adapterRevision = 0;
   // The snapshot's denoiser loads as GGUF-shaped weights with no quantized tensors.
   readonly #transformerContext = this.componentContext("transformer");
-  readonly #residentTransformer = this.residentWeights<GgufWeights<KernelGpuTensor>>("transformer", destroyGgufWeights);
-  readonly #textContext = this.componentContext("text_encoder");
-  readonly #residentTextLayers = this.resident("text_encoder", new ResidentLayerGroups<KernelGpuTensor>());
-  readonly #residentTextGguf = this.residentWeights<GgufWeights<KernelGpuTensor>>("text_encoder", destroyGgufWeights);
-  readonly #residentVae = this.residentWeights<VaeKernels>("vae", vae => vae.context.destroy());
-  readonly #residentVaeEncoder = this.residentWeights<VaeKernels>("vae", vae => vae.context.destroy());
+  readonly #residentTransformer = this.residentWeights<GgufWeights>("transformer", destroyGgufWeights);
+  readonly #text;
+  readonly #residentVae = this.residentWeights("vae", releaseVae);
+  readonly #residentVaeEncoder = this.residentWeights("vae", releaseVae);
   // A tiny autoencoder (as the VAE, or previewing steps) with its compiled graphs, by file.
-  readonly #residentTiny = this.residentWeights<AutoencoderTinyCoder>("vae", coder => coder.dispose());
+  readonly #residentTiny = this.residentWeights("vae", releaseTiny);
   #tinyFile = "";
   // With GGUF language weights, only the vision tower comes from safetensors.
   get #visionFiles() {
@@ -215,43 +142,39 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
   readonly #residentVision = this.component("text_encoder", (context, reads) =>
     readComponentWeights({ ...this.#visionFiles, reads }, "text_encoder", source =>
       loadQwenImage21VisionEncoder(context, source, this.#vision!.config)), tower => tower.dispose());
-  /** Repeated edits reuse the last images' VAE latents, GPU vision features and recorded
-   * prefixes. Each active edit keeps its own reference when the cache is replaced. */
-  #pictures: { images: QwenImage21ImageInput[]; resolution: number; vae: AutoencoderKLQwenImage21 | AutoencoderTiny;
-    conditions: QwenImage21Conditions } | undefined;
-  #pictureGeneration = 0;
+  // A call borrows the last edit exclusively. Only the newest call can put it back.
+  #pictures?: QwenImage21Conditions;
+  #generation = 0;
 
-  private constructor(components: QwenImage21Components & {
-    sampleSigmas: readonly number[] | undefined;
-    vision: { config: QwenImage21VisionConfig; imageTokenId: number } | undefined;
-  }, load: StreamedLoadOptions) {
+  private constructor(components: QwenImage21Components, load: StreamedLoadOptions, vision?: Vision) {
     super(load);
-    this.resident("text_encoder", { release: () => this.#pictures?.conditions.textPrefix.release() });
-    this.resident("transformer", { release: () => this.#pictures?.conditions.imagePrefix.release() });
+    this.resident("text_encoder", { release: () => this.#pictures?.textPrefix.release() });
+    this.resident("transformer", { release: () => this.#pictures?.imagePrefix.release() });
     this.processor = components.processor;
     this.transformer = components.transformer;
     this.text_encoder = components.text_encoder;
-    this.#vae = tinyAt16x(components.vae);
-    this.#scheduler = components.scheduler;
-    this.#sampleSigmas = components.sampleSigmas;
-    this.#vision = components.vision;
+    this.scheduler = components.scheduler;
+    this.#vision = vision;
+    this.#text = this.#createTextEncoder();
+    this.#vae = this.#configureVae(components.vae);
   }
 
-  /** The image autoencoder. Not in Diffusers for this pipeline: assign a 16x `AutoencoderTiny` (TAEQI2.1)
-   *  to decode, and encode condition images, with it instead: much faster, slightly less faithful. */
-  get vae(): AutoencoderKLQwenImage21 | AutoencoderTiny { return this.#vae; }
-  set vae(vae: AutoencoderKLQwenImage21 | AutoencoderTiny) {
-    if (tinyAt16x(vae) === this.#vae) return;
+  /** Assign a 16× tiny autoencoder for faster image encoding and decoding. */
+  get vae(): Autoencoder { return this.#vae.model; }
+  set vae(vae: Autoencoder) {
+    if (vae === this.vae) return;
+    const next = this.#configureVae(vae);
+    this.#clearPictures();
     this.forget("vae");
     this.#residentTiny.release();
     this.#residentVae.release();
     this.#residentVaeEncoder.release();
-    this.#vae = vae;
+    this.#vae = next;
   }
 
   /** Check checkpoint support and WebGPU availability without fetching weights. */
   static checkAvailability(pretrained_model_name_or_path: string, options: { revision?: string; gguf_file?: string } = {}): Promise<PipelineAvailability> {
-    return checkStreamedPipelineAvailability(pretrained_model_name_or_path, "QwenImage21Pipeline", options);
+    return checkStreamedPipelineAvailability(resolvePipeline(pretrained_model_name_or_path, "QwenImage21Pipeline", options));
   }
 
   /**
@@ -276,7 +199,12 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
     text_encoder_gguf_file?: string | null;
   } = {}): Promise<QwenImage21Pipeline> {
     const { root, repoRoot, entry, gguf, textEncoderGguf, index, readSchedulerConfig } = await readPipelineSnapshot(
-      pretrained_model_name_or_path, "QwenImage21Pipeline", options, { tokenizer: false });
+      resolvePipeline(pretrained_model_name_or_path, "QwenImage21Pipeline", options), { tokenizer: false });
+    const sampleSigmas = index.sample_sigmas;
+    if (sampleSigmas !== undefined && (!Array.isArray(sampleSigmas) || sampleSigmas.length === 0
+      || !sampleSigmas.every((sigma) => typeof sigma === "number" && sigma > 0 && sigma <= 1))) {
+      throw new Error("model_index.json sample_sigmas must be a non-empty list of sigmas in (0, 1]");
+    }
     if (gguf && !options.transformer) {
       options = { ...options, transformer: await QwenImage21Transformer2DModel.from_single_file(await repoFile(repoRoot, gguf),
         { config: root, quantization_config: new GGUFQuantizationConfig() }) };
@@ -292,16 +220,8 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
       processor: options.processor ?? componentRoot("processor").then(path => Qwen3VLProcessor.from_pretrained(path)),
       scheduler: options.scheduler ?? readSchedulerConfig().then(FlowMatchEulerDiscreteScheduler.from_config),
     }, options.signal);
-    // Distilled checkpoints (Turbo) save the schedule they were trained to sample.
-    const sampleSigmas: unknown = index.sample_sigmas;
-    if (sampleSigmas !== undefined && (!Array.isArray(sampleSigmas) || sampleSigmas.length === 0
-      || !sampleSigmas.every((sigma) => typeof sigma === "number" && sigma > 0 && sigma <= 1))) {
-      throw new Error("model_index.json sample_sigmas must be a non-empty list of sigmas in (0, 1]");
-    }
-    const { scheduler, text_encoder, processor } = components;
-    makeQwenImage21Schedule(scheduler.config, 256, 1);
-    const textConfig = text_encoder.config;
-    const imageProcessor = processor.image_processor;
+    const textConfig = components.text_encoder.config;
+    const imageProcessor = components.processor.image_processor;
     const vision = textConfig.vision_config && imageProcessor && Number.isInteger(textConfig.image_token_id)
       ? { config: qwenImage21VisionConfig(textConfig.vision_config, imageProcessor.image_mean, imageProcessor.image_std),
         imageTokenId: textConfig.image_token_id as number }
@@ -309,70 +229,53 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
     if (vision && imageProcessor && (imageProcessor.patch_size !== vision.config.patchSize || imageProcessor.merge_size !== vision.config.spatialMergeSize)) {
       throw new Error("Qwen-Image processor and vision tower disagree on the patch grid");
     }
-    const pipe = new QwenImage21Pipeline({ ...components, sampleSigmas, vision }, options);
+    const pipe = new QwenImage21Pipeline(components, options, vision);
+    if (sampleSigmas) savedSchedules.set(pipe, sampleSigmas);
     return pipe.attach(() => pipe.#preload());
   }
 
-  // Decoder-only checkpoints support text to image. A partial encoder must still fail.
-  #vaeEncoderShapes(vae: AutoencoderKLQwenImage21, names: readonly string[]) {
-    if (!this.#vision) return;
-    if (names.some(name => name.startsWith("encoder."))) return qwenImage21VaeEncoderWeightShapes(vae.config);
-    this.#decoderOnly = vae;
+  #createTextEncoder() {
+    const { source, config: { text_config: c } } = this.text_encoder;
+    const gguf = source.gguf_file, group = QWEN_IMAGE21_TEXT_LAYERS_PER_GROUP;
+    const destinations = (context: KernelContext, states: KernelGpuTensor[]) =>
+      ({ outputs: states.map(t => context.fromGpuBuffer(t.buffer, t)) });
+    if (gguf) {
+      const encoder = this.textEncoder(async reads => {
+        const rows = await loadGgufEmbeddings(gguf, c.vocab_size, c.hidden_size, reads, source => [...qwenTextGgufMap(source, c).keys()]);
+        // GGUF replaces the language layers only. Prepare the vision tower from the snapshot.
+        if (this.cpuPlacement && this.#vision) await readComponentWeights({ ...this.#visionFiles, reads }, "text_encoder", async () => {});
+        return rows;
+      }, (context, reads) => loadQwenKernelGguf(context, gguf, "text_encoder", c, reads), destroyGgufWeights);
+      return {
+        preload: encoder.preload,
+        encode: (prompts: Qwen3VLTextPrompt[], states: KernelGpuTensor[]) => encoder.run(({ dense, quant }, context) =>
+          new Qwen3VLTextEncoder(context, c, dense, quant).encodeResident(prompts, group, destinations(context, states))),
+      };
+    }
+    const encoder = this.streamedTextEncoder();
+    return {
+      preload: () => encoder.preload(
+        reads => loadQwen3VLEmbeddings({ ...source, reads }, c, { vision: !!this.#vision }),
+        (context, layers, reads) => loadQwen3VLLayers(context, { ...source, reads }, c, layers, group)),
+      encode: (prompts: Qwen3VLTextPrompt[], states: KernelGpuTensor[]) => encoder.run((context, layers, reads) =>
+        encodeQwen3VLTextStreamed(context, { ...source, reads }, c, prompts, group, destinations(context, states), layers)),
+    };
   }
 
   async #preload(): Promise<void> {
-    const loadText = async (reads: ReadCounter) => {
-      const files = { ...this.text_encoder.source, reads }, c = this.#textConfig;
-      const gguf = files.gguf_file;
-      this.embeddings = gguf
-        ? await loadGgufEmbeddings(gguf, c.vocab_size, c.hidden_size, reads, source => [...qwenTextGgufMap(source, c).keys()])
-        : await loadQwen3VLEmbeddings(files, c, { vision: !!this.#vision });
-      if (this.cpuPlacement) {
-        // GGUF replaces only the language layers. Prepare the vision tower from the snapshot.
-        if (gguf && this.#vision) await readComponentWeights({ ...this.#visionFiles, reads }, "text_encoder", async () => {});
-        return;
-      }
-      const context = await this.#textContext.use();
-      if (gguf) await this.#residentTextGguf.use(() => loadQwenKernelGguf(context, gguf, "text_encoder", c, reads));
-      else await loadQwen3VLLayers(context, files, c, this.#residentTextLayers, QWEN_IMAGE21_TEXT_LAYERS_PER_GROUP);
-    };
-    const vae = this.#vae;
+    await this.#text.preload();
+    if (this.#vision) await this.#residentVision.preload(this.#visionFiles);
     if (this.cpuPlacement) {
-      await this.prepare("text_encoder", loadText);
       const { source, config } = this.transformer;
       const shapes = qwenImage21TransformerWeightShapes(config);
       await this.prepare("transformer", "gguf" in source
         ? { ...source, selectGguf: gguf => [...validateQwenImage21Gguf(gguf, "transformer", shapes).keys()] }
         : { ...source, select: () => Object.keys(shapes) });
-      if (vae instanceof AutoencoderTiny) {
-        await this.prepare("vae", { ...vae.source, select: this.#vision ? undefined : tinyDecoderWeights });
-      } else {
-        await this.prepare("vae", {
-          ...vae.source,
-          select: names => [
-            ...Object.keys(qwenImage21VaeDecoderWeightShapes(vae.config)),
-            ...Object.keys(this.#vaeEncoderShapes(vae, names) ?? {}),
-          ],
-        });
-      }
-      return;
+    } else {
+      const context = await this.#transformerContext.use();
+      await this.#residentTransformer.use(() => this.#loadTransformer(context));
     }
-    await this.stream("text_encoder", loadText);
-    if (this.#vision) await this.#residentVision.preload(this.#visionFiles);
-    const context = await this.#transformerContext.use();
-    await this.#residentTransformer.use(() => this.#loadTransformer(context));
-    if (vae instanceof AutoencoderTiny) await this.#useTiny(vae);
-    else {
-      await this.stream("vae", reads =>
-        readComponentWeights({ ...vae.source, reads }, "vae", async source => {
-          const encoder = this.#vaeEncoderShapes(vae, source.names());
-          if (encoder) {
-            await this.#residentVaeEncoder.use(async () => loadVaeKernels(await this.newContext(), source, encoder));
-          }
-          await this.#residentVae.use(async () =>
-            loadVaeKernels(await this.newContext(), source, qwenImage21VaeDecoderWeightShapes(vae.config)));
-        }));
-    }
+    await this.#vae.preload();
   }
 
   /** Assign `FlowMatchEulerDiscreteScheduler.from_config(pipe.scheduler.config, {...})` to
@@ -380,19 +283,17 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
    *  to sample explicit `sigmas` exactly as given. */
   get scheduler(): FlowMatchEulerDiscreteScheduler { return this.#scheduler; }
   set scheduler(scheduler: FlowMatchEulerDiscreteScheduler) {
-    makeQwenImage21Schedule(scheduler.config, 256, 1);
+    validateImageShift(scheduler.config);
     this.#scheduler = scheduler;
   }
 
-  get #textConfig(): Qwen3VLTextConfig { return this.text_encoder.config.text_config; }
-
   /** The denoiser's dense and quantized weights, from the snapshot or its GGUF. */
-  #loadTransformer(context: KernelContext): Promise<GgufWeights<KernelGpuTensor>> {
+  #loadTransformer(context: KernelContext): Promise<GgufWeights> {
     const c = this.transformer.config, source = this.transformer.source;
     return this.stream("transformer", async (reads) => "gguf" in source
       ? loadQwenKernelGguf(context, source.gguf, "transformer", c, reads)
       : { dense: await readComponentWeights({ ...source, reads }, "transformer",
-        (weights) => uploadWeights(context, weights, qwenImage21TransformerWeightShapes(c))), quant: {} });
+        weights => uploadWeights(context, weights, qwenImage21TransformerWeightShapes(c))), quant: {} }, destroyGgufWeights);
   }
 
   /**
@@ -407,8 +308,8 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
       const location = await resolveLora(path, "QwenImage21Pipeline", options);
       return this.stream("lora", (reads) => readLora(location, qwenImage21TransformerWeightShapes(this.transformer.config), reads));
     });
-    // The name may be one deleted before, so the image prefix it adapted no longer applies.
-    this.#pictures?.conditions.imagePrefix.release();
+    // A reloaded adapter can reuse the old name even while an edit is running.
+    ++this.#adapterRevision;
   }
 
   /** Diffusers' `set_adapters`: activate these adapters, each at its weight (default 1). */
@@ -432,9 +333,61 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
   disable_lora(): void { this.#lora.enabled = false; }
   enable_lora(): void { this.#lora.enabled = true; }
 
+  #configureVae(model: Autoencoder): ImageVae {
+    if (isTinyVae(model)) {
+      const use = () => this.#useTiny(model);
+      return {
+        model, unitRange: true, decoder: this.#residentTiny,
+        preload: async () => {
+          if (this.cpuPlacement) await this.prepare("vae", { ...model.source, select: this.#vision ? undefined : tinyDecoderWeights });
+          else await use();
+        },
+        encode: async run => {
+          try { await run(await use()); } finally { this.#residentTiny.done(); }
+        },
+        prepareDecode: async (h, w) => (await use()).prepareDecode(h, w, "decodeRgba8"),
+        decode: async (pixels, h, w) => (await use()).decodeRgba8(pixels, h, w),
+      };
+    }
+
+    const { config, source } = model;
+    const decoderShapes = () => qwenImage21VaeDecoderWeightShapes(config);
+    const encoderShapes = () => qwenImage21VaeEncoderWeightShapes(config);
+    // A decoder-only snapshot can still generate images. A partial encoder must fail validation.
+    const hasEncoder = (names: readonly string[]) => {
+      if (!this.#vision) return false;
+      if (names.some(name => name.startsWith("encoder."))) return true;
+      this.#decoderOnly = model;
+      return false;
+    };
+    const load = (shapes: ReturnType<typeof decoderShapes>) => this.stream("vae", reads =>
+      readComponentWeights({ ...source, reads }, "vae", async weights => loadVaeKernels(await this.newContext(), weights, shapes)), releaseVae);
+    return {
+      model, unitRange: false, decoder: this.#residentVae,
+      preload: () => this.cpuPlacement
+        ? this.prepare("vae", { ...source, select: names => Object.keys({ ...decoderShapes(), ...(hasEncoder(names) ? encoderShapes() : {}) }) })
+        : this.stream("vae", reads => readComponentWeights({ ...source, reads }, "vae", async weights => {
+          if (hasEncoder(weights.names())) {
+            await this.#residentVaeEncoder.use(async () => loadVaeKernels(await this.newContext(), weights, encoderShapes()));
+          }
+          await this.#residentVae.use(async () => loadVaeKernels(await this.newContext(), weights, decoderShapes()));
+        })),
+      encode: async run => {
+        try {
+          const kernels = await this.#residentVaeEncoder.use(() => load(encoderShapes()));
+          await run(new QwenImage21VaeEncoder(kernels, config));
+        } finally { this.#residentVaeEncoder.done(); }
+      },
+      decode: async (pixels, h, w) => {
+        const kernels = await this.#residentVae.use(() => load(decoderShapes()));
+        return new QwenImage21VaeDecoder(kernels, config, h, w).decodeRgba8(pixels);
+      },
+    };
+  }
+
   /** A preview can use the same file as the full VAE while loading only its decoder. */
   #useTiny(vae: AutoencoderTiny): Promise<AutoencoderTinyCoder> {
-    const decodeOnly = vae !== this.#vae || !this.#vision;
+    const decodeOnly = vae !== this.vae || !this.#vision;
     const file = `${decodeOnly ? "decoder" : "full"}:${vae.source.root}/${vae.source.file}`;
     if (file !== this.#tinyFile) {
       this.#residentTiny.release();
@@ -443,138 +396,54 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
     return this.#residentTiny.use(async () => {
       // A preview VAE explicitly supplied to decode_latents is outside the pipeline checkpoint.
       const load = async (reads?: ReadCounter) => AutoencoderTinyCoder.load(await this.newContext(), vae, reads, decodeOnly);
-      return vae === this.#vae ? this.stream("vae", load) : load();
+      return vae === this.vae ? this.stream("vae", load, releaseTiny) : load();
     });
   }
 
-  /** Load F32 or BF16 encoder or decoder weights. For BF16 checkpoints the loader widens
-   *  biases and normalization vectors once. The graph widens packed convolution filters on use. */
-  #loadVae(vae: AutoencoderKLQwenImage21, part: "encoder" | "decoder"): Promise<VaeKernels> {
-    const shapes = part === "encoder" ? qwenImage21VaeEncoderWeightShapes(vae.config) : qwenImage21VaeDecoderWeightShapes(vae.config);
-    return this.stream("vae", reads => readComponentWeights({ ...vae.source, reads }, "vae",
-      async source => loadVaeKernels(await this.newContext(), source, shapes)));
-  }
-
-  /** Resize each condition image for both encoders and reuse the cached encodings when the
-   *  images, resolution, and VAE match. */
-  async #encodeConditions(images: readonly QwenImage21ImageInput[], resolution: number,
-    onProgress: QwenImage21PipelineCallOptions["progress_callback"]): Promise<QwenImage21Conditions> {
-    const kept = this.#pictures;
-    if (kept?.conditions.idle && kept.resolution === resolution && kept.vae === this.#vae && kept.images.length === images.length
-      && images.every((image, i) => sameImage(image, kept.images[i]))) return kept.conditions.retain();
-    this.#forgetPictures();
-    const generation = this.#pictureGeneration;
-    const autoencoder = this.#vae, vae = autoencoder.config, vision = this.#vision!;
-    // The caller can edit RGBA data during a progress callback. Key the cache by the pixels we encode.
-    const sourceImages = images.map(({ width, height, rgba }) => ({ width, height, rgba: rgba.slice() }));
-    const sizes = sourceImages.map((image) => {
-      const size = qwenImage21ConditionSize(resolution * resolution, image.width / image.height);
-      if (size.width < vae.scale_factor_spatial * 2 || size.height < vae.scale_factor_spatial * 2) {
-        throw new Error(`Condition image ${image.width}x${image.height} is too elongated for output_resolution ${resolution}`);
-      }
-      return size;
-    });
-    onProgress?.("vae_encoder");
-    const grids = sizes.map(({ height, width }) => ({ height: height / vae.scale_factor_spatial, width: width / vae.scale_factor_spatial }));
-    const conditions = new QwenImage21Conditions(this.context, grids, vae.z_dim);
-    const visionInputs: (QwenImage21ImageInput | KernelGpuTensor)[] = [];
-    try {
-      const resident = autoencoder instanceof AutoencoderTiny ? this.#residentTiny : this.#residentVaeEncoder;
-      try {
-        const encoder = autoencoder instanceof AutoencoderTiny ? await this.#useTiny(autoencoder)
-          : new QwenImage21VaeEncoder(await this.#residentVaeEncoder.use(() => this.#loadVae(autoencoder, "encoder")), autoencoder.config);
-        let elementOffset = 0;
-        for (const [i, image] of sourceImages.entries()) {
-          const { width, height } = sizes[i];
-          const tokens = grids[i].height * grids[i].width;
-          const destination = conditions.packedLatents.view({ elementOffset, shape: [tokens, vae.z_dim] });
-          const gpu = await prepareQwenImage21ConditionPixels(this.context, image, width, height, vision.config, autoencoder instanceof AutoencoderTiny);
-          if (gpu) {
-            visionInputs.push(gpu.vision);
-            try {
-              await encodeConditionLatents(this.context, encoder, gpu.vae, width, height, vae, destination);
-            } finally {
-              gpu.vae.destroy();
-            }
-          } else {
-            const resized = resizeQwenImage21Rgba(image, width, height);
-            visionInputs.push(resized);
-            await encodeConditionLatents(this.context, encoder, qwenImage21VaePixels(resized), width, height, vae, destination);
-          }
-          elementOffset += destination.size;
-        }
-      } finally {
-        resident.done();
-      }
-      onProgress?.("vision_encoder");
-      await this.#residentVision.run(async tower => {
-        for (const [i, input] of visionInputs.entries()) {
-          const pixels = "rgba" in input ? qwenImage21VisionPixels(input, vision.config.imageMean, vision.config.imageStd) : input;
-          conditions.vision.push(await tower.encodeToGpu(pixels, sizes[i].width, sizes[i].height));
-        }
-      });
-      if (generation === this.#pictureGeneration && autoencoder === this.#vae) {
-        this.#pictures = { images: sourceImages, resolution, vae: autoencoder, conditions: conditions.retain() };
-      }
-      return conditions;
-    } catch (error) {
-      conditions.release();
-      throw error;
-    } finally {
-      for (const input of visionInputs) if (!("rgba" in input)) input.destroy();
-    }
-  }
-
-  #forgetPictures(): void {
-    ++this.#pictureGeneration;
-    this.#pictures?.conditions.release();
+  #clearPictures() {
+    ++this.#generation;
+    this.#pictures?.release();
     this.#pictures = undefined;
   }
 
   override dispose(): Promise<void> {
-    this.#forgetPictures();
+    this.#clearPictures();
     return super.dispose();
   }
 
-  async _call(options: QwenImage21PipelineCallOptions): Promise<QwenImagePipelineOutput<RawImage[] | Float32Array>> {
-    const { prompt, negative_prompt, true_cfg_scale = 1, output_resolution = 1024, num_inference_steps = 40, sigmas,
-      latents: inputLatents, output_type = "pil", progress_callback: on_progress,
-      attention_kwargs, callback_on_step_end, callback_on_step_end_tensor_inputs = [], signal } = options;
-    signal?.throwIfAborted();
-    const autoencoder = this.#vae, c = this.transformer.config, vae = autoencoder.config;
+  #prepareInputs(options: QwenImage21PipelineCallOptions) {
+    const { image = [], true_cfg_scale = 1, output_resolution = 1024, num_inference_steps = 40, sigmas, latents: inputLatents } = options;
+    options.signal?.throwIfAborted();
+    checkDenoisingOptions(options);
+    const c = this.transformer.config, vae = this.vae.config;
     const divisor = vae.scale_factor_spatial * 2;
-    const images: readonly QwenImage21ImageInput[] = (options.image === undefined ? []
-      : Array.isArray(options.image) ? options.image as readonly ImageLike[] : [options.image as ImageLike]).map((input) => {
-      const { data, width, height } = RawImage.from(input).rgba();
-      return { width, height, rgba: new Uint8Array(data.buffer, data.byteOffset, data.length) };
-    });
     if (!Number.isInteger(output_resolution) || output_resolution < divisor) {
       throw new Error(`output_resolution must be an integer of at least ${divisor}`);
     }
+    const inputs: readonly ImageLike[] = Array.isArray(image) ? image : [image as ImageLike];
+    const images = inputs.map(input => {
+      const { data, width, height } = RawImage.from(input).rgba();
+      const size = qwenImage21ConditionSize(input, output_resolution, divisor);
+      return { width, height, size, rgba: new Uint8Array(data.buffer, data.byteOffset, data.length) };
+    });
     if (images.length && !this.#vision) throw new Error("This snapshot's text encoder has no vision tower for condition images");
-    if (images.length && autoencoder === this.#decoderOnly) throw new Error("This snapshot has a decoder-only VAE and cannot encode condition images");
-    const textGguf = this.text_encoder.source.gguf_file;
-    // As in Diffusers, the last condition image's aspect ratio sets the default output size.
-    const fitted = images.length
-      ? qwenImage21ConditionSize(output_resolution * output_resolution, images.at(-1)!.width / images.at(-1)!.height) : undefined;
-    const requestedHeight = options.height ?? fitted?.height ?? output_resolution;
-    const requestedWidth = options.width ?? fitted?.width ?? output_resolution;
-    if (!Number.isInteger(requestedHeight) || !Number.isInteger(requestedWidth)
-      || requestedHeight < divisor || requestedWidth < divisor) {
+    if (images.length && this.vae === this.#decoderOnly) throw new Error("This snapshot has a decoder-only VAE and cannot encode condition images");
+    // Diffusers uses the last condition image's aspect ratio for the default output.
+    const fitted = images.at(-1)?.size;
+    const height = options.height ?? fitted?.height ?? output_resolution, width = options.width ?? fitted?.width ?? output_resolution;
+    if (!Number.isInteger(height) || !Number.isInteger(width) || height < divisor || width < divisor) {
       throw new Error(`height and width must be integers of at least ${divisor}`);
     }
-    const height = Math.floor(requestedHeight / divisor) * divisor;
-    const width = Math.floor(requestedWidth / divisor) * divisor;
     if (c.in_channels !== vae.z_dim || c.out_channels !== vae.z_dim || vae.out_channels !== 4) {
       throw new Error("Qwen-Image transformer/VAE channel configuration mismatch");
     }
     if (!Number.isFinite(true_cfg_scale)) throw new Error("true_cfg_scale must be finite");
-    const loraScale = attention_kwargs?.scale ?? 1;
-    const latentH = height / vae.scale_factor_spatial, latentW = width / vae.scale_factor_spatial;
+    const latentH = Math.floor(height / divisor) * 2, latentW = Math.floor(width / divisor) * 2;
     const tokens = latentH * latentW, count = tokens * c.in_channels;
     if (inputLatents && inputLatents.length !== count) throw new Error(`latents must hold ${tokens} x ${c.in_channels} values`);
     // As in Diffusers, the call sets its schedule on `pipe.scheduler`, where a step callback reads it.
-    const schedule = makeQwenImage21Schedule(this.#scheduler.config, tokens, num_inference_steps, sigmas ?? this.#sampleSigmas, this.#scheduler);
+    const schedule = this.#scheduler;
+    setImageTimesteps(schedule, tokens, num_inference_steps, sigmas ?? savedSchedules.get(this));
     let latents: Float32Array;
     if (inputLatents) latents = Float32Array.from(inputLatents);
     else {
@@ -582,172 +451,140 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
       const generator = resolveGenerator(options.generator), noise = generator.randn(count);
       latents = packTokens(generator.device === "mps" ? roundToBf16(noise) : noise, c.in_channels, tokens);
     }
+    const loraScale = options.attention_kwargs?.scale ?? 1;
+    return { images, resolution: output_resolution, latentH, latentW, tokens, schedule, latents, vae: this.#vae, loraScale };
+  }
 
-    let conditions: QwenImage21Conditions | undefined;
-    let transformerContext: KernelContext;
-    let encoded: QwenImage21TokenizedPrompt, negative: QwenImage21TokenizedPrompt | undefined;
-    const promptTensors: KernelGpuTensor[] = [];
-    const encodeText = async (reads?: ReadCounter): Promise<void> => {
-      const imageSlots = conditions
-        ? { imageTokens: conditions.vision.map((vision) => vision.tokens), imageTokenId: this.#vision!.imageTokenId } : undefined;
-      encoded = await tokenizeQwenImage21Prompt(this.processor.tokenizer, prompt, imageSlots);
-      negative = true_cfg_scale > 1 && negative_prompt !== undefined
-        ? await tokenizeQwenImage21Prompt(this.processor.tokenizer, negative_prompt, imageSlots) : undefined;
-      const tokenizedPrompts = negative ? [encoded, negative] : [encoded];
-      // The denoiser owns these outputs. Both a cached snapshot and the text graph
-      // write directly to them before the first step.
-      for (const { inputIds, dropIndex } of tokenizedPrompts) {
-        promptTensors.push(transformerContext.zeros({ dtype: "float32", shape: [inputIds.length - dropIndex, this.#textConfig.hidden_size] }));
-      }
-      if (conditions?.reuseText(this.device, tokenizedPrompts, promptTensors)) return;
-      const context = await this.#textContext.use();
-      const outputs = promptTensors.map(tensor => context.fromGpuBuffer(tensor.buffer, {
-        dtype: "float32", shape: tensor.shape, byteOffset: tensor.byteOffset,
-      }));
-      const files = { ...this.text_encoder.source, reads };
-      const inputIds = tokenizedPrompts.map(prompt => prompt.inputIds);
-      const [promptRows, negativeRows] = await this.embeddings!(inputIds, this.loadSignal);
-      // Condition images fill their <|image_pad|> rows with vision features, take
-      // multimodal positions, and add their deepstack features after the first layers.
-      const textPrompt = (tokens: QwenImage21TokenizedPrompt, embeddings: Float32Array): Qwen3VLTextPrompt => {
-        if (!conditions) return { inputIds: tokens.inputIds, dropIndex: tokens.dropIndex, embeddings };
-        const merge = this.#vision!.config.spatialMergeSize, seq = tokens.inputIds.length;
-        const vision = conditions.vision;
-        const lastRun = tokens.imageRuns.at(-1)!;
-        return {
-          inputIds: tokens.inputIds, dropIndex: tokens.dropIndex, embeddings,
-          images: tokens.imageRuns.map((run, i) => ({ start: run.start, encoding: vision[i] })),
-          prefix: { cache: conditions.textPrefix, rows: lastRun.start + lastRun.tokens },
-          positions: qwen3VLMropePositions(seq, tokens.imageRuns.map((run, i) => ({
-            start: run.start, gridH: vision[i].grid.gridH / merge, gridW: vision[i].grid.gridW / merge,
-          }))),
-        };
-      };
-      const prompts = [textPrompt(encoded, promptRows), ...(negative ? [textPrompt(negative, negativeRows)] : [])];
-      if (textGguf) {
-        const { dense, quant } = await this.#residentTextGguf.use(() => loadQwenKernelGguf(context, textGguf, "text_encoder", this.#textConfig, reads));
-        await new Qwen3VLTextEncoder(context, this.#textConfig, dense, quant)
-          .encodeResident(prompts, QWEN_IMAGE21_TEXT_LAYERS_PER_GROUP, { outputs });
-      } else {
-        // Keep the denoiser out of the text stage when working with a limited GPU budget.
-        await encodeQwen3VLTextStreamed(context, files, this.#textConfig, prompts,
-          QWEN_IMAGE21_TEXT_LAYERS_PER_GROUP, { outputs }, this.offloads("text_encoder") ? undefined : this.#residentTextLayers);
-      }
-      conditions?.rememberText(this.device, tokenizedPrompts, promptTensors);
-    };
-    let transformer: QwenImage21Transformer | undefined, negativeTransformer: QwenImage21Transformer | undefined;
-    let decoderSample: KernelGpuTensor;
-    let callbackLatents: Float32Array | undefined;
-    let sample: KernelGpuTensor | undefined, conditional: KernelGpuTensor | undefined;
-    let loraTensors: KernelGpuTensor[] = [];
+  async #encodeConditions(options: QwenImage21PipelineCallOptions, images: ConditionImage[], resolution: number) {
+    const cached = this.#pictures;
+    this.#pictures = undefined;
+    if (cached?.matches(images, resolution)) return cached;
+    cached?.release();
+    if (!images.length) return;
+    const vae = this.#vae;
+    const edit = new QwenImage21Conditions(this.context, images, resolution, vae.model.config);
     try {
-      if (images.length) conditions = await this.#encodeConditions(images, output_resolution, on_progress);
-      else this.#forgetPictures();
-      this.stage(options, "text_encoder");
-      const textStreams = this.offloads("text_encoder") || (textGguf ? !this.#residentTextGguf.loaded : this.#residentTextLayers.empty);
-      transformerContext = await this.#transformerContext.use();
-      try {
-        await (textStreams ? this.stream("text_encoder", encodeText) : encodeText());
-      } catch (error) {
-        // A retry must read missing layers through the prepared checkpoint.
-        if (textStreams) this.#residentTextLayers.release();
-        throw error;
-      } finally {
-        if (this.offloads("text_encoder")) {
-          this.#textContext.done();
-          await this.#residentTextGguf.release();
-        }
-      }
-      this.stage(options, "transformer");
-      const [promptEmbeds, negativeEmbeds] = promptTensors;
-      const { dense: weights, quant } = await this.#residentTransformer.use(() => this.#loadTransformer(transformerContext));
-      const uploaded = uploadLora(transformerContext, this.#lora.active, loraScale);
-      loraTensors = uploaded.tensors;
-      // The positive joint graph records this prefix. A new graph shape can select
-      // different FP32 reductions even for the same image and LoRA weights.
-      if (conditions) {
-        const key = JSON.stringify([promptEmbeds.shape[0], latentH, latentW, this.#lora.enabled, loraScale, this.#lora.activeEntries]);
-        if (conditions.imagePrefixKey !== key) {
-          conditions.imagePrefix.release();
-          conditions.imagePrefixKey = key;
-        }
-      }
-      const transformerOptions = { quant, lora: uploaded.lora, imagePrefix: conditions?.imagePrefix };
-      // Each condition image's latents replace its slots in the embeddings (after the dropped prefix).
-      const conditionImages = (tokens: QwenImage21TokenizedPrompt) => conditions && ({
-        packed: conditions.packedLatents,
-        placements: conditions.grids.map(({ height, width }, i) => ({ start: tokens.imageRuns[i].start - tokens.dropIndex, height, width })),
+      this.stage(options, "vae_encoder");
+      await edit.encode(vae, this.#vision!.config, run => {
+        this.stage(options, "vision_encoder");
+        return this.#residentVision.run(run);
       });
-      const spec = { dtype: "float32", shape: [tokens, c.in_channels] } as const;
-      sample = transformerContext.zeros(spec);
-      sample.write(latents);
-      if (negativeEmbeds) conditional = transformerContext.zeros(spec);
-      const model = transformer = new QwenImage21Transformer(transformerContext, c, weights, promptEmbeds, latentH, latentW, {
-        ...transformerOptions,
-        images: conditionImages(encoded!),
-        sampling: conditional ? { mode: "conditional", sample, prediction: conditional } : { mode: "unguided", sample },
+      return edit;
+    } catch (error) {
+      edit.release();
+      throw error;
+    }
+  }
+
+  async #encodePrompt(options: QwenImage21PipelineCallOptions, edit?: QwenImage21Conditions) {
+    this.stage(options, "text_encoder");
+    const { prompt, negative_prompt, true_cfg_scale = 1 } = options;
+    const texts = true_cfg_scale > 1 && negative_prompt !== undefined ? [prompt, negative_prompt] : [prompt];
+    const slots = edit && { imageTokens: edit.imageTokens, imageTokenId: this.#vision!.imageTokenId };
+    const tokens = await Promise.all(texts.map(text => tokenizeQwenImage21Prompt(this.processor.tokenizer, text, slots)));
+    const cached = edit?.lookup(tokens);
+    if (cached) return cached;
+    const rows = await this.embeddings!(tokens.map(t => t.inputIds), this.loadSignal);
+    const prompts: EncodedPrompt[] = [];
+    try {
+      const inputs = tokens.map((token, i) => {
+        const shape = [token.inputIds.length - token.dropIndex, this.text_encoder.config.text_config.hidden_size];
+        prompts.push({ ...token, states: this.context.zeros({ dtype: "float32", shape }) });
+        return { ...token, embeddings: rows[i], ...edit?.textInputs(token, this.#vision!.config.spatialMergeSize, this.offloads("text_encoder")) };
       });
-      if (negativeEmbeds && conditional) {
-        const scale = new Uint32Array(new Float64Array([true_cfg_scale]).buffer);
-        negativeTransformer = new QwenImage21Transformer(transformerContext, c, weights, negativeEmbeds, latentH, latentW, {
-          ...transformerOptions,
-          images: conditionImages(negative!),
-          sampling: { mode: "guided", sample, prediction: conditional, scale },
-        });
+      await this.#text.encode(inputs, prompts.map(p => p.states));
+      edit?.remember(prompts);
+      return prompts;
+    } catch (error) {
+      for (const prompt of prompts) prompt.states.destroy();
+      throw error;
+    }
+  }
+
+  async #denoise(options: QwenImage21PipelineCallOptions, context: KernelContext, sample: KernelGpuTensor,
+    { latentH, latentW, schedule, vae, loraScale }: {
+      latentH: number; latentW: number; schedule: FlowMatchEulerDiscreteScheduler; vae: ImageVae; loraScale: number;
+    }, [positive, negative]: EncodedPrompt[], edit?: QwenImage21Conditions) {
+    const { dense, quant } = await this.#residentTransformer.use(() => this.#loadTransformer(context));
+    let uploaded: ReturnType<typeof uploadLora> | undefined;
+    let prediction: KernelGpuTensor | undefined;
+    const models: QwenImage21Transformer[] = [];
+    try {
+      uploaded = uploadLora(context, this.#lora.active, loraScale);
+      const { lora } = uploaded;
+      const imagePrefix = edit?.prefixFor(JSON.stringify([
+        positive.states.shape[0], latentH, latentW, this.#lora.enabled, this.#lora.activeEntries, loraScale, this.#adapterRevision,
+      ]));
+      const create = (prompt: EncodedPrompt, sampling: SamplingBuffers) => new QwenImage21Transformer(
+        context, this.transformer.config, dense, context.fromGpuBuffer(prompt.states.buffer, prompt.states), latentH, latentW,
+        { quant, lora, imagePrefix, images: edit?.transformerInputs(prompt), sampling });
+      if (negative) {
+        prediction = context.zeros(sample);
+        const scale = new Uint32Array(new Float64Array([options.true_cfg_scale!]).buffer);
+        models.push(create(positive, { mode: "conditional", sample, prediction }));
+        models.push(create(negative, { mode: "guided", sample, prediction, scale }));
+      } else {
+        models.push(create(positive, { mode: "unguided", sample }));
       }
-      const timesteps = schedule.timesteps!, steps = timesteps.length;
-      // Conditioning depends on the timestep alone: compute the schedule's once,
-      // then, when offloading, free the weights only it reads.
-      await transformer.prepareTimesteps(timesteps);
-      await negativeTransformer?.prepareTimesteps(timesteps);
-      if (this.offloads("transformer") && !("gguf" in this.transformer.source)) {
+
+      const timesteps = schedule.timesteps!, offload = this.offloads("transformer");
+      for (const model of models) await model.prepareTimesteps(timesteps);
+      // These projections are only needed to prepare timestep conditioning.
+      if (offload && !("gguf" in this.transformer.source)) {
         for (const name of QWEN_IMAGE21_CONDITIONING_WEIGHTS) {
-          weights[name]?.destroy();
-          delete weights[name];
+          dense[name]?.destroy();
+          delete dense[name];
         }
       }
-      // While a step runs on the GPU, compile what the next needs: the image graph during the joint
-      // step (its buffers briefly beside the joint step's, so not when offloading saves memory), a
-      // tiny autoencoder's decode during the last.
-      const warmImage = steps > 1 && !this.offloads("transformer");
-      const warmDecode = !this.offloads("vae") && !this.offloads("transformer") && output_type !== "latent" && autoencoder instanceof AutoencoderTiny
-        ? () => this.#useTiny(autoencoder).then(coder => coder.prepareDecode(latentH, latentW, "decodeRgba8")) : undefined;
-      for (let step = 0; step < steps; ++step) {
-        signal?.throwIfAborted();
-        const timestep = timesteps[step]!, stepSigmas = schedule.sigmas!.subarray(step, step + 2);
-        const prepareNext = step === 0 && warmImage;
-        const prepareDecode = step === steps - 1 ? warmDecode : undefined;
-        await model.step(timestep, stepSigmas, negativeTransformer ? undefined : prepareDecode, prepareNext);
-        await negativeTransformer?.step(timestep, stepSigmas, prepareDecode, prepareNext);
-        if (callback_on_step_end) {
-          const current = callback_on_step_end_tensor_inputs.length ? await sample.read() as Float32Array : undefined;
-          const result = await callback_on_step_end(this, step, timestep, current ? { latents: current } : {});
-          callbackLatents = replacedLatents(result, count) ?? current;
-        }
-        on_progress?.("denoise", step + 1, steps);
-        if (callbackLatents && step + 1 < steps) sample.write(callbackLatents);
-      }
-      if (output_type === "latent") return { images: callbackLatents ?? await sample.read() as Float32Array };
-      // The decode stage owns the final sample after the transformer has been released.
-      decoderSample = sample;
-      sample = undefined;
+      // Overlap compilation with the first and last steps when both graphs fit on the device.
+      const warmDecode = !offload && !this.offloads("vae") && options.output_type !== "latent"
+        ? vae.prepareDecode?.bind(vae, latentH, latentW) : undefined;
+      const [positiveModel, guidedModel] = models;
+      return await denoiseEuler(this, options, schedule, sample, async (t, sigmas, step) => {
+        const prepareNext = !offload && step === 0 && timesteps.length > 1;
+        const prepareDecode = step === timesteps.length - 1 ? warmDecode : undefined;
+        // Only the branch that advances the sample needs to prepare the next graph.
+        if (guidedModel) await positiveModel.step(t, sigmas);
+        await (guidedModel ?? positiveModel).step(t, sigmas, prepareDecode, prepareNext);
+      }, { deferFinalWrite: true });
     } finally {
-      negativeTransformer?.dispose(); transformer?.dispose();
-      conditions?.release();
-      conditional?.destroy(); sample?.destroy();
-      for (const tensor of promptTensors) tensor.destroy();
-      for (const tensor of loraTensors) tensor.destroy();
+      for (const model of models) model.dispose();
+      prediction?.destroy();
+      for (const tensor of uploaded?.tensors ?? []) tensor.destroy();
       if (this.offloads("transformer")) await this.#residentTransformer.release();
     }
-    let planar: KernelGpuTensor | undefined;
+  }
+
+  async _call({ ...options }: QwenImage21PipelineCallOptions): Promise<QwenImagePipelineOutput<RawImage[] | Float32Array>> {
+    const inputs = this.#prepareInputs(options);
+    const { latentH, latentW, tokens, latents, vae } = inputs;
+    const generation = ++this.#generation;
+    const edit = await this.#encodeConditions(options, inputs.images, inputs.resolution);
+    let sample: KernelGpuTensor | undefined, planar: KernelGpuTensor | undefined;
     try {
+      let prompts: EncodedPrompt[] = [];
+      let final: Float32Array | undefined;
+      try {
+        prompts = await this.#encodePrompt(options, edit);
+        this.stage(options, "transformer");
+        const context = await this.#transformerContext.use();
+        sample = context.zeros({ dtype: "float32", shape: [tokens, this.transformer.config.in_channels] });
+        sample.write(latents);
+        final = await this.#denoise(options, context, sample, inputs, prompts, edit);
+        if (generation === this.#generation) this.#pictures = edit;
+      } finally {
+        if (!edit) for (const prompt of prompts) prompt.states.destroy();
+        if (edit !== this.#pictures) edit?.release();
+      }
+
+      if (options.output_type === "latent") return { images: final ?? await sample.read() as Float32Array };
       this.stage(options, "vae");
-      if (callbackLatents) decoderSample.write(callbackLatents);
-      planar = await unpackResidentLatents(decoderSample, vae);
-      return { images: [await this.#decodePlanar(planar, height, width, autoencoder, this.offloads("vae"))] };
+      if (final) sample.write(final);
+      planar = await unpackResidentLatents(sample, vae.model.config);
+      return { images: [await this.#decode(vae, planar, latentH, latentW, this.offloads("vae"))] };
     } finally {
       planar?.destroy();
-      decoderSample.destroy();
+      sample?.destroy();
     }
   }
 
@@ -766,65 +603,22 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
   async decode_latents(latents: Float32Array, { height, width, vae }: {
     height: number; width: number; vae?: AutoencoderTiny;
   }): Promise<RawImage> {
-    const decoder = vae ?? this.#vae;
-    const c = decoder.config, scale = c.scale_factor_spatial, latentH = height / scale, latentW = width / scale, tokens = latentH * latentW;
+    const decoder = vae && vae !== this.vae ? this.#configureVae(vae) : this.#vae;
+    const c = decoder.model.config, scale = c.scale_factor_spatial, latentH = height / scale, latentW = width / scale;
+    const tokens = latentH * latentW;
     if (!Number.isInteger(latentH) || !Number.isInteger(latentW) || latents.length !== tokens * c.z_dim) {
       throw new Error(`latents must hold (height / ${scale}) x (width / ${scale}) x ${c.z_dim} values`);
     }
-    return this.#decodePlanar(unpackAndDenormalize(latents, c, tokens), height, width, decoder, false);
+    return this.#decode(decoder, unpackAndDenormalize(latents, c, tokens), latentH, latentW, false);
   }
 
-  async #decodePlanar(planar: Float32Array | KernelGpuTensor, height: number, width: number,
-    vae: AutoencoderKLQwenImage21 | AutoencoderTiny, offload: boolean): Promise<RawImage> {
-    const scale = vae.config.scale_factor_spatial, latentH = height / scale, latentW = width / scale;
-    const image = (pixels: Uint8Array) => new RawImage(pixels, width, height, 4);
-    if (vae instanceof AutoencoderTiny) {
-      try {
-        return image(await (await this.#useTiny(vae)).decodeRgba8(planar, latentH, latentW));
-      } finally {
-        this.#residentTiny.done(offload);
-      }
-    }
+  async #decode(vae: ImageVae, planar: Float32Array | KernelGpuTensor, h: number, w: number, offload: boolean) {
+    const scale = vae.model.config.scale_factor_spatial;
     try {
-      const decoder = new QwenImage21VaeDecoder(await this.#residentVae.use(() => this.#loadVae(vae, "decoder")), vae.config, latentH, latentW);
-      return image(await decoder.decodeRgba8(planar));
+      return new RawImage(await vae.decode(planar, h, w), w * scale, h * scale, 4);
     } finally {
-      this.#residentVae.done(offload);
+      vae.decoder.done(offload);
     }
-  }
-}
-
-/** Normalize the planar posterior mode, then place its token rows in the picture cache. */
-async function encodeConditionLatents(context: KernelContext, encoder: QwenImage21VaeEncoder | AutoencoderTinyCoder,
-  pixels: Float32Array | KernelGpuTensor, width: number, height: number,
-  vae: Pick<QwenImage21VaeConfig, "latents_mean" | "latents_std">, destination: KernelGpuTensor) {
-  const [tokens, channels] = destination.shape, shape = [channels, tokens];
-  const pack = await pinnedKernel("com.xenova.PackNormalizedLatents");
-  const direct = destination.byteOffset % context.device.limits.minStorageBufferOffsetAlignment === 0;
-  const graph = await compileGraph({ context, inputs: { mode: { dtype: "float32", shape } } }, (g, { mode }) => {
-    const identity = vae.latents_mean.every(v => Object.is(v, 0)) && vae.latents_std.every(v => v === 1);
-    const stats = identity ? undefined : {
-      shape: [channels, 2], data: Float32Array.from(vae.latents_mean.flatMap((mean, i) => [mean, vae.latents_std[i]])),
-    };
-    return { packed: g.op(pack, { planarT: mode, statsT: stats }, {
-      outputs: direct ? { outT: destination } : undefined,
-    }).outT };
-  });
-  try {
-    const consume = (mode: KernelGpuTensor) => {
-      const input = context.fromGpuBuffer(mode.buffer, { dtype: "float32", shape, byteOffset: mode.byteOffset });
-      graph.run({ mode: input });
-      if (!direct) {
-        const src = graph.outputs.packed, copy = context.device.createCommandEncoder();
-        copy.copyBufferToBuffer(src.buffer, src.byteOffset, destination.buffer, destination.byteOffset, destination.byteLength);
-        context.device.queue.submit([copy.finish()]);
-      }
-    };
-    if (pixels instanceof Float32Array) await encoder.withEncodedLatents(pixels, height, width, consume);
-    else if (encoder instanceof AutoencoderTinyCoder) await encoder.withEncodedUnitPixels(pixels, height, width, consume);
-    else await encoder.withEncodedLatents(pixels, height, width, consume);
-  } finally {
-    graph.destroy();
   }
 }
 
@@ -852,10 +646,4 @@ function unpackAndDenormalize(values: Float32Array, c: Pick<QwenImage21VaeConfig
     out[channel * tokens + i] = values[i * c.z_dim + channel] * c.latents_std[channel] + c.latents_mean[channel];
   }
   return out;
-}
-
-function sameImage(a: QwenImage21ImageInput, b: QwenImage21ImageInput): boolean {
-  if (a.width !== b.width || a.height !== b.height || a.rgba.length !== b.rgba.length) return false;
-  for (let i = 0; i < a.rgba.length; ++i) if (a.rgba[i] !== b.rgba[i]) return false;
-  return true;
 }

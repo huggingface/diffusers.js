@@ -7,16 +7,16 @@
 // embedding (no prompt upsampler: the prompt is used as typed), noise drawn in float32, the
 // constant-shift schedule over 16 steps, the flow-map denoiser told each step's target, and the
 // FLUX.2 VAE decode. All weights load in `from_pretrained`.
-import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
-import { denoiseEuler, type DenoisingOptions } from "../../pipelines/callable.ts";
+import { FlowMatchEulerDiscreteScheduler, linearSigmas } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
+import { checkDenoisingOptions, denoiseEuler, type DenoisingOptions } from "../../pipelines/callable.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../../pipelines/streamed-pipeline.ts";
 import { packTokens, resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage } from "../../utils/raw-image.ts";
 import { GGUFQuantizationConfig } from "../../quantizers/quantization.ts";
-import { loadComponents, readModularPipelineSnapshot } from "../../loaders/hub.ts";
+import { loadComponents, resolvePipeline, readModularPipelineSnapshot } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../../pipelines/availability.ts";
-import { AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
-import { normalizeFlux2ImageSize } from "../../models/flux2/latent-utils.ts";
+import { AutoencoderKLFlux2, vaeScaleFactor } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
+import { fluxImageGrid } from "../../models/flux2/latent-utils.ts";
 import { loadQwen3VLEmbeddings, loadQwen3VLLayers, Qwen3VLForConditionalGeneration, Qwen3VLProcessor } from "../../models/text_encoders/qwen3_vl.ts";
 import { encodeFlux3Prompt, tokenizeFlux3Prompt, FLUX3_MAX_SEQUENCE_LENGTH, FLUX3_TEXT_LAYERS_PER_GROUP, FLUX3_TEXT_OUT_LAYERS } from "../../models/flux3/flux3-text-encoder.ts";
 import { createFlux3Transformer, flux3TransformerWeightShapes, loadFlux3TransformerGguf } from "../../models/flux3/flux3-transformer.ts";
@@ -27,8 +27,6 @@ import { Flux3Transformer2DModel } from "../../models/flux3/flux3-components.ts"
 const FLUX3_SCHEDULER_CONFIG = { shift: 6.93 } as const;
 const FLUX3_DISTILLED_STEPS = 16;
 const FLUX3_DEFAULT_SIZE = 1024;
-/** The VAE downsamples 8x and its latents are packed 2x2: one token per 16x16 pixels. */
-const FLUX3_TOKEN_PIXELS = 16;
 
 /** The keyword arguments of the distilled FLUX.3 modular pipeline's text-to-image workflow. */
 export interface Flux3DistilledCallOptions extends DenoisingOptions<Flux3DistilledModularPipeline> {
@@ -58,6 +56,12 @@ type Components = {
   scheduler?: FlowMatchEulerDiscreteScheduler;
 };
 type LoadOptions = StreamedLoadOptions & Components & { readonly gguf_file?: string; readonly token?: string };
+
+async function resolveFlux3(path: string, options: LoadOptions) {
+  const checkpoint = await resolvePipeline(path, "Flux3DistilledModularPipeline", options, "gguf_file");
+  if (!options.transformer && !checkpoint.gguf) throw new Error("This snapshot's transformer must be a GGUF: pass gguf_file or use a GGUF checkpoint");
+  return checkpoint;
+}
 
 /** Diffusers' `Flux3DistilledModularPipeline`: the step-distilled FLUX.3 Klein. */
 export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3DistilledCallOptions], Promise<RawImage[]>, "text_encoder" | "transformer" | "vae"> {
@@ -90,7 +94,7 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
 
   /** Check checkpoint support and WebGPU availability without fetching weights. */
   static checkAvailability(pretrained_model_name_or_path: string, options: { revision?: string; gguf_file?: string } = {}): Promise<PipelineAvailability> {
-    return checkStreamedPipelineAvailability(pretrained_model_name_or_path, "Flux3DistilledModularPipeline", options);
+    return checkStreamedPipelineAvailability(resolveFlux3(pretrained_model_name_or_path, options));
   }
 
   /**
@@ -102,7 +106,7 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
    * for a gated repo (`black-forest-labs/flux-3-image-klein`), sent to the Hub only.
    */
   static async from_pretrained(pretrained_model_name_or_path: string, options: LoadOptions = {}): Promise<Flux3DistilledModularPipeline> {
-    const { root, gguf } = await readModularPipelineSnapshot(pretrained_model_name_or_path, "Flux3DistilledModularPipeline", options);
+    const { root, gguf } = await readModularPipelineSnapshot(resolveFlux3(pretrained_model_name_or_path, options));
     const pipe = new Flux3DistilledModularPipeline(root, gguf, options);
     return pipe.initialize(() => pipe.load_components());
   }
@@ -111,9 +115,6 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
    *  `update_components` supplied, the denoiser coming from the repo's GGUF. */
   async load_components(): Promise<void> {
     const root = this.#root;
-    if (!this.#transformer && !this.#defaultGguf) {
-      throw new Error("This snapshot's transformer must be a GGUF: pass gguf_file or use a GGUF checkpoint");
-    }
     const token = this.#token;
     const components = await loadComponents({
       transformer: this.#transformer ?? Flux3Transformer2DModel.from_single_file(this.#defaultGguf!, { config: root, quantization_config: new GGUFQuantizationConfig(), token }),
@@ -169,18 +170,15 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
   get scheduler(): FlowMatchEulerDiscreteScheduler { return this.#scheduler; }
 
   async _call(options: Flux3DistilledCallOptions): Promise<RawImage[]> {
+    checkDenoisingOptions(options);
     const transformerComponent = this.#transformer, text_encoder = this.#text_encoder, tokenizer = this.#tokenizer, vae = this.#vae;
     if (!transformerComponent || !text_encoder || !tokenizer || !vae) throw new Error("Call load_components() before generating");
     const { prompt, height = FLUX3_DEFAULT_SIZE, width = FLUX3_DEFAULT_SIZE,
       max_sequence_length = FLUX3_MAX_SEQUENCE_LENGTH } = options;
-    const size = normalizeFlux2ImageSize(height, width);
-    const latentH = size.height / FLUX3_TOKEN_PIXELS, latentW = size.width / FLUX3_TOKEN_PIXELS, tokens = latentH * latentW;
+    const { patchH: latentH, patchW: latentW, imageSeq: tokens } = fluxImageGrid(height, width, vaeScaleFactor(vae.config));
     const channels = transformerComponent.config.in_channels;
-    const steps = options.sigmas?.length ?? options.num_inference_steps ?? FLUX3_DISTILLED_STEPS;
-    if (!Number.isInteger(steps) || steps <= 0) throw new Error("num_inference_steps must be a positive integer");
-    // As in Diffusers, the call sets its schedule on `pipe.scheduler`, where a step callback reads it.
     const schedule = this.#scheduler;
-    schedule.setTimesteps({ sigmas: options.sigmas ?? Array.from({ length: steps }, (_, i) => steps === 1 ? 1 : 1 + i * (1 / steps - 1) / (steps - 1)) });
+    schedule.setTimesteps({ sigmas: options.sigmas ?? linearSigmas(options.num_inference_steps ?? FLUX3_DISTILLED_STEPS) });
     const timesteps = schedule.timesteps!;
 
     // Noise is drawn as (1, channels, h, w) in float32, then packed to tokens (B, h*w, channels).

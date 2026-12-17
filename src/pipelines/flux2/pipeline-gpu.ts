@@ -10,20 +10,20 @@ import { Qwen3TextEncoderGpu } from "../../models/flux2/components/qwen3-text-en
 import { AutoencoderKLFlux2Gpu } from "../../models/autoencoders/autoencoder_kl_flux2_gpu.ts";
 import type { Weight, WeightOptions } from "../../loaders/weight-plan.ts";
 import { Flux2Transformer2DModelGpu } from "../../models/flux2/flux2-transformer-gpu.ts";
-import { AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
+import { AutoencoderKLFlux2, vaeScaleFactor } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
 import { Flux2Transformer2DModel, Qwen2Tokenizer, Qwen3ForCausalLM, type ReadJson } from "../../models/flux2/flux2-components.ts";
 import { replacedLatents } from "../callable.ts";
 import { resolveGenerator } from "../../utils/generator.ts";
 import { flux2BufferFit } from "./flux2-support.ts";
 import {
   decodeFlux2PackedLatentsToRgb,
-  makeFlux2DenoisingScheduler,
+  setFlux2Timesteps,
   runFlux2DenoisingSteps,
   type Flux2DecodedImage,
   type Flux2PhaseLog,
 } from "./generation-utils.ts";
 import { makeGpuPhaseFences } from "./gpu-phase-fences.ts";
-import { makeFlux2PackedLatents, normalizeFlux2ImageSize } from "../../models/flux2/latent-utils.ts";
+import { fluxImageGrid, makeFlux2PackedLatents } from "../../models/flux2/latent-utils.ts";
 import { formatFlux2TokenSummary, prepareFlux2PromptInputIds, type Flux2TokenizerConfig } from "./prompt-utils.ts";
 import { makeImageIds, makeTextIds } from "./rope-4d.ts";
 import type { Flux2Runtime } from "../../models/flux2/flux2-runtime-policy.ts";
@@ -112,17 +112,17 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
     prompt_embeds: encoderHiddenStatesT, release_transformer_before_decode, signal,
   }: Flux2KleinPipelineCallOptions, pipe: Flux2KleinPipeline, scope: GpuResourceScope): Promise<Flux2DecodedImage | Float32Array> {
     // Even latent output uses the VAE's normalization statistics.
-    if (!this.components.vae) throw new Error("This pipeline was loaded without a VAE");
-    const { height: h, width: w } = normalizeFlux2ImageSize(height, width);
-    const scheduler = makeFlux2DenoisingScheduler(this.scheduler.config, { height: h, width: w, numInferenceSteps: num_inference_steps, sigmas }, this.scheduler);
+    const vaeConfig = this.components.vae?.config;
+    if (!vaeConfig) throw new Error("This pipeline was loaded without a VAE");
+    const grid = fluxImageGrid(height, width, vaeScaleFactor(vaeConfig));
+    const scheduler = this.scheduler;
+    setFlux2Timesteps(scheduler, grid.imageSeq, num_inference_steps, sigmas);
     const steps = scheduler.numInferenceSteps!;
-    // Diffusers samples random latents DIRECTLY in patched shape, [B, latent_C * 4, h/16, w/16]
-    // (no normalization), packed to tokens; given latents take the same shape.
+    // As in Diffusers, draw noise directly in the patched shape and pack it into tokens.
     const latents = makeFlux2PackedLatents({
       generator: resolveGenerator(generator),
-      height: h,
-      width: w,
-      latentChannels: this.components.vae.config.latent_channels,
+      grid,
+      latentChannels: vaeConfig.latent_channels,
       latents: inputLatents,
     });
     signal?.throwIfAborted();

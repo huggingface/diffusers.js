@@ -1,12 +1,12 @@
 /** DreamLite-mobile text-to-image, with the API of Diffusers' `DreamLiteMobilePipeline`. */
 import type { Tokenizer } from "@huggingface/tokenizers";
-import { denoise, type DenoisingOptions } from "../callable.ts";
+import { checkDenoisingOptions, denoise, type DenoisingOptions } from "../callable.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../streamed-pipeline.ts";
 import { resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage } from "../../utils/raw-image.ts";
-import { loadComponents, readPipelineSnapshot } from "../../loaders/hub.ts";
+import { loadComponents, resolvePipeline, readPipelineSnapshot } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
-import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
+import { FlowMatchEulerDiscreteScheduler, setImageTimesteps } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { encodeQwen3VLTextStreamed, loadQwen3VLEmbeddings, loadQwen3VLLayers, Qwen3VLForConditionalGeneration } from "../../models/text_encoders/qwen3_vl.ts";
 import { AutoencoderTiny, AutoencoderTinyCoder, tinyDecoderWeights } from "../../models/autoencoders/autoencoder-tiny.ts";
 import { SessionPool } from "../../utils/session-cache.ts";
@@ -64,12 +64,6 @@ export interface DreamLiteMobilePipeline {
   (options: DreamLiteMobilePipelineCallOptions & { output_type?: "pil" }): Promise<DreamLitePipelineOutput>;
 }
 
-/** NumPy's `linspace(1, 1 / steps, steps)` as float32. */
-function defaultSigmas(steps: number): Float32Array {
-  const step = (1 / steps - 1) / (steps - 1);
-  return Float32Array.from({ length: steps }, (_, i) => i === steps - 1 ? 1 / steps : i * step + 1);
-}
-
 export type DreamLiteMobileComponents = Pick<DreamLiteMobilePipeline, "unet" | "text_encoder" | "vae" | "scheduler">;
 
 /**
@@ -113,7 +107,7 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
 
   /** Check checkpoint support and WebGPU availability without fetching weights. */
   static checkAvailability(pretrained_model_name_or_path: string, options: { revision?: string } = {}): Promise<PipelineAvailability> {
-    return checkStreamedPipelineAvailability(pretrained_model_name_or_path, "DreamLiteMobilePipeline", options);
+    return checkStreamedPipelineAvailability(resolvePipeline(pretrained_model_name_or_path, "DreamLiteMobilePipeline", options));
   }
 
   /**
@@ -122,7 +116,8 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
    * `progress_callback` reports loading progress and `signal` can cancel reads.
    */
   static async from_pretrained(pretrained_model_name_or_path: string, options: StreamedLoadOptions & Partial<DreamLiteMobileComponents> = {}): Promise<DreamLiteMobilePipeline> {
-    const { root, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(pretrained_model_name_or_path, "DreamLiteMobilePipeline", options);
+    const { root, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(
+      resolvePipeline(pretrained_model_name_or_path, "DreamLiteMobilePipeline", options));
     const components = await loadComponents({
       unet: options.unet ?? DreamLiteUNetModel.from_pretrained(root),
       text_encoder: options.text_encoder ?? Qwen3VLForConditionalGeneration.from_pretrained(root),
@@ -173,24 +168,20 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
   async _call(options: DreamLiteMobilePipelineCallOptions): Promise<DreamLitePipelineOutput<RawImage[] | Float32Array>> {
     const { prompt, num_inference_steps: steps = 4, sigmas, output_type = "pil", max_sequence_length = 200, signal } = options;
     signal?.throwIfAborted();
+    checkDenoisingOptions(options);
     if ((options as { image?: unknown }).image != null) throw new Error("image is not supported yet: this release generates from text only");
     if (!Number.isInteger(max_sequence_length) || max_sequence_length <= 0) throw new Error("max_sequence_length must be a positive integer");
     if (sigmas !== undefined && (sigmas.length === 0 || sigmas.some((s) => !Number.isFinite(s)))) throw new Error("sigmas must be a non-empty list of numbers");
-    if (sigmas === undefined && (!Number.isInteger(steps) || steps < 1)) throw new Error(`num_inference_steps must be >= 1, got ${steps}`);
     // As in Diffusers, a missing (or zero) size is the default, and the latents are the size floored to the VAE's factor.
     const scale = this.vae_scale_factor, height = options.height || DEFAULT_SAMPLE_SIZE * scale, width = options.width || DEFAULT_SAMPLE_SIZE * scale;
     const latentH = Math.floor(height / scale), latentW = Math.floor(width / scale), channels = this.#vae.config.z_dim;
     if (!Number.isInteger(height) || !Number.isInteger(width) || latentH < 1 || latentW < 1) {
       throw new Error(`height and width must be integers of at least ${scale}`);
     }
+    const schedule = this.scheduler;
+    setImageTimesteps(schedule, Math.floor(latentH * latentW / 4), steps, sigmas);
     const count = channels * latentH * latentW;
     const noise = resolveGenerator(options.generator).randn(count);
-    const s = this.scheduler.config;
-    const m = (s.max_shift - s.base_shift) / (s.max_image_seq_len - s.base_image_seq_len);
-    const mu = Math.floor(latentH * latentW / 4) * m + (s.base_shift - m * s.base_image_seq_len);
-    // As in Diffusers, the call sets its schedule on `pipe.scheduler`, where a step callback reads it.
-    const schedule = this.scheduler;
-    schedule.setTimesteps({ sigmas: sigmas ? Float32Array.from(sigmas) : defaultSigmas(steps), mu });
 
     this.stage(options, "text_encoder");
     const promptEmbeds = await this.#encodePrompt(prompt, max_sequence_length);

@@ -9,11 +9,13 @@ import { bf16ToF16Lookup, packedBf16 } from "../../loaders/bf16.ts";
 import { fp32AffineSpec, packedWordSpec } from "./bf16-gpu-upload.ts";
 import { interleaveScalesBiases, valuesPerWord, writeInterleavedScalesBiases } from "./mlx-quant.ts";
 import { loadComponent, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
-import { buildRopeTables } from "../embeddings.ts";
-import { computeDtype, type ComputeOptions } from "../../utils/device.ts";
-import { makeFlux2TransformerLoadPolicy, type Flux2QuantPolicyConfig, type Flux2Runtime } from "./flux2-runtime-policy.ts";
+import { buildRopeTables, timestepEmbedding } from "../embeddings.ts";
+import type { ComputeOptions } from "../../utils/device.ts";
+import { flux2TransformerPolicy, type Flux2TransformerPolicy, type Flux2Runtime } from "./flux2-runtime-policy.ts";
 import { denseF16PackedTiles } from "./kernels/com.xenova/dense-f16-packed-tiles.ts";
-import { bf16BiasIsNegHalfScale, hashIds, resolveTransformerQuantization, sinusoidalTimestepEmbedding } from "./flux2-transformer-utils.ts";
+import {
+  bf16BiasIsNegHalfScale, hashIds, resolveTransformerQuantization, type Flux2QuantizationConfig,
+} from "./flux2-transformer-utils.ts";
 import {
   compileDenoiser, denoiserOps, type FluxDenoiserOps, type Flux2DenseLayer, type Flux2TransformerGraphWeights,
 } from "./flux2-transformer-graph.ts";
@@ -35,20 +37,16 @@ interface Flux2RawTransformerConfig {
   axes_dims_rope: readonly number[];
   rope_theta: number;
   eps: number;
-  quantization_config?: {
-    bits: number | string;
-    group_size: number | string;
-    solver?: unknown;
-  };
+  quantization_config?: Flux2QuantizationConfig;
 }
 
 // Runtime transformer config: the raw fields plus the values the loader computes
 // once and folds in (inner_dim, mlp_inner, fused single-stream row counts, etc.).
-interface Flux2TransformerConfig extends Flux2RawTransformerConfig, Flux2QuantPolicyConfig {
+interface Flux2TransformerConfig extends Flux2RawTransformerConfig {
+  policy: Flux2TransformerPolicy;
   inner_dim: number;
   out_channels: number;
   mlp_inner: number;
-  ts_channels: number;
   fusedSingleOutRows: number;
   fusedSingleAttnOutInF: number;
 }
@@ -127,22 +125,12 @@ export class Flux2Transformer2DModelGpu {
     context?: KernelContext,
   ) {
     const inner = rawConfig.num_attention_heads * rawConfig.attention_head_dim;
-    const { bits, groupSize, quantSolver } = resolveTransformerQuantization(rawConfig, safeTensors, inner);
+    const policy = flux2TransformerPolicy(rt, resolveTransformerQuantization(rawConfig.quantization_config, safeTensors, inner));
+    const { bits, groupSize, actDtype, useBinaryLutMatmul, scaleBiasLayout, assumeTernaryBias, useDenseF16Fallback: denseF16 } = policy;
     const valsPerWordN = valuesPerWord(bits);
     const mlpInner = Math.floor(inner * rawConfig.mlp_ratio);
     const fusedSingleOutRows = 3 * inner + mlpInner * 2;
     const fusedSingleAttnOutInF = inner + mlpInner;
-    const {
-      useF16ScaleBias,
-      useBinaryLutMatmul,
-      scaleBiasLayout,
-      useDenseF16Fallback: denseF16,
-    } = makeFlux2TransformerLoadPolicy(rt, { bits, groupSize, quantSolver });
-    const useF16PackedEmbedders = computeDtype(rt) === "float16";
-    // Matches the execution policy's assumeQuantBiasFromScale: when set, the matmul derives bias = -scale
-    // and never reads the stored bias slot, so the loader can skip the bias work (bit-identical).
-    const assumeTernaryBias = bits === 2 && quantSolver === "ternary";
-    const sbDtype = useF16ScaleBias ? "float16" : "float32";
 
     const weightSpecs: Weight[] = [];
     const lookup = bf16ToF16Lookup(loading);
@@ -203,7 +191,7 @@ export class Flux2Transformer2DModelGpu {
         name: `${base}.weight`, progressLabel: base,
         assign: (tensor) => { codes = tensor; return finish(); },
       }));
-      if (!useF16ScaleBias) {
+      if (actDtype === "float32") {
         weightSpecs.push(fp32AffineSpec(loading, base, outFeatures, inFeatures, groupSize,
           (tensor) => { metadata = tensor; return finish(); }));
         return target;
@@ -238,9 +226,9 @@ export class Flux2Transformer2DModelGpu {
       const groups = inFeatures / groupSize;
       const outFeatures = rows * bases.length;
       const codes = { dtype: "uint32" as const, shape: [outFeatures, words] };
-      const metadata = { dtype: sbDtype, shape: sbShapeFor(outFeatures, groups) };
+      const metadata = { dtype: actDtype, shape: sbShapeFor(outFeatures, groups) };
       const staging = { dtype: "uint32", shape: [sbStagingWords(rows, groups)] };
-      const gpuPack = useF16ScaleBias && !useBinaryLutMatmul;
+      const gpuPack = actDtype === "float16" && !useBinaryLutMatmul;
       const shared = [
         ...(gpuPack ? lookup.declare() : []), codes, metadata,
         ...(denseF16 ? [{ dtype: "float16", shape: [inFeatures, outFeatures] }] : []),
@@ -357,7 +345,7 @@ export class Flux2Transformer2DModelGpu {
     const planEmbedder = (prefix: string, inFeatures: number, outFeatures: number): Record<string, unknown> => {
       const name = `${prefix}.weight`;
       const layer: Record<string, unknown> = {};
-      const preferPacked = useF16PackedEmbedders && !safeTensors.has(`${prefix}.bias`) && inFeatures % 4 === 0 && outFeatures % 4 === 0;
+      const preferPacked = actDtype === "float16" && !safeTensors.has(`${prefix}.bias`) && inFeatures % 4 === 0 && outFeatures % 4 === 0;
       if (!preferPacked) needsGemm = true;
       weightSpecs.push({
         name,
@@ -432,9 +420,8 @@ export class Flux2Transformer2DModelGpu {
       ...rawConfig,
       inner_dim: inner,
       mlp_inner: mlpInner,
-      ts_channels: rawConfig.timestep_guidance_channels,
       out_channels: rawConfig.out_channels === null ? rawConfig.in_channels : rawConfig.out_channels,
-      bits, groupSize, quantSolver,
+      policy,
       fusedSingleOutRows, fusedSingleAttnOutInF,
     };
 
@@ -452,7 +439,7 @@ export class Flux2Transformer2DModelGpu {
     const totalSeq = textSeq + imageSeq;
     const headDim = this.config.attention_head_dim;
     const axes = this.config.axes_dims_rope;
-    const theta = this.config.rope_theta;
+    const { rope_theta: theta = 2000 } = this.config;
     const key = `${totalSeq}:${headDim}:${axes.join(",")}:${theta}:${hashIds(txtIds)}:${hashIds(imgIds)}`;
     let cached = this.#ropeCache.get(key);
     if (cached) return cached;
@@ -500,7 +487,7 @@ export class Flux2Transformer2DModelGpu {
         });
         session = this.#session = { graph, latents: hiddenStatesT, context: contextT, cosT, sinT };
       }
-      session.graph.run({ timestep: sinusoidalTimestepEmbedding(timestep * 1000, this.config.ts_channels) });
+      session.graph.run({ timestep: timestepEmbedding(timestep * 1000, this.config.timestep_guidance_channels, "float64") });
       return session.graph.outputs.noise;
     });
     this.#submitted = queued.then(() => {}, () => {});
@@ -513,7 +500,7 @@ export class Flux2Transformer2DModelGpu {
     if (!weights) throw new Error("Flux2 transformer weights have been destroyed");
     const layer = weights.context_embedder, M = source.shape[0];
     const inFeatures = this.config.joint_attention_dim, outFeatures = this.config.inner_dim;
-    const shape = [M, outFeatures], dtype = computeDtype(this.rt);
+    const shape = [M, outFeatures], dtype = this.config.policy.actDtype;
     const output = this.rt.context.zeros({ dtype, shape });
     let cast: KernelGpuTensor | undefined;
     try {

@@ -9,7 +9,7 @@
 // the timestep the step jumps to (a flow map: the step-distilled checkpoint). Every modulation is
 // one vector per mode, so a step's per-token work is the blocks alone. Activations are f32.
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { buildRopeTables } from "../embeddings.ts";
+import { buildRopeTables, timestepEmbedding } from "../embeddings.ts";
 import { attentionScale } from "../attention.ts";
 import { kernelGroup } from "../../kernels/pinned-kernel.ts";
 import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
@@ -31,22 +31,6 @@ export interface Flux3TransformerConfig {
   rope_theta: number;
   eps: number;
   flow_map: boolean;
-}
-
-/**
- * Diffusers' `get_timestep_embedding(t, dim, flip_sin_to_cos=True, downscale_freq_shift=0)` in
- * PyTorch's float32 arithmetic: the angles `t * freq` reach about 1000 radians, where float32
- * rounding moves them by up to ~6e-5, and every modulation vector is computed from these values.
- */
-export function flux3TimestepEmbedding(timestep: number, dim: number, maxPeriod = 10000): Float32Array {
-  const half = dim / 2, out = new Float32Array(dim), logPeriod = Math.fround(-Math.log(maxPeriod)), t = Math.fround(timestep);
-  for (let k = 0; k < half; ++k) {
-    const freq = Math.fround(Math.exp(Math.fround(Math.fround(logPeriod * k) / half)));
-    const angle = Math.fround(t * freq);
-    out[k] = Math.fround(Math.cos(angle));
-    out[half + k] = Math.fround(Math.sin(angle));
-  }
-  return out;
 }
 
 /** The model was trained with image row/column positions scaled by this (Flux3PrepareLatentsStep). */
@@ -121,13 +105,13 @@ export async function createFlux3Transformer(context: KernelContext, c: Flux3Tra
   const jointIds = new Float32Array(totalSeq * 4);
   jointIds.set(textIds); jointIds.set(imageIds, textSeq * 4);
   const table = (ids: Float32Array, rows: number) => {
-    const { cos, sin } = buildRopeTables({ ids, seqLen: rows, axesDim: c.axes_dims_rope, theta: c.rope_theta });
+    const { cos, sin } = buildRopeTables({ ids, seqLen: rows, axesDim: c.axes_dims_rope, theta: c.rope_theta ?? 10000 });
     const shape = [rows, headDim];
     return [{ data: cos, shape }, { data: sin, shape }] as const;
   };
   const txtRope = table(textIds, textSeq), imgRope = table(imageIds, imageSeq), jointRope = table(jointIds, totalSeq);
   const timeShape = { dtype: "float32", shape: [1, c.timestep_channels] } as const;
-  const zeroTime = { data: flux3TimestepEmbedding(0, c.timestep_channels), shape: timeShape.shape };
+  const zeroTime = { data: timestepEmbedding(0, c.timestep_channels, "float32"), shape: timeShape.shape };
   // Keep widened projections in reusable step scratch. Hoisting them would retain a full FP32 copy of each weight.
   const graph = await compileGraph({ context, precomputeConstants: false, inputs: {
     sigmas: { dtype: "float32", shape: [2] }, time: timeShape, target: timeShape,
@@ -191,8 +175,9 @@ export async function createFlux3Transformer(context: KernelContext, c: Flux3Tra
     const velocity = linear("final_layer.image.linear.weight", norm(hidden, finalMod));
     return g.op(ops.euler, { sampleT: sample, velocityT: velocity, sigmasT: inputs.sigmas });
   });
+  // Preserve the float32 rounding between the pipeline normalization and the embedding scale.
   const timeEmbedding = (scheduled: number) =>
-    flux3TimestepEmbedding(Math.fround(Math.fround(scheduled / 1000) * 1000), c.timestep_channels);
+    timestepEmbedding(Math.fround(Math.fround(scheduled / 1000) * 1000), c.timestep_channels, "float32");
   return {
     step(timestep: number, target: number, sigmas: Float32Array): Promise<void> {
       return graph.run({ sigmas, time: timeEmbedding(timestep), target: timeEmbedding(target) });

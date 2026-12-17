@@ -254,7 +254,8 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
    *  events as `load` reads its files through `reads`. The load's signal and those of the calls
    *  running stop it: before it starts, and in the reads made through `reads`, so a component that
    *  streams again after an offload stops with its call. A LoRA reports as the component `"lora"`. */
-  protected async stream<T>(component: StreamedComponent | "lora", load: (reads: ReadCounter) => Promise<T>): Promise<T> {
+  protected async stream<T>(component: StreamedComponent | "lora", load: (reads: ReadCounter) => Promise<T>,
+    dispose?: (value: T) => void | Promise<void>): Promise<T> {
     const signal = this.loadSignal;
     signal?.throwIfAborted();
     const callback = this.#load.progress_callback;
@@ -273,8 +274,14 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
     }
     const reads = pipelineReads(files, signal, progress => report?.({ phase: "download", component, ...progress }));
     const loaded = await load(reads);
-    report?.({ phase: "loaded", component });
-    return loaded;
+    try {
+      report?.({ phase: "loaded", component });
+      return loaded;
+    } catch (error) {
+      // A throwing callback prevents the caller from taking ownership.
+      await dispose?.(loaded);
+      throw error;
+    }
   }
 
   /** Register a lazy component with its own context. Only pipeline-owned tensors may
@@ -290,22 +297,15 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
       }
     };
     const resident = this.residentWeights(name, release);
-    const open = async (): Promise<Loaded> => {
-      let context: KernelContext | undefined;
-      let loaded: Loaded | undefined;
+    const open = () => this.stream(name, async reads => {
+      const context = await this.newContext();
       try {
-        return await this.stream(name, async (reads) => {
-          context = await this.newContext();
-          loaded = { context, value: await load(context, reads) };
-          return loaded;
-        });
+        return { context, value: await load(context, reads) };
       } catch (error) {
-        // A progress callback can throw even after the loader has succeeded.
-        if (loaded) await release(loaded);
-        else await context?.destroy();
+        await context.destroy();
         throw error;
       }
-    };
+    }, release);
     return {
       preload: async (source: LocalWeights) => {
         if (this.#loadsOnCpu(name)) await this.prepare(name, source);

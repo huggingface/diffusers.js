@@ -1,23 +1,24 @@
-interface Flux2QuantizationConfig {
+export interface Flux2QuantizationConfig {
   bits: number | string;
   group_size: number | string;
   solver?: unknown;
-}
-
-interface Flux2RawTransformerConfig {
-  quantization_config?: Flux2QuantizationConfig;
 }
 
 interface TensorInfoReader {
   info(name: string): { shape: readonly number[] };
 }
 
+export interface Flux2Quantization {
+  bits: number;
+  groupSize: number;
+  quantSolver?: string;
+}
+
 export function resolveTransformerQuantization(
-  rawConfig: Flux2RawTransformerConfig,
+  q: Flux2QuantizationConfig | undefined,
   safeTensors: TensorInfoReader,
   inner: number,
-): { bits: number; groupSize: number; quantSolver: string | undefined } {
-  const q = rawConfig.quantization_config;
+): Flux2Quantization {
   if (!q) throw new Error("Flux2 transformer config is missing quantization_config");
   const inferredBits = inferQuantBitsFromWeight(safeTensors, "transformer_blocks.0.attn.to_q.weight", inner);
   const bits = Number(q.bits);
@@ -58,18 +59,6 @@ export function bf16BiasIsNegHalfScale(scalesBytes: Uint8Array, biasesBytes: Uin
     if (bias !== expected) return false;
   }
   return true;
-}
-
-export function sinusoidalTimestepEmbedding(timestep: number, dim: number, maxPeriod = 10000): Float32Array {
-  const half = dim / 2;
-  const out = new Float32Array(dim);
-  for (let k = 0; k < half; ++k) {
-    const freq = Math.exp(-Math.log(maxPeriod) * k / half);
-    const ang = timestep * freq;
-    out[k] = Math.cos(ang);
-    out[half + k] = Math.sin(ang);
-  }
-  return out;
 }
 
 // Key the RoPE tables by length and two rolling hashes with different multipliers.

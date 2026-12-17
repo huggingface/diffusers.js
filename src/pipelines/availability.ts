@@ -1,8 +1,6 @@
 // Check whether a streamed pipeline recognizes the checkpoint and can get a
 // WebGPU device. The output dimensions determine the eventual activation sizes.
 import { pipelineDevice } from "./pipeline-runtime.ts";
-import { resolvePipeline } from "../loaders/hub.ts";
-import type { SupportedPipeline } from "../loaders/registry.ts";
 
 export interface PipelineAvailability {
   readonly ok: boolean;
@@ -10,10 +8,9 @@ export interface PipelineAvailability {
   readonly reason?: string;
 }
 
-export async function checkStreamedPipelineAvailability(pretrained_model_name_or_path: string, pipeline: SupportedPipeline,
-  options: { revision?: string; gguf_file?: string } = {}): Promise<PipelineAvailability> {
+export async function checkStreamedPipelineAvailability(checkpoint: Promise<unknown>): Promise<PipelineAvailability> {
   try {
-    await resolvePipeline(pretrained_model_name_or_path, pipeline, options);
+    await checkpoint;
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : String(error) };
   }

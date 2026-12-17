@@ -263,38 +263,18 @@ export class AutoencoderTinyCoder {
     });
   }
 
-  /** Encode planar pixels in [-1, 1] to channel-first latents at 1/16 resolution.
+  /** Host pixels are in [-1, 1]. The GPU resampler already produces the checkpoint's [0, 1] range.
    *  Submit GPU work before `consume` returns. The next encode can reuse the output buffer. */
-  async withEncodedLatents<T>(pixels: Float32Array, height: number, width: number,
+  async withEncodedLatents<T>(pixels: Float32Array | KernelGpuTensor, height: number, width: number,
     consume: (mode: KernelGpuTensor) => T): Promise<T> {
-    this.#checkEncodeShape(pixels.length, height, width);
-    // The checkpoint consumes [0, 1] pixels. Diffusers callers supply [-1, 1].
-    const normalized = new Float32Array(pixels.length);
-    for (let i = 0; i < pixels.length; ++i) normalized[i] = pixels[i] * 0.5 + 0.5;
-    return this.#encodeInput(normalized, height, width, consume);
-  }
-
-  /** Consume preprocessed GPU pixels in the checkpoint's [0, 1] range. */
-  async withEncodedUnitPixels<T>(pixels: KernelGpuTensor, height: number, width: number,
-    consume: (mode: KernelGpuTensor) => T): Promise<T> {
-    this.#checkEncodeShape(pixels.size, height, width);
-    const input = this.#context.fromGpuBuffer(pixels.buffer, {
-      dtype: "float32", byteOffset: pixels.byteOffset, shape: [1, this.#config.out_channels, height, width],
-    });
-    return this.#encodeInput(input, height, width, consume);
-  }
-
-  #checkEncodeShape(size: number, height: number, width: number): void {
-    if (this.#config.scale_factor_spatial !== 16) throw new Error("This release encodes with the 16x tiny autoencoders only");
-    if (size !== this.#config.out_channels * height * width || height % 16 || width % 16) {
-      throw new Error("Tiny autoencoder image shape mismatch");
-    }
-  }
-
-  #encodeInput<T>(pixels: Float32Array | KernelGpuTensor, height: number, width: number,
-    consume: (mode: KernelGpuTensor) => T): Promise<T> {
+    const { scale_factor_spatial: scale, out_channels: channels } = this.#config;
+    const size = pixels instanceof Float32Array ? pixels.length : pixels.size;
+    if (scale !== 16) throw new Error("This release encodes with the 16x tiny autoencoders only");
+    if (size !== channels * height * width || height % scale || width % scale) throw new Error("Tiny autoencoder image shape mismatch");
+    const x = pixels instanceof Float32Array ? pixels.map(v => v * 0.5 + 0.5)
+      : this.#context.fromGpuBuffer(pixels.buffer, { dtype: "float32", byteOffset: pixels.byteOffset, shape: [1, channels, height, width] });
     return this.#withGraph("encode", height, width, graph => {
-      graph.run({ x: pixels });
+      graph.run({ x });
       return consume(graph.outputs.y);
     });
   }

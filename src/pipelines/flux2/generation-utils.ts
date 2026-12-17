@@ -6,11 +6,11 @@ import { createGpuResourceScope } from "../../utils/gpu-resources.ts";
 import { makeGpuPhaseFences } from "./gpu-phase-fences.ts";
 import type { PipelineStage } from "../progress.ts";
 import {
-  FlowMatchEulerDiscreteScheduler,
+  type FlowMatchEulerDiscreteScheduler,
   computeEmpiricalMu,
-  type FlowMatchEulerConfig,
+  linearSigmas,
 } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
-import { normalizeFlux2ImageSize, type Flux2PackedLatents } from "../../models/flux2/latent-utils.ts";
+import type { Flux2PackedLatents } from "../../models/flux2/latent-utils.ts";
 
 interface Flux2Runtime {
   /** Resolves when all work submitted so far has completed. */
@@ -19,14 +19,6 @@ interface Flux2Runtime {
 
 /** A phase line of the generation, under the progress stage it belongs to. */
 export type Flux2PhaseLog = (stage: PipelineStage, message: string, step?: number, total?: number) => void;
-
-interface Flux2DenoisingSchedulerOptions {
-  height: number;
-  width: number;
-  numInferenceSteps: number;
-  /** Explicit sigmas; `mu` still follows `numInferenceSteps`, as in Diffusers. */
-  sigmas?: readonly number[] | null;
-}
 
 interface RunFlux2DenoisingStepsOptions {
   rt: Flux2Runtime;
@@ -37,7 +29,6 @@ interface RunFlux2DenoisingStepsOptions {
   imgIds: Float32Array;
   txtIds: Float32Array;
   latents: Pick<Flux2PackedLatents, "imageSeq" | "patchedC">;
-  numInferenceSteps?: number | null;
   logStep?: ((step: number, timestep: number) => void) | null;
   onStepEnd?: ((step: number, timestep: number, context: { latents: KernelGpuTensor }) => unknown | Promise<unknown>) | null;
   /** True completion callback: fires when step's GPU work has actually finished (non-blocking
@@ -52,35 +43,14 @@ interface DecodeFlux2PackedLatentsOptions {
   rt: Flux2Runtime;
   vae: Pick<AutoencoderKLFlux2Gpu, "decodeRgb">;
   hsPackedT: KernelGpuTensor;
-  latents: Pick<Flux2PackedLatents, "latentC" | "latentH" | "latentW">;
+  latents: Pick<Flux2PackedLatents, "latentH" | "latentW">;
   log?: Flux2PhaseLog | null;
 }
 
-export function makeFlux2DenoisingScheduler(
-  schedulerConfig: FlowMatchEulerConfig,
-  { height, width, numInferenceSteps, sigmas = null }: Flux2DenoisingSchedulerOptions,
-  scheduler = new FlowMatchEulerDiscreteScheduler(schedulerConfig),
-): FlowMatchEulerDiscreteScheduler {
-  const size = normalizeFlux2ImageSize(height, width);
-  const mu = computeEmpiricalMu((size.height / 16) * (size.width / 16), numInferenceSteps);
-  const schedule = sigmas ?? makeFlux2KleinSigmas(numInferenceSteps);
-  scheduler.setTimesteps({ numInferenceSteps: schedule.length, mu, sigmas: schedule });
-  return scheduler;
-}
-
-export function makeFlux2KleinSigmas(numInferenceSteps: number): Float32Array {
-  if (!Number.isInteger(numInferenceSteps) || numInferenceSteps <= 0) {
-    throw new Error("num_inference_steps must be a positive integer");
-  }
-  const sigmas = new Float32Array(numInferenceSteps);
-  if (numInferenceSteps === 1) {
-    sigmas[0] = 1.0;
-    return sigmas;
-  }
-  const end = 1.0 / numInferenceSteps;
-  const step = (end - 1.0) / (numInferenceSteps - 1);
-  for (let i = 0; i < numInferenceSteps; ++i) sigmas[i] = 1.0 + i * step;
-  return sigmas;
+/** FLUX.2 computes mu from the requested step count even with explicit sigmas. */
+export function setFlux2Timesteps(scheduler: FlowMatchEulerDiscreteScheduler, imageSeq: number, steps: number,
+  sigmas?: readonly number[] | null): void {
+  scheduler.setTimesteps({ mu: computeEmpiricalMu(imageSeq, steps), sigmas: sigmas ?? linearSigmas(steps) });
 }
 
 export async function runFlux2DenoisingSteps({
@@ -92,13 +62,12 @@ export async function runFlux2DenoisingSteps({
   imgIds,
   txtIds,
   latents,
-  numInferenceSteps = null,
   logStep = null,
   onStepEnd = null,
   onStepDone = null,
   signal = null,
 }: RunFlux2DenoisingStepsOptions): Promise<void> {
-  const steps = numInferenceSteps ?? scheduler.numInferenceSteps;
+  const steps = scheduler.numInferenceSteps;
   if (steps === null || scheduler.timesteps === null) throw new Error("scheduler.setTimesteps must be called before denoising");
   const fences = onStepDone ? makeGpuPhaseFences(rt) : null;
   const axpy = await pinnedKernel("com.xenova.Axpy");

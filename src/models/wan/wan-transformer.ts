@@ -25,6 +25,7 @@ import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGrap
 import type { ShardedSafeTensors } from "../../utils/safetensors/sharded-reader.ts";
 import { kernelGroup, pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
+import { timestepEmbedding } from "../embeddings.ts";
 import { requireWeight } from "../../loaders/component-weights.ts";
 
 const layers = kernelGroup({
@@ -133,17 +134,6 @@ export function wanTransformerWeightShapes(c: WanTransformerConfig): Record<stri
     if (c.cross_attn_norm) { out[`${p}.norm2.weight`] = [d]; out[`${p}.norm2.bias`] = [d]; }
     linear(`${p}.ffn.net.0.proj`, c.ffn_dim, d);
     linear(`${p}.ffn.net.2`, d, c.ffn_dim);
-  }
-  return out;
-}
-
-/** Diffusers' `get_timestep_embedding(flip_sin_to_cos=True, downscale_freq_shift=0)`, in float32 as torch computes it. */
-export function wanTimeEmbedding(timestep: number, dim: number): Float32Array {
-  const half = dim / 2, f = Math.fround, scale = f(-Math.log(10000)), out = new Float32Array(dim);
-  for (let j = 0; j < half; ++j) {
-    const angle = f(timestep * f(Math.exp(f(f(scale * j) / half))));
-    out[j] = Math.cos(angle);
-    out[half + j] = Math.sin(angle);
   }
   return out;
 }
@@ -274,7 +264,7 @@ export class WanTransformer {
       const outputOffset = c.num_layers * projectionWidth;
       for (let start = 0; start < pending.length; start += timeRows) {
         const count = Math.min(timeRows, pending.length - start);
-        for (let row = 0; row < count; ++row) embeddings.set(wanTimeEmbedding(pending[start + row]!, c.freq_dim), row * c.freq_dim);
+        for (let row = 0; row < count; ++row) embeddings.set(timestepEmbedding(pending[start + row]!, c.freq_dim, "float32"), row * c.freq_dim);
         const [, temb, projected] = await Promise.all([time.run({ time_embed: embeddings }),
           time.outputs.temb.read(), time.outputs.timestep_proj.read()]) as [void, Float32Array, Float32Array];
         for (let row = 0; row < count; ++row) {

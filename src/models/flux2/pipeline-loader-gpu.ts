@@ -77,14 +77,23 @@ export function flux2Stage<T extends { destroy(): void }>(
     return weights.use(async () => {
       const stop = callSignal ? AbortSignal.any([signal, callSignal]) : signal;
       const safeTensors = await open(stop);
+      let loaded: T | undefined;
+      let timings: Pick<LoadProgressEvent, "wallMs" | "hostMs"> | undefined;
       try {
-        current = await load({ safeTensors, signal: stop, checkPlan: files.sealed ? undefined : checkPlan,
+        loaded = await load({ safeTensors, signal: stop, checkPlan: files.sealed ? undefined : checkPlan,
           onProgress(event) {
-            if (event.phase === "loaded") report({ phase: "loaded", component, wallMs: event.wallMs, hostMs: event.hostMs });
+            if (event.phase === "loaded") timings = { wallMs: event.wallMs, hostMs: event.hostMs };
             else if (event.phase === "tensor") report({ phase: "download", component, processed: event.processed, total: event.total, name: event.name });
           },
         });
+        // The weight stream can finish before kernel resolution and GPU setup.
+        stop.throwIfAborted();
+        report({ component, phase: "loaded", ...timings });
+        current = loaded;
         return current;
+      } catch (error) {
+        loaded?.destroy();
+        throw error;
       } finally {
         await safeTensors.close();
       }

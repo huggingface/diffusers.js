@@ -9,6 +9,7 @@ import { ClassifierFreeGuidance, guidanceScale } from "../../guiders/guiders.ts"
 import type { RawImage } from "../../utils/raw-image.ts";
 import type { ComputeDtype } from "../../quantizers/quantization.ts";
 import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
+import { wanDtype } from "../../models/wan/wan-components.ts";
 import { WanPipeline, type WanComponents as Components, type WanPipelineCallOptions } from "../../pipelines/wan/wan-pipeline.ts";
 
 type LoadOptions = NonNullable<Parameters<typeof WanPipeline.from_pretrained>[1]>;
@@ -26,8 +27,9 @@ export class WanModularPipeline extends StandardModularPipeline<
 > {
   #guider = new ClassifierFreeGuidance({ guidance_scale: 5 });
 
-  private constructor(path: string, options: LoadOptions) {
+  private constructor(path: string, { transformer, ...options }: LoadOptions) {
     super(WanPipeline, path, options, ["scheduler"]);
+    if (transformer) super.update_components({ transformer });
   }
 
   static checkAvailability(...args: Parameters<typeof WanPipeline.checkAvailability>) {
@@ -42,17 +44,16 @@ export class WanModularPipeline extends StandardModularPipeline<
 
   /** Reuse the loaded pipeline unless the caller changes the denoiser precision. */
   override async load_components({ dtype }: { dtype?: ComputeDtype } = {}): Promise<void> {
-    if (dtype && this.loaded && this.loaded.transformer.dtype !== (dtype === "bfloat16" ? "float16" : dtype)) {
-      await this.dispose();
-    }
-    await this.load(dtype === undefined ? undefined : { dtype });
+    const precision = dtype && wanDtype(dtype, this.supplied("transformer"));
+    if (precision && this.loaded && this.loaded.transformer.dtype !== precision) await this.dispose();
+    await this.load(dtype && { dtype });
   }
 
   /** Diffusers' `update_components`. Once loaded, only the scheduler and guider can be replaced. */
   override update_components(components: Partial<Components> & { guider?: ClassifierFreeGuidance }): void {
     const { guider, ...rest } = components;
-    if (guider) this.#guider = guider;
     super.update_components(rest);
+    if (guider) this.#guider = guider;
   }
 
   get transformer() { return this.component("transformer"); }

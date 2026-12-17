@@ -1,6 +1,6 @@
 import type { KernelGpuTensor } from "@huggingface/kernels";
 import { createPipelineDevice, pipelineDevice, getPipelineIo } from "../pipeline-runtime.ts";
-import { Callable, type StepEndCallback } from "../callable.ts";
+import { Callable, checkDenoisingOptions, type DenoisingOptions } from "../callable.ts";
 import { resolveSnapshot } from "../../loaders/hub.ts";
 import { RawImage } from "../../utils/raw-image.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
@@ -14,10 +14,9 @@ import type { Generator } from "../../utils/generator.ts";
 import type { PipelineProgressCallback } from "../progress.ts";
 import { deviceContext, type StreamedLoadOptions } from "../streamed-pipeline.ts";
 
-const DEFAULT_REPO_ID = "prism-ml/bonsai-image-ternary-4B-mlx-2bit";
-
-/** The keyword arguments of Diffusers' `Flux2KleinPipeline.__call__` that this pipeline takes. */
-export interface Flux2KleinPipelineCallOptions {
+/** Arguments to `Flux2KleinPipeline.__call__`. Step callbacks receive packed latents
+ *  shaped `[(height / 16) * (width / 16), 128]` when requested. */
+export interface Flux2KleinPipelineCallOptions extends DenoisingOptions<Flux2KleinPipeline> {
   /** Required unless `prompt_embeds` is given; cannot pass both. */
   prompt?: string;
   /** Default 1024; rounded down to a multiple of 16 (minimum 16). */
@@ -39,14 +38,7 @@ export interface Flux2KleinPipelineCallOptions {
   prompt_embeds?: KernelGpuTensor;
   /** `"latent"` returns Diffusers' VAE latents: denormalized and unpatchified, `[32, height / 8, width / 8]`. */
   output_type?: "pil" | "latent";
-  /** Runs after submitting each step (zero-based). Request "latents" to wait for and read the
-   *  packed `[(height / 16) * (width / 16), 128]` latents. Returning `{ latents }` replaces them.
-   *  Use the "denoise" events from progress_callback to count completed GPU steps (one-based). */
-  callback_on_step_end?: StepEndCallback<Flux2KleinPipeline>;
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
   max_sequence_length?: 512;
-  /** Not in Diffusers: see PipelineProgressCallback. Bonsai's `detail` lines carry GPU residency. */
-  progress_callback?: PipelineProgressCallback;
   /**
    * Not in Diffusers: free the transformer once its last denoise step has run, BEFORE the VAE decode
    * allocates, so the peak is the larger of denoise and decode rather than their sum. The price is
@@ -55,9 +47,6 @@ export interface Flux2KleinPipelineCallOptions {
    * ONE-SHOT ONLY: the transformer is gone afterwards, and generating again on this pipeline throws.
    */
   release_transformer_before_decode?: boolean;
-  /** Not in Diffusers: stops the call between stages and denoising steps, rejecting with the signal's
-   *  reason. A denoising step already on the GPU finishes first. */
-  signal?: AbortSignal;
 }
 
 export interface Flux2PipelineOutput<TImages = RawImage[]> {
@@ -96,11 +85,6 @@ export interface Flux2KleinPipeline {
   (options: Flux2KleinPipelineCallOptions & { output_type?: "pil" }): Promise<Flux2PipelineOutput>;
 }
 
-/** Resolve a supported Hub ID or snapshot URL, using the default checkpoint for null. */
-function snapshotRoot(modelRootOrId: string | null, options: PipelineLoadOptions, files?: readonly string[]): Promise<string> {
-  return resolveSnapshot(modelRootOrId ?? DEFAULT_REPO_ID, { pipeline: "Flux2KleinPipeline", revision: options.revision, files });
-}
-
 /** Diffusers' `Flux2KleinPipeline`, for the Bonsai checkpoints. Browser loads use
  *  HTTP range requests for weights. */
 export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions], Promise<Flux2PipelineOutput<RawImage[] | Float32Array>>> {
@@ -112,7 +96,7 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
   static async checkAvailability(modelRootOrId: string, options: Pick<PipelineLoadOptions, "revision" | "fetch"> = {}): Promise<{ ok: boolean; reason?: string }> {
     let modelRoot: string;
     try {
-      modelRoot = await snapshotRoot(modelRootOrId, options);
+      modelRoot = await resolveSnapshot(modelRootOrId, { pipeline: "Flux2KleinPipeline", revision: options.revision });
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : String(error) };
     }
@@ -140,7 +124,7 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
   static async from_pretrained(modelRootOrId: string, options: PipelineLoadOptions = {}): Promise<Flux2KleinPipeline> {
     // Every file this load reads from the snapshot, before any of it is uploaded.
     const encoding = options.text_encoder !== null;
-    const modelRoot = await snapshotRoot(modelRootOrId, options, [
+    const modelRoot = await resolveSnapshot(modelRootOrId, { pipeline: "Flux2KleinPipeline", revision: options.revision, files: [
       "model_index.json",
       ...(options.scheduler ? [] : ["scheduler/scheduler_config.json"]),
       ...(encoding && !options.tokenizer ? Qwen2Tokenizer.files : []),
@@ -149,7 +133,7 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
         ? [`${Flux2Transformer2DModel.subfolder}/config.json`, `${Flux2Transformer2DModel.subfolder}/quantization_config.json`, `${Flux2Transformer2DModel.subfolder}/`]
         : []),
       ...(options.vae === undefined ? ["vae/config.json", "vae/"] : []),
-    ]);
+    ] });
     // On the caller's device the pipeline's context is the device's lasting one, so the states
     // `encode_prompt` leaves there outlive this pipeline. Its own device is released with it.
     const own = options.device ? undefined : await createPipelineDevice();
@@ -202,6 +186,7 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
 
   async _call(options: Flux2KleinPipelineCallOptions): Promise<Flux2PipelineOutput<RawImage[] | Float32Array>> {
     const gpuPipeline = this.#requireGpuPipeline();
+    checkDenoisingOptions(options);
     const { prompt, prompt_embeds, output_type = "pil" } = options;
     // As Diffusers' check_inputs.
     if (prompt !== undefined && prompt_embeds !== undefined) throw new Error("Cannot forward both `prompt` and `prompt_embeds`: pass one or the other");
