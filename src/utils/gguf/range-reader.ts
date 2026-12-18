@@ -15,7 +15,7 @@ import { CountedRanges, type RangeEntry } from "../io/chunking.ts";
 import { closeSources } from "../io/drain.ts";
 import type { ByteSource } from "../io/byte-source.ts";
 import { countReads, type ReadCounter } from "../io/counted-reads.ts";
-import type { DirectByteDestination } from "../io/direct-byte-destination.ts";
+import { wrapByteSource, type DirectByteDestination } from "../io/direct-byte-destination.ts";
 
 export const GGUF_LAZY_DB_NAME = "gguf-cache-v1";
 const MAX_CACHED_HEADER_BYTES = 32 << 20;
@@ -118,7 +118,7 @@ export class GGUFRangeReader implements GGUFTensorIndex {
 
   /** A separate plan, counter and signal for each pass. The owner keeps the source open. */
   borrow(wrap: (source: ByteSource) => ByteSource): GGUFRangeReader {
-    return new GGUFRangeReader(this.header, { ...wrap(this.source), async close() {} });
+    return new GGUFRangeReader(this.header, wrapByteSource(wrap(this.source), { async close() {} }));
   }
 
   get metadata(): GGUFMetadata {

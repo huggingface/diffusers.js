@@ -1,5 +1,5 @@
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
-import { GGML_TYPE, dequantizeGGUFTensor, dequantizeOrWidenGGUF } from "../utils/gguf/reader.ts";
+import { GGML_TYPE, dequantizeGGUFTensor } from "../utils/gguf/reader.ts";
 import { quantizeToQ8_0Blocks } from "../utils/gguf/block-dequant.ts";
 import { IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID } from "../utils/gguf/iq-grids.ts";
 import type { GGUFRangeReader } from "../utils/gguf/range-reader.ts";
@@ -9,8 +9,7 @@ import { float32ArrayToFloat16Bits } from "../utils/dtypes/float16.ts";
 import { pinnedKernel } from "../kernels/pinned-kernel.ts";
 import type { PinnedKernelContracts } from "../kernels/revisions.ts";
 import { planBlockQuantSourceChunks, TRANSCODE_BATCH_MAX_SOURCE_BYTES } from "../utils/gguf/block-chunks.ts";
-import { rollbackAndRethrow } from "../utils/cleanup-errors.ts";
-import type { GgufWeightMap, GgufWeights, GgufQuantWeight } from "./gguf-weights.ts";
+import type { GgufQuantWeight } from "./gguf-weights.ts";
 import { mappedWeight } from "./upload-weights.ts";
 
 /** How a GGUF block-quant type packs for the projection kernels. `pack` is the GgufBlockPack
@@ -152,53 +151,5 @@ export async function packKernelGgufWeight(context: KernelContext, batch: GgufPa
     throw error;
   } finally {
     grid?.destroy();
-  }
-}
-
-export async function readWeightMap<T extends { destroy(): void }>(source: GGUFRangeReader, mapped: GgufWeightMap, shaderF16: boolean,
-  upload: (dtype: "uint32" | "float32" | "float16", shape: readonly number[], data: Uint32Array | Float32Array | Uint16Array) => T,
-  packWeight: (name: string, shape: readonly number[], type: number) => Promise<Omit<GgufQuantWeight<T>, "blockOffset">>,
-  finishPacks?: () => Promise<void>,
-  signal?: AbortSignal,
-): Promise<GgufWeights<T>> {
-  const weights: GgufWeights<T> = { dense: {}, quant: {} };
-  const owned: T[] = [];
-  // Tensor by tensor below: in a browser the first download streams them all into the cache at once.
-  source.planSequentialReads([...mapped.keys()]);
-  try {
-    for (const [name, { shape, targets }] of mapped) {
-      signal?.throwIfAborted();
-      const info = source.info(name);
-      const dense = !PACK_LAYOUTS.has(info.type);
-      if (dense && targets.length !== 1) throw new Error(`GGUF ${name}: a dense fused tensor is not supported`);
-      if (dense) {
-        const raw = await source.tensorBytes(name, { signal });
-        let tensor: T;
-        if (info.type === GGML_TYPE.BF16) {
-          const bits = new Uint32Array(Math.ceil(info.elementCount / 2));
-          new Uint8Array(bits.buffer).set(raw);
-          tensor = upload("uint32", [bits.length], bits);
-        } else if (info.type === GGML_TYPE.F16 && shaderF16) {
-          // Preserve the stored half words for the graph to cast to float32.
-          tensor = upload("float16", [info.elementCount], new Uint16Array(raw.slice().buffer));
-        } else {
-          tensor = upload("float32", [info.elementCount], dequantizeOrWidenGGUF(info.type, raw));
-        }
-        owned.push(tensor);
-        for (const target of targets) weights.dense[target.name] = tensor;
-        continue;
-      }
-      const pack = await packWeight(name, shape, info.type);
-      owned.push(pack.bits, pack.scales);
-      for (const target of targets) {
-        weights.quant[target.name] = { ...pack, blockOffset: target.rowOffset * shape[1] / 32 };
-      }
-    }
-    await finishPacks?.();
-    return weights;
-  } catch (error) {
-    // Drain previously submitted ranges, preserving the original read or dispatch failure.
-    await finishPacks?.().catch(() => {});
-    rollbackAndRethrow(error, owned, (tensor) => tensor.destroy());
   }
 }

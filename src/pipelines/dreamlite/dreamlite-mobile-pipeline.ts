@@ -187,12 +187,11 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
     const promptEmbeds = await this.#encodePrompt(prompt, max_sequence_length);
 
     this.stage(options, "unet");
-    const u = this.unet.config;
     const latents = await this.#unet.run(async ({ weights, denoisers }, context) => {
       // The UNet sees the latents beside the edit image's, zeros for text-to-image, and predicts both halves.
       const shape: DreamLiteDenoiserShape = { height: latentH, width: 2 * latentW, outputWidth: latentW,
-        tokens: promptEmbeds.length / u.encoder_hid_dim, timeIds: [width, height] };
-      const model = await denoisers.getOrBuild(denoiserKey(shape), () => createDreamLiteDenoiser(context, u, weights, shape), { evictBeforeBuild: true });
+        tokens: promptEmbeds.length / this.unet.config.encoder_hid_dim, timeIds: [width, height] };
+      const model = await denoisers.getOrBuild(denoiserKey(shape), () => createDreamLiteDenoiser(context, this.unet, weights, shape), { evictBeforeBuild: true });
       await model.encode(promptEmbeds);
       const input = new Float32Array(2 * count);
       return denoise(this, options, schedule, noise, (latents, timestep) => {

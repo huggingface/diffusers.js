@@ -11,11 +11,11 @@ import type { ComputeDtype } from "../../quantizers/quantization.ts";
 import { float32ArrayToFloat16Bits } from "../../utils/dtypes/float.ts";
 import { readWanLora, type WanLoraAdapter } from "./wan-lora.ts";
 import { readComponentWeights, weightsFromShapes } from "../../loaders/component-weights.ts";
-import { destroyGgufWeights } from "../../loaders/gguf-weights.ts";
+import { destroyGgufWeights, loadKernelGgufFile, type GgufWeightMapper } from "../../loaders/gguf-weights.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
 import { UniPCMultistepScheduler, type UniPCMultistepConfig } from "../../schedulers/scheduling_unipc_multistep.ts";
 import { loadGgufEmbeddings } from "../../loaders/embedding-table.ts";
-import { encodeUmt5, loadUmt5Gguf, umt5GgufMap } from "../../models/wan/umt5-encoder.ts";
+import { encodeUmt5, umt5GgufMap } from "../../models/wan/umt5-encoder.ts";
 import { WanTransformer, loadWanTransformerWeights, wanTransformerWeightPlan, type WanTransformerLora } from "../../models/wan/wan-transformer.ts";
 import { WanVaeDecoder, wanVaeDecoderWeightShapes } from "../../models/wan/wan-vae.ts";
 import { loadVaeKernels } from "../../models/autoencoders/vae-layers.ts";
@@ -82,11 +82,7 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
   readonly vae: AutoencoderKLWan;
   readonly tokenizer: Tokenizer;
   scheduler: UniPCMultistepScheduler;
-  readonly #text = this.textEncoder(
-    reads => loadGgufEmbeddings(this.text_encoder.source.gguf_file, this.text_encoder.config.vocab_size, this.text_encoder.config.d_model, reads,
-      source => [...umt5GgufMap(source, this.text_encoder.config).keys()]),
-    (context, reads) => loadUmt5Gguf(context, this.text_encoder.source.gguf_file, this.text_encoder.config, reads),
-    destroyGgufWeights);
+  readonly #text;
   readonly #transformerPlan;
   readonly #residentTransformer = this.component("transformer", (context, reads) => {
     const { source, dtype } = this.transformer;
@@ -104,6 +100,13 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
     this.vae = components.vae;
     this.tokenizer = components.tokenizer;
     this.scheduler = components.scheduler;
+
+    const { config, source } = this.text_encoder;
+    const mapWeights: GgufWeightMapper = reader => umt5GgufMap(reader, config);
+    this.#text = this.textEncoder(
+      reads => loadGgufEmbeddings(source.gguf_file, config.vocab_size, config.d_model, reads, mapWeights),
+      (context, reads) => loadKernelGgufFile(context, source.gguf_file, mapWeights, { reads }),
+      destroyGgufWeights);
   }
 
   /** Check checkpoint support and WebGPU availability without fetching weights. */

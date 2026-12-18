@@ -3,7 +3,7 @@
 // embedding rows from the checkpoint. The layer weights stay in BF16.
 import { compileGraph, type KernelContext, type KernelGpuTensor } from "@huggingface/kernels";
 import { QWEN3_ATTENTION, qwen3LayerShapes, type Qwen3Config } from "../text_encoders/qwen3.ts";
-import { uploadWeights } from "../../loaders/upload-weights.ts";
+import { bf16ProjectionPlan, uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import { aceStepLayers, aceStepOps, qwen3Layer, rotaryTables } from "./ace-step-layers.ts";
 
@@ -13,7 +13,6 @@ export interface Qwen3TextConfig extends Qwen3Config {
   readonly rope_scaling?: unknown;
   readonly use_sliding_window?: boolean;
 }
-
 
 /** The checked config; transformers 5 saves `rope_parameters` where earlier versions saved `rope_theta` and `rope_scaling`. */
 export function qwen3TextConfig(json: Qwen3TextConfig & { readonly rope_parameters?: { readonly rope_type?: string; readonly rope_theta: number } }): Qwen3TextConfig {
@@ -26,17 +25,14 @@ export function qwen3TextConfig(json: Qwen3TextConfig & { readonly rope_paramete
 }
 
 /** Every tensor the layers read, by name; the embedding table is read row by row instead. */
-export function qwen3WeightShapes(c: Qwen3TextConfig): Record<string, readonly number[]> {
-  const shapes: Record<string, readonly number[]> = { "norm.weight": [c.hidden_size] };
-  for (let i = 0; i < c.num_hidden_layers; ++i) Object.assign(shapes, qwen3LayerShapes(`layers.${i}`, c));
-  return shapes;
+export function qwen3WeightPlan(c: Qwen3TextConfig) {
+  const { norms, projections } = qwen3LayerShapes("layers", c, 0, c.num_hidden_layers);
+  return bf16ProjectionPlan(projections, { ...norms, "norm.weight": [c.hidden_size] });
 }
 
-/** Upload the layers: the matrices as BF16 words, the norms widened to f32. */
-export function loadQwen3(context: KernelContext, files: ComponentWeightFiles, c: Qwen3TextConfig): Promise<Record<string, KernelGpuTensor>> {
-  const shapes = qwen3WeightShapes(c);
-  return readComponentWeights(files, "text_encoder", (source) =>
-    uploadWeights(context, source, shapes, { convert: (name) => shapes[name]!.length === 2 ? undefined : "float32" }));
+export function loadQwen3(context: KernelContext, files: ComponentWeightFiles, c: Qwen3TextConfig) {
+  const { shapes, convert } = qwen3WeightPlan(c);
+  return readComponentWeights(files, "text_encoder", source => uploadWeights(context, source, shapes, { convert }));
 }
 
 /** `last_hidden_state` `[seq, hidden_size]` of one unpadded prompt, from its embedding rows. */

@@ -48,7 +48,7 @@ export class QwenImage21VaeDecoder {
   readonly #config: QwenImage21VaeConfig;
   readonly #height: number;
   readonly #width: number;
-  readonly #plan: QwenImage21VaeBandPlan | null;
+  readonly bandPlan: QwenImage21VaeBandPlan | null;
 
   /** `maxActivationBytes` caps any single activation (default 2 GiB, and never more
    *  than the device's buffer limits); a whole-image decode that would exceed it runs
@@ -62,10 +62,8 @@ export class QwenImage21VaeDecoder {
     this.#width = width;
     const { maxBufferSize, maxStorageBufferBindingSize } = kernels.context.device.limits;
     const limit = Math.min(maxBufferSize, maxStorageBufferBindingSize);
-    this.#plan = qwenImage21VaeBandPlan(config, height, width, Math.min(limit, options.maxActivationBytes ?? 2 ** 31));
+    this.bandPlan = qwenImage21VaeBandPlan(config, height, width, Math.min(limit, options.maxActivationBytes ?? 2 ** 31));
   }
-
-  get bandPlan(): QwenImage21VaeBandPlan | null { return this.#plan; }
 
   /** Latents are already denormalized with checkpoint latents_std and latents_mean. */
   async decode(latents: Float32Array | KernelGpuTensor): Promise<Float32Array> {
@@ -89,11 +87,11 @@ export class QwenImage21VaeDecoder {
       throw new Error("Qwen-Image VAE latent shape mismatch");
     }
     const plane = qwenImage21VaeDecoderChannels(this.#config)[0] * this.#height * this.#width;
-    const decoder = await decoderOps(this.#kernels.context, this.#plan, plane, rgba);
+    const decoder = await decoderOps(this.#kernels.context, this.bandPlan, plane, rgba);
     const input = latents instanceof Float32Array ? latents : this.#kernels.context.fromGpuBuffer(latents.buffer, {
       dtype: "float32", byteOffset: latents.byteOffset, shape: [1, this.#config.z_dim, this.#height, this.#width],
     });
-    return this.#plan ? this.#decodeWindows(input, this.#plan, decoder) : this.#decodeWhole(input, decoder);
+    return this.bandPlan ? this.#decodeWindows(input, this.bandPlan, decoder) : this.#decodeWhole(input, decoder);
   }
 
   async #decodeWhole(latents: Float32Array | KernelGpuTensor, decoder: DecoderOps) {
@@ -179,7 +177,7 @@ export class QwenImage21VaeDecoder {
   /** `whole` decodes the image; `head` writes the feature map the windows read;
    *  `window` decodes one window of it. */
   #emit(g: KernelGraphBuilder, decoder: DecoderOps, input: KernelSymbolicTensor, part: "whole" | "head" | "window", features?: KernelGpuTensor) {
-    const c = this.#config, plan = this.#plan, { ops } = this.#kernels;
+    const c = this.#config, plan = this.bandPlan, { ops } = this.#kernels;
     const { conv, norm, resnet, attention } = vaeLayers(g, this.#kernels, qwenImage21VaeDecoderWeightShapes(c));
     const dims = qwenImage21VaeDecoderChannels(c);
     const upsTemporal = c.temperal_downsample.toReversed();

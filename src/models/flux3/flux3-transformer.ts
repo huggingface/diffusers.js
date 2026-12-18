@@ -36,8 +36,6 @@ export interface Flux3TransformerConfig {
 /** The model was trained with image row/column positions scaled by this (Flux3PrepareLatentsStep). */
 const FLUX3_IMAGE_ROPE_SCALE = 0.5;
 
-const BLOCK_PROJECTIONS = ["q_proj", "k_proj", "v_proj", "attn_out", "mlp_in", "mlp_out"] as const;
-
 /** Text-to-image weights `[out, in]` (or `[n]`), by GGUF name; reference-image modes are left out. */
 export function flux3TransformerWeightShapes(c: Flux3TransformerConfig): Record<string, readonly number[]> {
   const inner = c.num_attention_heads * c.attention_head_dim, mlp = Math.trunc(inner * c.mlp_ratio), hd = c.attention_head_dim;
@@ -58,9 +56,9 @@ export function flux3TransformerWeightShapes(c: Flux3TransformerConfig): Record<
     shapes["ref_time_in.out_layer.weight"] = [inner, inner];
   }
   const block = (prefix: string) => {
-    for (const name of BLOCK_PROJECTIONS) {
-      shapes[`${prefix}.${name}.weight`] = name === "mlp_in" ? [2 * mlp, inner] : name === "mlp_out" ? [inner, mlp] : [inner, inner];
-    }
+    for (const name of ["q_proj", "k_proj", "v_proj", "attn_out"]) shapes[`${prefix}.${name}.weight`] = [inner, inner];
+    shapes[`${prefix}.mlp_in.weight`] = [2 * mlp, inner];
+    shapes[`${prefix}.mlp_out.weight`] = [inner, mlp];
     shapes[`${prefix}.norm.query_norm.scale`] = [hd];
     shapes[`${prefix}.norm.key_norm.scale`] = [hd];
   };
@@ -71,7 +69,7 @@ export function flux3TransformerWeightShapes(c: Flux3TransformerConfig): Record<
 
 /** Upload the denoiser from a GGUF: quantized projections stay packed, BF16 and F32 tensors dense. */
 export function loadFlux3TransformerGguf(context: KernelContext, path: string, config: Flux3TransformerConfig,
-  reads?: ReadCounter): Promise<GgufWeights<KernelGpuTensor>> {
+  reads?: ReadCounter): Promise<GgufWeights> {
   return loadKernelGgufFile(context, path, source => identityGgufMap(source, flux3TransformerWeightShapes(config), "FLUX.3"), { reads });
 }
 
@@ -84,7 +82,7 @@ const flux3Ops = kernelGroup({
 type Tensor = KernelGpuTensor | KernelSymbolicTensor | { data: Float32Array; shape: readonly number[] };
 
 /** Compile one generation's denoiser for its prompt and image geometry. */
-export async function createFlux3Transformer(context: KernelContext, c: Flux3TransformerConfig, weights: GgufWeights<KernelGpuTensor>,
+export async function createFlux3Transformer(context: KernelContext, c: Flux3TransformerConfig, weights: GgufWeights,
   promptEmbeds: KernelGpuTensor, latentH: number, latentW: number, sample: KernelGpuTensor) {
   if (!c.flow_map) throw new Error("This FLUX.3 denoiser runs the step-distilled (flow_map) checkpoint");
   const [textSeq, width] = promptEmbeds.shape;

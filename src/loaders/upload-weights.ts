@@ -13,6 +13,12 @@ export function mappedWeight(context: KernelContext, size: number, dtype: "float
   return upload && { ...upload, bytes: upload.bytes.subarray(0, size), rollback: value => (value as KernelGpuTensor).destroy() };
 }
 
+/** Keep BF16 projections packed for matrix products. Biases, norms and tables use float32. */
+export function bf16ProjectionPlan(projections: Record<string, readonly [number, number]>, dense: Record<string, readonly number[]>) {
+  const convert = (name: string, dtype: SourceDtype) => dtype === "BF16" && Object.hasOwn(projections, name) ? undefined : "float32" as const;
+  return { shapes: { ...dense, ...projections }, convert };
+}
+
 /** Upload safetensors weights, each as its file bytes in packed words (two half values to a uint32)
  *  unless `convert` names the dtype it uploads as instead. `dtypes` are the file dtypes accepted.
  *  `convert` sees every tensor before any uploads. */

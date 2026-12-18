@@ -40,7 +40,7 @@ export type SamplingBuffers = { readonly sample: KernelGpuTensor } & (
 
 export interface QwenImage21TransformerOptions {
   readonly sampling: SamplingBuffers;
-  readonly quant?: Readonly<Record<string, GgufQuantWeight<KernelGpuTensor>>>;
+  readonly quant?: Readonly<Record<string, GgufQuantWeight>>;
   readonly lora?: LoraGpuLayers;
   /** The pipeline shares one packed GPU tensor across images, CFG branches and repeated edits. */
   readonly images?: { readonly placements: readonly QwenImage21ImagePlacement[]; readonly packed: KernelGpuTensor };
@@ -73,7 +73,7 @@ export class QwenImage21Transformer {
   readonly #context: KernelContext;
   readonly #config: QwenImage21TransformerConfig;
   readonly #weights: Record<string, KernelGpuTensor>;
-  readonly #quant: Readonly<Record<string, GgufQuantWeight<KernelGpuTensor>>>;
+  readonly #quant: Readonly<Record<string, GgufQuantWeight>>;
   readonly #lora: LoraGpuLayers;
   readonly #promptEmbeds: KernelGpuTensor;
   readonly #owned: KernelGpuTensor[] = [];

@@ -4,11 +4,10 @@
  * padded rows. Masked keys contribute nothing and UMT5's positions are relative, so the prompt's
  * own tokens encode to the same rows without the padding: only they run here. Every block has its
  * own relative position bias, a `[buckets, heads]` table gathered by bucket for each query-key pair. */
-import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
+import { compileGraph, type KernelContext, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { kernelGroup } from "../../kernels/pinned-kernel.ts";
-import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
+import { GGUF_EMBEDDING, identityGgufMap, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import { ggufProjections, projectionOps } from "../projections.ts";
-import type { ReadCounter } from "../../utils/io/counted-reads.ts";
 import type { GGUFTensorIndex } from "../../utils/gguf/reader.ts";
 
 const umt5Ops = kernelGroup({
@@ -31,15 +30,13 @@ export interface UMT5Config {
   dense_act_fn: string;
 }
 
-const UMT5_EMBEDDING = "token_embd.weight";
-
 /** The GGUF's tensors (llama.cpp's names) and their `[out, in]` shapes. */
 export function umt5WeightShapes(c: UMT5Config): Record<string, readonly number[]> {
   if (c.feed_forward_proj !== "gated-gelu" || c.dense_act_fn !== "gelu_new") {
     throw new Error("UMT5 encoder requires feed_forward_proj gated-gelu with dense_act_fn gelu_new");
   }
   const inner = c.num_heads * c.d_kv;
-  const out: Record<string, readonly number[]> = { [UMT5_EMBEDDING]: [c.vocab_size, c.d_model], "enc.output_norm.weight": [c.d_model] };
+  const out: Record<string, readonly number[]> = { [GGUF_EMBEDDING]: [c.vocab_size, c.d_model], "enc.output_norm.weight": [c.d_model] };
   for (let i = 0; i < c.num_layers; ++i) {
     const p = `enc.blk.${i}`;
     out[`${p}.attn_norm.weight`] = [c.d_model];
@@ -56,17 +53,7 @@ export function umt5WeightShapes(c: UMT5Config): Record<string, readonly number[
 
 export function umt5GgufMap(source: GGUFTensorIndex, c: UMT5Config) {
   if (source.metadata["general.architecture"] !== "t5encoder") throw new Error("UMT5 text encoder GGUF must have t5encoder architecture");
-  return identityGgufMap(source, umt5WeightShapes(c), "UMT5", UMT5_EMBEDDING);
-}
-
-/** Every layer's weights as GPU packs (dense F32 for the norms and bias tables). The embedding
- *  table stays packed in host memory. */
-export function loadUmt5Gguf(context: KernelContext, path: string, c: UMT5Config, reads?: ReadCounter): Promise<GgufWeights<KernelGpuTensor>> {
-  return loadKernelGgufFile(context, path, source => {
-    const mapped = umt5GgufMap(source, c);
-    mapped.delete(UMT5_EMBEDDING);
-    return mapped;
-  }, { reads });
+  return identityGgufMap(source, umt5WeightShapes(c), "UMT5", GGUF_EMBEDDING);
 }
 
 /** transformers' `_relative_position_bucket` for an encoder, of `key - query` for each pair,
@@ -82,7 +69,7 @@ export function umt5RelativeBuckets(seq: number, numBuckets: number, maxDistance
 }
 
 /** `last_hidden_state` of one unpadded prompt, `[seq, d_model]`, from its embedding rows. */
-export async function encodeUmt5(context: KernelContext, c: UMT5Config, { dense, quant }: GgufWeights<KernelGpuTensor>,
+export async function encodeUmt5(context: KernelContext, c: UMT5Config, { dense, quant }: GgufWeights,
   embeddings: Float32Array): Promise<Float32Array> {
   const D = c.d_model, heads = c.num_heads, inner = heads * c.d_kv, seq = embeddings.length / D;
   if (!Number.isInteger(seq) || seq <= 0) throw new Error("UMT5 prompt embedding shape mismatch");

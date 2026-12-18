@@ -14,80 +14,12 @@ import { assertSourceDtype, sourceBytesToFloat32 } from "../../utils/dtypes/floa
 import { kernelGroup } from "../../kernels/pinned-kernel.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, requireWeight, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
-
-/** `unet/config.json`: the fields this port reads; the others must keep the values the
- *  checkpoint uses, which `checkDreamLiteUNetConfig` enforces. */
-export interface DreamLiteUNetConfig {
-  readonly in_channels: number;
-  readonly out_channels: number;
-  readonly block_out_channels: readonly number[];
-  readonly down_block_types: readonly string[];
-  readonly up_block_types: readonly string[];
-  readonly mid_block_type: string;
-  readonly layers_per_block: number;
-  readonly transformer_layers_per_block: number | readonly number[];
-  readonly reverse_transformer_layers_per_block: readonly number[] | null;
-  readonly num_mid_layers: number;
-  /** The heads per block, under Diffusers' historical name. */
-  readonly attention_head_dim: number | readonly number[];
-  readonly num_attention_heads: null;
-  readonly num_kv_heads: number;
-  readonly cross_attention_dim: number;
-  readonly encoder_hid_dim: number;
-  readonly encoder_hid_dim_type: "text_proj_rms";
-  readonly addition_embed_type: "time";
-  readonly addition_time_embed_dim: number;
-  readonly projection_class_embeddings_input_dim: number;
-  readonly norm_num_groups: number;
-  readonly norm_eps: number;
-  readonly ff_mult: number;
-  readonly qk_norm: "rms_norm";
-  readonly use_sep_conv: true;
-  readonly use_linear_projection: true;
-  readonly flip_sin_to_cos: boolean;
-  readonly freq_shift: number;
-}
+import type { DreamLiteUNetModel } from "./dreamlite-components.ts";
 
 /** Diffusers' fixed epsilons: the transformers' GroupNorm, and the attention and text RMSNorms
  *  (its LayerNorms use their default, the same as the RMSNorms'). */
 const TRANSFORMER_NORM_EPS = 1e-6;
 const RMS_EPS = 1e-5;
-
-const BLOCKS: Readonly<Record<string, { attention: boolean; selfAttention: boolean }>> = {
-  DownBlock2D: { attention: false, selfAttention: false },
-  CrossAttnDownBlock2D: { attention: true, selfAttention: true },
-  CrossAttnDownRemoveSelfAttnBlock2D: { attention: true, selfAttention: false },
-  UpBlock2D: { attention: false, selfAttention: false },
-  CrossAttnUpBlock2D: { attention: true, selfAttention: true },
-  CrossAttnUpRemoveSelfAttnBlock2D: { attention: true, selfAttention: false },
-  CrossAttnUpRemoveSelfAttnBlock2DV1: { attention: true, selfAttention: false },
-};
-
-/** The checkpoint's architecture, or an error naming what this port does not run. */
-export function checkDreamLiteUNetConfig(c: DreamLiteUNetConfig): void {
-  const expected: Partial<Record<keyof DreamLiteUNetConfig | "time_embedding_type" | "resnet_time_scale_shift" | "class_embed_type"
-    | "time_cond_proj_dim" | "resnet_out_scale_factor" | "mid_block_scale_factor" | "dual_cross_attention" | "only_cross_attention"
-    | "center_input_sample" | "attention_type" | "num_class_embeds" | "time_embedding_act_fn" | "timestep_post_act", unknown>> = {
-    encoder_hid_dim_type: "text_proj_rms", addition_embed_type: "time", mid_block_type: "UNetMidBlock2DCrossAttn", qk_norm: "rms_norm",
-    use_sep_conv: true, use_linear_projection: true, num_attention_heads: null, time_embedding_type: "positional",
-    resnet_time_scale_shift: "default", class_embed_type: null, time_cond_proj_dim: null, resnet_out_scale_factor: 1, mid_block_scale_factor: 1,
-    dual_cross_attention: false, only_cross_attention: false, center_input_sample: false, attention_type: "default", num_class_embeds: null,
-    time_embedding_act_fn: null, timestep_post_act: null,
-  };
-  const config = c as unknown as Record<string, unknown>;
-  for (const [key, value] of Object.entries(expected)) {
-    if (key in config && config[key] !== value) throw new Error(`DreamLiteUNetModel: ${key} ${JSON.stringify(config[key])} is not supported`);
-  }
-  const levels = c.block_out_channels.length;
-  if (c.down_block_types.length !== levels || c.up_block_types.length !== levels) throw new Error("DreamLiteUNetModel: block types do not match block_out_channels");
-  for (const type of [...c.down_block_types, ...c.up_block_types]) {
-    if (!BLOCKS[type]) throw new Error(`DreamLiteUNetModel: block type ${type} is not supported`);
-  }
-  if (c.projection_class_embeddings_input_dim !== 2 * c.addition_time_embed_dim) throw new Error("DreamLiteUNetModel: time_ids must be (width, height)");
-}
-
-const perLevel = (value: number | readonly number[], levels: number): number[] =>
-  typeof value === "number" ? new Array<number>(levels).fill(value) : [...value];
 
 /** Diffusers' `Timesteps(channels, flip_sin_to_cos, freq_shift)` of each value, rounded as torch
  *  computes it in float32, the values' embeddings side by side. */
@@ -170,7 +102,7 @@ type HostTensor = { data: Float32Array; shape: number[] };
 type Kernels = Awaited<ReturnType<typeof ops>>;
 
 /** The UNet's layers over graph `g`, each named by its weights' prefix. */
-function unetLayers(g: KernelGraphBuilder, k: Kernels, c: DreamLiteUNetConfig, weights: Readonly<Record<string, KernelGpuTensor>>) {
+function unetLayers(g: KernelGraphBuilder, k: Kernels, c: DreamLiteUNetModel["config"], weights: Readonly<Record<string, KernelGpuTensor>>) {
   const weight = requireWeight(weights, "DreamLiteUNetModel");
   /** `x W^T + b` over token rows, the BF16 matrix widened exactly; `out` rows of `W` from `first`, with `bias` (null for none),
    *  then `residual` added, the activation, and the result times `factor`. */
@@ -238,15 +170,13 @@ export const denoiserKey = (s: DreamLiteDenoiserShape): string => `${s.height}x$
  * and computes what the following forwards read of them; each `forward` takes the latents and a timestep and
  * resolves to the prediction `[out_channels, height, outputWidth]`.
  */
-export async function createDreamLiteDenoiser(gpu: KernelContext, c: DreamLiteUNetConfig, weights: Readonly<Record<string, KernelGpuTensor>>,
+export async function createDreamLiteDenoiser(gpu: KernelContext, model: DreamLiteUNetModel, weights: Readonly<Record<string, KernelGpuTensor>>,
   { height, width, outputWidth, tokens, timeIds }: DreamLiteDenoiserShape) {
+  const { config: c, blocks: { down, up } } = model;
   // The timestep sinusoid is as wide as the first block, its embedding four times that.
-  const timeChannels = c.block_out_channels[0]!, timeEmbedDim = 4 * timeChannels;
+  const timeChannels = down[0].out, timeEmbedDim = 4 * timeChannels;
   if (!Number.isInteger(tokens) || tokens <= 0) throw new Error("DreamLiteUNetModel input shape mismatch");
   const k = await ops(), kvHeads = c.num_kv_heads;
-  const levels = c.block_out_channels.length;
-  const heads = perLevel(c.attention_head_dim, levels), layers = perLevel(c.transformer_layers_per_block, levels);
-  const upLayers = c.reverse_transformer_layers_per_block ? [...c.reverse_transformer_layers_per_block] : [...layers].reverse();
 
   // The text states' projection, and from it each cross-attention's keys and values, depend on the
   // prompt alone: a graph of their own computes them once for a call's steps.
@@ -324,31 +254,29 @@ export async function createDreamLiteDenoiser(gpu: KernelContext, c: DreamLiteUN
 
     let x = conv("conv_in", inputs.sample!);
     const skips: Tensor[] = [x];
-    c.down_block_types.forEach((type, level) => {
-      const block = BLOCKS[type]!, out = c.block_out_channels[level]!;
+    down.forEach(({ out, heads, depth, attention }, level) => {
       for (let i = 0; i < c.layers_per_block; ++i) {
         x = resnet(`down_blocks.${level}.resnets.${i}`, x, out);
-        if (block.attention) x = transformer(`down_blocks.${level}.attentions.${i}`, x, heads[level]!, layers[level]!, block.selfAttention);
+        if (attention !== "none") x = transformer(`down_blocks.${level}.attentions.${i}`, x, heads, depth, attention === "both");
         skips.push(x);
       }
-      if (level < levels - 1) skips.push(x = conv(`down_blocks.${level}.downsamplers.0.conv`, x, { stride: 2 }));
+      if (level < down.length - 1) skips.push(x = conv(`down_blocks.${level}.downsamplers.0.conv`, x, { stride: 2 }));
     });
 
-    const deepest = c.block_out_channels[levels - 1]!;
-    x = resnet("mid_block.resnets.0", x, deepest);
+    const mid = down.at(-1)!;
+    x = resnet("mid_block.resnets.0", x, mid.out);
     for (let i = 0; i < c.num_mid_layers; ++i) {
-      x = transformer(`mid_block.attentions.${i}`, x, heads[levels - 1]!, layers[levels - 1]!, true);
-      x = resnet(`mid_block.resnets.${i + 1}`, x, deepest);
+      x = transformer(`mid_block.attentions.${i}`, x, mid.heads, mid.depth, true);
+      x = resnet(`mid_block.resnets.${i + 1}`, x, mid.out);
     }
 
-    c.up_block_types.forEach((type, i) => {
-      const block = BLOCKS[type]!, level = levels - 1 - i, out = c.block_out_channels[level]!;
+    up.forEach(({ out, heads, depth, attention }, i) => {
       for (let j = 0; j <= c.layers_per_block; ++j) {
         const skip = skips.pop()!;
         x = resnet(`up_blocks.${i}.resnets.${j}`, g.op(k.concat, { inputs: [x, skip] }, { attrs: { axis: 0 } }).concat_result, out);
-        if (block.attention) x = transformer(`up_blocks.${i}.attentions.${j}`, x, heads[level]!, upLayers[i]!, block.selfAttention);
+        if (attention !== "none") x = transformer(`up_blocks.${i}.attentions.${j}`, x, heads, depth, attention === "both");
       }
-      if (level > 0) {
+      if (i < up.length - 1) {
         // Nearest upsampling to the next skip's size (twice this one's, unless a downsampling rounded up), then a 3x3 convolution.
         const [, H, W] = skips.at(-1)!.shape as [number, number, number], [C, h, w] = x.shape as [number, number, number];
         const name = `up_blocks.${i}.upsamplers.0.conv`;

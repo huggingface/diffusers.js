@@ -6,7 +6,7 @@
 // inference). A stride-2 ConvTranspose1d (a matmul, then the pairs back to frames) predicts the
 // velocity. One graph serves a call's steps; activations are f32 and the BF16 matrices widen exactly.
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { uploadWeights } from "../../loaders/upload-weights.ts";
+import { bf16ProjectionPlan, uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import { timestepEmbedding } from "../embeddings.ts";
 import { aceStepLayers, aceStepOps, DIFFUSERS_ATTENTION, readBf16AsFloat32, rotaryTables, slidingWindowMask, type HostTensor, type Tensor } from "./ace-step-layers.ts";
@@ -37,34 +37,39 @@ export interface AceStepTransformerConfig {
 const TIME_CHANNELS = 256;
 const TIME_SCALE = 1000;
 
-export function aceStepTransformerWeightShapes(c: AceStepTransformerConfig): Record<string, readonly number[]> {
+export function aceStepTransformerWeightPlan(c: AceStepTransformerConfig) {
   if (c.attention_bias) throw new Error("AceStepTransformer1DModel: attention biases are not supported");
   const d = c.hidden_size, hd = c.head_dim, q = c.num_attention_heads * hd, kv = c.num_key_value_heads * hd, inter = c.intermediate_size;
-  const shapes: Record<string, readonly number[]> = {
+  const dense: Record<string, readonly number[]> = {
     "scale_shift_table": [1, 2, d], "norm_out.weight": [d],
-    "condition_embedder.weight": [d, c.encoder_hidden_size ?? d], "condition_embedder.bias": [d],
     "proj_in_conv.weight": [d, c.in_channels, c.patch_size], "proj_in_conv.bias": [d],
     "proj_out_conv.weight": [d, c.audio_acoustic_hidden_dim, c.patch_size], "proj_out_conv.bias": [c.audio_acoustic_hidden_dim],
   };
+  const projections: Record<string, readonly [number, number]> = {};
+  function linear(name: string, out: number, input: number) {
+    projections[`${name}.weight`] = [out, input];
+    dense[`${name}.bias`] = [out];
+  }
+  linear("condition_embedder", d, c.encoder_hidden_size ?? d);
   for (const t of ["time_embed", "time_embed_r"]) {
-    Object.assign(shapes, {
-      [`${t}.linear_1.weight`]: [d, TIME_CHANNELS], [`${t}.linear_1.bias`]: [d], [`${t}.linear_2.weight`]: [d, d], [`${t}.linear_2.bias`]: [d],
-      [`${t}.time_proj.weight`]: [6 * d, d], [`${t}.time_proj.bias`]: [6 * d],
-    });
+    linear(`${t}.linear_1`, d, TIME_CHANNELS);
+    linear(`${t}.linear_2`, d, d);
+    linear(`${t}.time_proj`, 6 * d, d);
   }
   for (let i = 0; i < c.num_hidden_layers; ++i) {
     const p = `layers.${i}`;
-    Object.assign(shapes, { [`${p}.self_attn_norm.weight`]: [d], [`${p}.cross_attn_norm.weight`]: [d], [`${p}.mlp_norm.weight`]: [d],
-      [`${p}.scale_shift_table`]: [1, 6, d] });
-    for (const a of ["self_attn", "cross_attn"]) {
-      Object.assign(shapes, {
-        [`${p}.${a}.to_q.weight`]: [q, d], [`${p}.${a}.to_k.weight`]: [kv, d], [`${p}.${a}.to_v.weight`]: [kv, d],
-        [`${p}.${a}.to_out.0.weight`]: [d, q], [`${p}.${a}.norm_q.weight`]: [hd], [`${p}.${a}.norm_k.weight`]: [hd],
-      });
+    dense[`${p}.scale_shift_table`] = [1, 6, d];
+    for (const name of ["self_attn", "cross_attn", "mlp"]) dense[`${p}.${name}_norm.weight`] = [d];
+    for (const a of [`${p}.self_attn`, `${p}.cross_attn`]) {
+      projections[`${a}.to_q.weight`] = [q, d];
+      for (const name of ["to_k", "to_v"]) projections[`${a}.${name}.weight`] = [kv, d];
+      projections[`${a}.to_out.0.weight`] = [d, q];
+      for (const name of ["norm_q", "norm_k"]) dense[`${a}.${name}.weight`] = [hd];
     }
-    Object.assign(shapes, { [`${p}.mlp.gate_proj.weight`]: [inter, d], [`${p}.mlp.up_proj.weight`]: [inter, d], [`${p}.mlp.down_proj.weight`]: [d, inter] });
+    for (const name of ["gate_proj", "up_proj"]) projections[`${p}.mlp.${name}.weight`] = [inter, d];
+    projections[`${p}.mlp.down_proj.weight`] = [d, inter];
   }
-  return shapes;
+  return bf16ProjectionPlan(projections, dense);
 }
 
 /** The patch convolutions, rearranged on the host. */
@@ -75,13 +80,11 @@ const PATCH_CONVS = ["proj_in_conv.weight", "proj_out_conv.weight", "proj_out_co
  *  reads `(frame, channel)`, `proj_out` `[patch * out, hidden]` writes `(frame, channel)`. */
 export function loadAceStepTransformer(context: KernelContext, files: ComponentWeightFiles,
   c: AceStepTransformerConfig): Promise<Record<string, KernelGpuTensor>> {
-  const all = aceStepTransformerWeightShapes(c);
+  const { shapes: all, convert } = aceStepTransformerWeightPlan(c);
   const shapes = Object.fromEntries(Object.entries(all).filter(([name]) => !PATCH_CONVS.includes(name)));
   const d = c.hidden_size, p = c.patch_size, inC = c.in_channels, outC = c.audio_acoustic_hidden_dim;
   return readComponentWeights(files, "transformer", async (source) => {
-    const weights = await uploadWeights(context, source, shapes, {
-      convert: (name) => name.endsWith(".weight") && shapes[name]!.length === 2 ? undefined : "float32",
-    });
+    const weights = await uploadWeights(context, source, shapes, { convert });
     try {
       const [input, output, bias] = await Promise.all(PATCH_CONVS.map((name) => readBf16AsFloat32(source, name, all[name]!)));
       // Conv1d `[hidden, channel, frame]`; ConvTranspose1d `[hidden, channel, frame]`.

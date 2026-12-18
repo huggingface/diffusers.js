@@ -32,8 +32,8 @@ import { loadQwenImage21VisionEncoder, qwenImage21VisionConfig, type QwenImage21
 import { QwenImage21Conditions, type ConditionImage, type ConditionVae, type EncodedPrompt } from "./qwen-image21-conditioning.ts";
 import { tokenizeQwenImage21Prompt } from "./qwen-image21-prompt.ts";
 import { readComponentWeights } from "../../loaders/component-weights.ts";
-import { loadQwenKernelGguf, qwenTextGgufMap, validateQwenImage21Gguf } from "../../models/qwenimage21/qwen-image21-gguf.ts";
-import { destroyGgufWeights, type GgufWeights } from "../../loaders/gguf-weights.ts";
+import { qwenImage21GgufMap, qwenTextGgufMap } from "../../models/qwenimage21/qwen-image21-gguf.ts";
+import { destroyGgufWeights, loadKernelGgufFile, type GgufWeightMapper, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
 
 /** Stream one text layer per group to bound temporary memory during upload and offload. */
@@ -240,12 +240,13 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
     const destinations = (context: KernelContext, states: KernelGpuTensor[]) =>
       ({ outputs: states.map(t => context.fromGpuBuffer(t.buffer, t)) });
     if (gguf) {
+      const mapWeights: GgufWeightMapper = reader => qwenTextGgufMap(reader, c);
       const encoder = this.textEncoder(async reads => {
-        const rows = await loadGgufEmbeddings(gguf, c.vocab_size, c.hidden_size, reads, source => [...qwenTextGgufMap(source, c).keys()]);
+        const rows = await loadGgufEmbeddings(gguf, c.vocab_size, c.hidden_size, reads, mapWeights);
         // GGUF replaces the language layers only. Prepare the vision tower from the snapshot.
         if (this.cpuPlacement && this.#vision) await readComponentWeights({ ...this.#visionFiles, reads }, "text_encoder", async () => {});
         return rows;
-      }, (context, reads) => loadQwenKernelGguf(context, gguf, "text_encoder", c, reads), destroyGgufWeights);
+      }, (context, reads) => loadKernelGgufFile(context, gguf, mapWeights, { reads }), destroyGgufWeights);
       return {
         preload: encoder.preload,
         encode: (prompts: Qwen3VLTextPrompt[], states: KernelGpuTensor[]) => encoder.run(({ dense, quant }, context) =>
@@ -269,7 +270,7 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
       const { source, config } = this.transformer;
       const shapes = qwenImage21TransformerWeightShapes(config);
       await this.prepare("transformer", "gguf" in source
-        ? { ...source, selectGguf: gguf => [...validateQwenImage21Gguf(gguf, "transformer", shapes).keys()] }
+        ? { ...source, selectGguf: gguf => [...qwenImage21GgufMap(gguf, shapes).keys()] }
         : { ...source, select: () => Object.keys(shapes) });
     } else {
       const context = await this.#transformerContext.use();
@@ -289,11 +290,12 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
 
   /** The denoiser's dense and quantized weights, from the snapshot or its GGUF. */
   #loadTransformer(context: KernelContext): Promise<GgufWeights> {
-    const c = this.transformer.config, source = this.transformer.source;
+    const { source, config } = this.transformer;
+    const shapes = qwenImage21TransformerWeightShapes(config);
     return this.stream("transformer", async (reads) => "gguf" in source
-      ? loadQwenKernelGguf(context, source.gguf, "transformer", c, reads)
+      ? loadKernelGgufFile(context, source.gguf, reader => qwenImage21GgufMap(reader, shapes), { reads })
       : { dense: await readComponentWeights({ ...source, reads }, "transformer",
-        weights => uploadWeights(context, weights, qwenImage21TransformerWeightShapes(c))), quant: {} }, destroyGgufWeights);
+        weights => uploadWeights(context, weights, shapes)), quant: {} }, destroyGgufWeights);
   }
 
   /**

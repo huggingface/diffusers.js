@@ -9,11 +9,11 @@ import { checkStreamedPipelineAvailability, type PipelineAvailability } from "..
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { weightsFromShapes } from "../../loaders/component-weights.ts";
 import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
-import { encodeQwen3, loadQwen3, qwen3WeightShapes } from "../../models/ace_step/qwen3-text-encoder.ts";
+import { encodeQwen3, loadQwen3, qwen3WeightPlan } from "../../models/ace_step/qwen3-text-encoder.ts";
 import {
-  aceStepConditionEncoderWeightShapes, encodeAceStepConditions, loadAceStepConditionEncoder, readAceStepSilenceLatent, SILENCE,
+  aceStepConditionEncoderWeightPlan, encodeAceStepConditions, loadAceStepConditionEncoder, SILENCE,
 } from "../../models/ace_step/ace-step-condition-encoder.ts";
-import { aceStepTransformerWeightShapes, createAceStepDenoiser, loadAceStepTransformer } from "../../models/ace_step/ace-step-transformer.ts";
+import { aceStepTransformerWeightPlan, createAceStepDenoiser, loadAceStepTransformer } from "../../models/ace_step/ace-step-transformer.ts";
 import { autoencoderOobleckDecoderShapes, decodeOobleck, loadAutoencoderOobleckDecoder, oobleckHopLength } from "../../models/ace_step/autoencoder-oobleck.ts";
 import { AceStepTransformer1DModel, AceStepConditionEncoder, Qwen3Model, AutoencoderOobleck } from "../../models/ace_step/ace-step-components.ts";
 
@@ -108,16 +108,12 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
   readonly #text = this.textEncoder(
     reads => {
       const name = "embed_tokens.weight";
-      const files = weightsFromShapes(this.text_encoder, qwen3WeightShapes, name);
+      const files = weightsFromShapes(this.text_encoder, c => qwen3WeightPlan(c).shapes, name);
       return loadBf16Embeddings({ ...files, reads }, name, this.text_encoder.config);
     },
     (context, reads) => loadQwen3(context, { ...this.text_encoder.source, reads }, this.text_encoder.config));
-  readonly #condition = this.component("condition_encoder", async (context, reads) => {
-    const { source, config } = this.condition_encoder;
-    const files = { ...source, reads };
-    const weights = await loadAceStepConditionEncoder(context, files, config);
-    return { weights, silence: await readAceStepSilenceLatent(files, config) };
-  });
+  readonly #condition = this.component("condition_encoder", (context, reads) =>
+    loadAceStepConditionEncoder(context, { ...this.condition_encoder.source, reads }, this.condition_encoder.config));
   readonly #transformer = this.component("transformer", (context, reads) =>
     loadAceStepTransformer(context, { ...this.transformer.source, reads }, this.transformer.config));
   readonly #vae = this.component("vae", (context, reads) =>
@@ -163,8 +159,8 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
     const pipe = new AceStepPipeline(components, options);
     return pipe.attach(async () => {
       await pipe.#text.preload();
-      await pipe.#condition.preload(weightsFromShapes(pipe.condition_encoder, aceStepConditionEncoderWeightShapes, SILENCE));
-      await pipe.#transformer.preload(weightsFromShapes(pipe.transformer, aceStepTransformerWeightShapes));
+      await pipe.#condition.preload(weightsFromShapes(pipe.condition_encoder, c => aceStepConditionEncoderWeightPlan(c).shapes, SILENCE));
+      await pipe.#transformer.preload(weightsFromShapes(pipe.transformer, c => aceStepTransformerWeightPlan(c).shapes));
       await pipe.#vae.preload(weightsFromShapes(pipe.vae, autoencoderOobleckDecoderShapes));
     });
   }

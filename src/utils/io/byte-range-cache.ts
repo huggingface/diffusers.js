@@ -4,8 +4,8 @@
 import { errorMessage, toArrayBuffer } from "./bytes.ts";
 import { probeRemoteResource } from "./http-byte-source.ts";
 import type { ResourceReadOptions } from "./resource-url.ts";
-import type { ByteRangeOptions, ByteSource } from "./byte-source.ts";
-import { DirectByteReadUnavailableError } from "./direct-byte-destination.ts";
+import type { ByteSource } from "./byte-source.ts";
+import { wrapByteSource } from "./direct-byte-destination.ts";
 
 const DB_STORE_NAME = "chunks";
 const META_STORE_NAME = "meta";
@@ -39,13 +39,12 @@ export function withByteRangeCache(
   source: ByteSource,
   { cache, cacheKey = source.url, force = false }: { cache: ByteRangeCache; cacheKey?: string; force?: boolean },
 ): ByteSource {
-  const wrapped: ByteSource = {
-    ...source,
+  return wrapByteSource(source, {
     writeTensorAcceptsEphemeralBytes:
       cache.acceptsEphemeralBytes === true ? true : undefined,
     retainsWrittenTensors: true,
     readTensorInto: !force && cache.getInto ? cache.getInto.bind(cache, cacheKey) : undefined,
-    async readTensor(begin: number, end: number): Promise<Uint8Array | null> {
+    async readTensor(begin, end) {
       if (force) return null;
       try {
         return await cache.get(cacheKey, begin, end);
@@ -54,7 +53,7 @@ export function withByteRangeCache(
         return null;
       }
     },
-    async writeTensor(begin: number, end: number, bytes: Uint8Array): Promise<boolean> {
+    async writeTensor(begin, end, bytes) {
       try {
         // Store a tight copy (the slice may be a view into a larger coalesced chunk buffer).
         const copy = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : new Uint8Array(bytes);
@@ -65,35 +64,7 @@ export function withByteRangeCache(
         return false;
       }
     },
-  };
-  if (source.readRangeInto) {
-    wrapped.readRangeInto = async (
-      begin: number,
-      end: number,
-      destination: Uint8Array,
-      options?: ByteRangeOptions,
-    ): Promise<void> => {
-      const readRangeInto = source.readRangeInto;
-      if (!readRangeInto) {
-        delete wrapped.readRangeInto;
-        throw new DirectByteReadUnavailableError(
-          "The wrapped source disabled direct response-body reads",
-        );
-      }
-      try {
-        await readRangeInto.call(source, begin, end, destination, options);
-      } finally {
-        // Some transports learn only from the first response that direct
-        // caller-owned storage is unavailable. Mirror that dynamic capability
-        // change through cache wrappers so later chunks do not reopen mapped
-        // destinations around an already-disabled source.
-        if (!source.readRangeInto) delete wrapped.readRangeInto;
-      }
-    };
-  } else {
-    delete wrapped.readRangeInto;
-  }
-  return wrapped;
+  });
 }
 
 const _dbPromises = new Map<string, Promise<IDBDatabase>>();

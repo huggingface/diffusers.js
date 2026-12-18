@@ -246,22 +246,16 @@ export function loadQwen3VLEmbeddings(files: ComponentWeightFiles, c: Qwen3VLTex
 
 /** Weights for decoder layers [first, end). Embedding rows are read separately. */
 export function qwen3VLDecoderShapes(c: Qwen3VLTextConfig, first = 0, end = c.num_hidden_layers): Record<string, readonly number[]> {
-  const out: Record<string, readonly number[]> = {};
-  for (let i = first; i < end; ++i) Object.assign(out, qwen3LayerShapes(`model.language_model.layers.${i}`, c));
-  return out;
+  const { norms, projections } = qwen3LayerShapes("model.language_model.layers", c, first, end);
+  return { ...norms, ...projections };
 }
 
 /** Load the decoder through the last requested layer. Qwen3VLModel omits the outer
  *  `model.` prefix used by Qwen3VLForConditionalGeneration and the shared graph. */
 export function qwen3VLNf4Plan(config: Qwen3VLTextConfig, layerCount: number) {
-  const quant: Record<string, readonly [number, number]> = {}, dense: Record<string, { shape: readonly number[] }> = {};
-  for (let i = 0; i < layerCount; ++i) {
-    for (const [name, shape] of Object.entries(qwen3LayerShapes(`language_model.layers.${i}`, config))) {
-      if (shape.length === 2) quant[name] = shape;
-      else dense[name] = { shape };
-    }
-  }
-  return { quant, dense, rename: (name: string) => `model.${name}` };
+  const { norms, projections } = qwen3LayerShapes("language_model.layers", config, 0, layerCount);
+  const dense = Object.fromEntries(Object.entries(norms).map(([name, shape]) => [name, { shape }]));
+  return { quant: projections, dense, rename: (name: string) => `model.${name}` };
 }
 
 export async function loadQwen3VLNf4(context: KernelContext, files: ComponentWeightFiles, config: Qwen3VLTextConfig, layerCount: number) {
@@ -310,8 +304,8 @@ export class Qwen3VLTextEncoder {
   encodeResident(prompts: readonly Qwen3VLTextPrompt[], layersPerGroup: number): Promise<Float32Array[]>;
   encodeResident(prompts: readonly Qwen3VLTextPrompt[], layersPerGroup: number, destinations: HiddenStateDestinations): Promise<void>;
   encodeResident(prompts: readonly Qwen3VLTextPrompt[], layersPerGroup: number, destinations?: HiddenStateDestinations): Promise<Float32Array[] | void> {
-    const shapes = qwen3VLDecoderShapes(this.#config);
-    const hasDenseMatrix = Object.keys(this.#weights).some(name => shapes[name]?.length === 2);
+    const { projections } = qwen3LayerShapes("model.language_model.layers", this.#config, 0, this.#config.num_hidden_layers);
+    const hasDenseMatrix = Object.keys(projections).some(name => Object.hasOwn(this.#weights, name));
     return this.encodeStreamed(prompts, async () => this.#weights,
       hasDenseMatrix ? layersPerGroup : Math.max(1, this.#config.num_hidden_layers), destinations, () => {});
   }

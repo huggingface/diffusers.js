@@ -26,7 +26,7 @@ type Tensor = KernelGpuTensor | KernelSymbolicTensor;
 
 export function transformerProjections(g: KernelGraphBuilder, ops: TransformerOps,
   weights: Readonly<Record<string, KernelGpuTensor>>, shapes: Readonly<Record<string, readonly number[]>>,
-  quant: Readonly<Record<string, GgufQuantWeight<KernelGpuTensor>>>, lora: LoraGpuLayers) {
+  quant: Readonly<Record<string, GgufQuantWeight>>, lora: LoraGpuLayers) {
   const projection = ggufProjections(g, ops, weights, quant, { model: "Qwen-Image" });
   function project(name: string, x: Tensor, y?: Tensor, blockProjection = false) {
     const key = `${name}.weight`, shape = shapes[key], inFeatures = shape[1];
