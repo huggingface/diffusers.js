@@ -2,7 +2,7 @@
 import { Template } from "@huggingface/jinja";
 import { Tokenizer } from "@huggingface/tokenizers";
 import { getPipelineIo } from "../../pipelines/pipeline-runtime.ts";
-import { pipelineIoOptions } from "./pipeline-loader-gpu.ts";
+import { pipelineIoOptions } from "../../pipelines/flux2/stage.ts";
 import { ComponentBase, readJson, resolveComponentSnapshot, type FromPretrainedOptions } from "../../loaders/hub.ts";
 import type { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import type { ResourceReadOptions, ResourceRoot, ResourceRootIo } from "../../utils/model-io/resource-root-io.ts";

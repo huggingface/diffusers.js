@@ -7,7 +7,7 @@ import { Flux2Transformer2DModelGpu } from "../../models/flux2/flux2-transformer
 import { AutoencoderKLFlux2Gpu } from "../../models/autoencoders/autoencoder_kl_flux2_gpu.ts";
 import { AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
 import { Flux2Transformer2DModel, Qwen3ForCausalLM, textEncoderFiles, transformerFiles, type ReadJson } from "../../models/flux2/flux2-components.ts";
-import { pipelineIoOptions } from "../../models/flux2/pipeline-loader-gpu.ts";
+import { pipelineIoOptions } from "./stage.ts";
 import type { ResourceReadOptions, ResourceRoot, ResourceRootIo } from "../../utils/model-io/resource-root-io.ts";
 import type { LazySafeTensors } from "../../utils/safetensors/lazy-reader.ts";
 import type { DeviceCapabilities } from "../../utils/device.ts";

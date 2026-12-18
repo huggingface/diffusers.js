@@ -1,10 +1,10 @@
 import { ComponentCheckpoints, pipelineReads } from "../../loaders/checkpoints.ts";
 import { ResidentWeights } from "../../loaders/resident-weights.ts";
 import { plannedWeightNames, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
-import type { Flux2Component } from "../../pipelines/flux2/flux2-klein-pipeline.ts";
+import type { Flux2Component } from "./flux2-klein-pipeline.ts";
 import type { ResourceReadOptions, ResourceRoot, ResourceRootIo } from "../../utils/model-io/resource-root-io.ts";
 import type { SafeTensorsOpenOptions } from "../../utils/safetensors/lazy-open.ts";
-import type { LoadProgressEvent } from "../../pipelines/progress.ts";
+import type { LoadProgressEvent } from "../progress.ts";
 
 /** The browser cache the checkpoints' files are kept in. */
 export const FLUX2_CACHE_NAME = "bonsai-image-v1";
@@ -23,23 +23,18 @@ type StageOptions = {
   checkPlan: NonNullable<WeightOptions["checkPlan"]>;
 };
 
-type Component = { destroy(): Promise<void> };
-export type Flux2Stage<T extends Component = Component> = ReturnType<typeof flux2Stage<T>>;
+export type Flux2Stage = ReturnType<typeof flux2Stage>;
 
 /** Each Bonsai component owns its GPU context. Only the pipeline owns the checkpoint,
  * so offloading leaves the header, local weights and prompt states available. */
-export function flux2Stage<T extends Component>(
+export function flux2Stage<T extends { destroy(): Promise<void> }>(
   { io, ioOptions, cpu, signal, report, checkPlan }: StageOptions,
   component: Flux2Component, root: ResourceRoot, rel: string,
   plan: (header: WeightOptions["safeTensors"]) => { weightSpecs: Weight[]; release(): void },
   load: (options: WeightOptions) => Promise<T>,
 ) {
   const files = new ComponentCheckpoints(cpu);
-  let current: T | null = null;
-  const weights = new ResidentWeights<T>(value => {
-    current = null;
-    return value.destroy();
-  });
+  const weights = new ResidentWeights<T>(value => value.destroy());
 
   function open(stop: AbortSignal) {
     stop.throwIfAborted();
@@ -65,7 +60,6 @@ export function flux2Stage<T extends Component>(
         // The weight stream can finish before kernel resolution and GPU setup.
         stop.throwIfAborted();
         report({ component, phase: "loaded", ...timings });
-        current = loaded;
         return loaded;
       } catch (error) {
         try { await loaded?.destroy(); } catch { /* Preserve the load error. */ }
@@ -78,7 +72,7 @@ export function flux2Stage<T extends Component>(
 
   return {
     name: component, use,
-    get current() { return current; },
+    get loaded() { return weights.loaded; },
     async preload() {
       if (cpu) {
         const header = await open(signal);

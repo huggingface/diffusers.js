@@ -75,16 +75,9 @@ export async function runFlux2DenoisingSteps<Pipe>({
   }
 }
 
-/** The decoded image as 8-bit interleaved RGB. */
-export interface Flux2DecodedImage {
-  rgb: Uint8Array;
-  width: number;
-  height: number;
-}
-
 export async function decodeFlux2PackedLatentsToRgb({
   queueIdle, vae, hsPackedT, latents: { latentH, latentW }, log,
-}: DecodeFlux2PackedLatentsOptions): Promise<Flux2DecodedImage> {
+}: DecodeFlux2PackedLatentsOptions) {
   if (!log) return vae.decodeRgb(hsPackedT, latentH, latentW);
   const mark = startGpuTimer(queueIdle);
   log("vae", "vae decode submitted");
