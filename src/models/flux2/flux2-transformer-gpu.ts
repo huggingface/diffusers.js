@@ -104,18 +104,11 @@ export class Flux2Transformer2DModelGpu {
     this.#ops = ops;
   }
 
-  #releaseSession(): void {
-    if (!this.#session) return;
-    this.#session.graph.destroy();
-    this.#session = undefined;
-  }
-
-  destroy(): void {
-    if (!this.w) return;
+  destroy(): Promise<void> {
     this.w = null;
-    this.#releaseSession();
+    this.#session = undefined;
     this.#ropeCache.clear();
-    void this.context.destroy();
+    return this.context.destroy();
   }
 
   /** Build the weight tree from the header alone, also used by the device support check. */
@@ -476,7 +469,8 @@ export class Flux2Transformer2DModelGpu {
       const { cosT, sinT } = this.#ropeTensors(contextT.shape[0], patchH, patchW);
       let session = this.#session;
       if (!session || session.latents !== hiddenStatesT || session.context !== contextT || session.cosT !== cosT || session.sinT !== sinT) {
-        this.#releaseSession();
+        session?.graph.destroy();
+        this.#session = undefined;
         // The graph reads the pipeline's storage in place, so it sees every later write to it.
         const graph = await compileDenoiser(this.context, this, this.#ops, {
           latents: this.context.fromGpuBuffer(hiddenStatesT.buffer, hiddenStatesT),

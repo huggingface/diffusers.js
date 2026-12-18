@@ -6,11 +6,13 @@
 // WanPipeline runs the steps.
 import type { DenoisingOptions } from "../../pipelines/callable.ts";
 import { ClassifierFreeGuidance, guidanceScale } from "../../guiders/guiders.ts";
+import { LoraAdapters } from "../../loaders/lora-adapters.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
 import type { ComputeDtype } from "../../quantizers/quantization.ts";
 import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
 import { wanDtype } from "../../models/wan/wan-components.ts";
-import { WanPipeline, type WanComponents as Components, type WanPipelineCallOptions } from "../../pipelines/wan/wan-pipeline.ts";
+import type { WanLoraAdapter } from "../../pipelines/wan/wan-lora.ts";
+import { WanPipeline, wanAdapters, type WanComponents as Components, type WanPipelineCallOptions } from "../../pipelines/wan/wan-pipeline.ts";
 
 type LoadOptions = NonNullable<Parameters<typeof WanPipeline.from_pretrained>[1]>;
 
@@ -26,9 +28,13 @@ export class WanModularPipeline extends StandardModularPipeline<
   Components, LoadOptions, WanPipeline, [WanModularCallOptions], Promise<RawImage[][]>, "text_encoder" | "transformer" | "vae"
 > {
   #guider = new ClassifierFreeGuidance({ guidance_scale: 5 });
+  readonly #adapters;
 
   private constructor(path: string, { transformer, ...options }: LoadOptions) {
-    super(WanPipeline, path, options, ["scheduler"]);
+    const adapters = new LoraAdapters<WanLoraAdapter>();
+    const load = { ...options, [wanAdapters]: adapters };
+    super(WanPipeline, path, load, ["scheduler"]);
+    this.#adapters = adapters;
     if (transformer) super.update_components({ transformer });
   }
 
@@ -42,11 +48,16 @@ export class WanModularPipeline extends StandardModularPipeline<
     return new WanModularPipeline(pretrained_model_name_or_path, options).initialize();
   }
 
-  /** Reuse the loaded pipeline unless the caller changes the denoiser precision. */
+  /** Changing the denoiser precision reloads the pipeline while keeping its LoRAs. */
   override async load_components({ dtype }: { dtype?: ComputeDtype } = {}): Promise<void> {
     const precision = dtype && wanDtype(dtype, this.supplied("transformer"));
-    if (precision && this.loaded && this.loaded.transformer.dtype !== precision) await this.dispose();
+    if (precision && this.loaded && this.loaded.transformer.dtype !== precision) await super.dispose();
     await this.load(dtype && { dtype });
+  }
+
+  override dispose() {
+    this.#adapters.unload();
+    return super.dispose();
   }
 
   /** Diffusers' `update_components`. Once loaded, only the scheduler and guider can be replaced. */

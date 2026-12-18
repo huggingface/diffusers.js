@@ -13,7 +13,6 @@ import type { Weight, WeightOptions } from "../../loaders/weight-plan.ts";
 import { Flux2Transformer2DModelGpu } from "../../models/flux2/flux2-transformer-gpu.ts";
 import { AutoencoderKLFlux2, vaeScaleFactor } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
 import { Flux2Transformer2DModel, Qwen2Tokenizer, Qwen3ForCausalLM, textEncoderFiles, transformerFiles, type ReadJson } from "../../models/flux2/flux2-components.ts";
-import { replacedLatents } from "../callable.ts";
 import { resolveGenerator } from "../../utils/generator.ts";
 import { flux2BufferFit } from "./flux2-support.ts";
 import {
@@ -23,7 +22,7 @@ import {
   type Flux2DecodedImage,
   type Flux2PhaseLog,
 } from "./generation-utils.ts";
-import { makeGpuPhaseFences } from "./gpu-phase-fences.ts";
+import { startGpuTimer } from "./gpu-phase-fences.ts";
 import { fluxImageGrid, makeFlux2PackedLatents } from "../../models/flux2/latent-utils.ts";
 import { tokenizeFlux2Prompt } from "./prompt-utils.ts";
 import type { Flux2Runtime } from "../../models/flux2/flux2-runtime-policy.ts";
@@ -34,16 +33,14 @@ import type {
 } from "./flux2-klein-pipeline.ts";
 import type { LoadProgressEvent, PipelineProgressCallback } from "../progress.ts";
 
-/** What the pipeline runs on: its own context, that context's device, and the device's queue. */
 export interface Flux2PipelineRuntime extends Flux2Runtime {
   /** Resolves when all work submitted so far has completed. */
   queueIdle(): Promise<void>;
 }
 
-/** What a pipeline runs on, given the context that is to be its own. */
 export function flux2PipelineRuntime(context: KernelContext): Flux2PipelineRuntime {
   const { device } = context;
-  return { device, context, queueIdle: async () => { await device.queue.onSubmittedWorkDone(); } };
+  return { device, context, queueIdle: () => device.queue.onSubmittedWorkDone() };
 }
 
 /** The device each tensor `encodePrompt` handed out lives on. */
@@ -57,7 +54,7 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
   readonly #denoiser?: Flux2Stage<Flux2Transformer2DModelGpu>;
   readonly #decoder?: Flux2Stage<AutoencoderKLFlux2Gpu>;
   readonly #stopLoading: () => void;
-  #destroyed = false;
+  #closing?: Promise<void>;
   #offload = false;
   _exclude_from_cpu_offload: readonly Flux2Component[] = [];
 
@@ -85,7 +82,7 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
     for (const stage of stages) void stage?.release();
   }
 
-  async #done<T extends { destroy(): void }>(stage?: Flux2Stage<T>, force = false): Promise<void> {
+  async #done(stage?: Flux2Stage, force = false): Promise<void> {
     if (!stage?.current || (!force && (!this.#offload || this._exclude_from_cpu_offload.includes(stage.name)))) return;
     try { await this.rt.queueIdle(); }
     finally { await stage.release(); }
@@ -98,14 +95,13 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
       return await this.#generate(options, pipe, scope);
     } finally {
       scope.destroy();
-      await this.#done(this.#denoiser);
-      await this.#done(this.#decoder);
+      await waitForReleases([this.#done(this.#denoiser), this.#done(this.#decoder)]);
     }
   }
 
   async #generate({
     prompt, height = 1024, width = 1024, num_inference_steps = 4, sigmas, generator, latents: inputLatents,
-    output_type, progress_callback: progress, callback_on_step_end, callback_on_step_end_tensor_inputs = [],
+    output_type, progress_callback: progress, callback_on_step_end, callback_on_step_end_tensor_inputs,
     prompt_embeds: encoderHiddenStatesT, release_transformer_before_decode, signal,
   }: Flux2KleinPipelineCallOptions, pipe: Flux2KleinPipeline, scope: GpuResourceScope): Promise<Flux2DecodedImage | Float32Array> {
     // Even latent output uses the VAE's normalization statistics.
@@ -114,7 +110,6 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
     const grid = fluxImageGrid(height, width, vaeScaleFactor(vaeConfig));
     const scheduler = this.scheduler;
     setFlux2Timesteps(scheduler, grid.imageSeq, num_inference_steps, sigmas);
-    const steps = scheduler.numInferenceSteps!;
     // As in Diffusers, draw noise directly in the patched shape and pack it into tokens.
     const latents = makeFlux2PackedLatents({
       generator: resolveGenerator(generator),
@@ -148,25 +143,8 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
     hsPackedT.write(latents.values);
 
     await runFlux2DenoisingSteps({
-      rt,
-      transformer,
-      scheduler,
-      hsPackedT,
-      encoderHiddenStatesT: hiddenStackT,
-      latents,
-      signal,
-      logStep: (step, t) => log?.("transformer", `step ${step + 1}/${steps} submitted (t=${t.toFixed(4)})`),
-      // Fence-backed truth: fires when the step's GPU work actually completes, with the wall
-      // time the queue spent on it — the submission logs above say nothing about duration.
-      onStepDone: log ? (step, stepMs) => log("denoise", `step ${step + 1}/${steps} done — ${stepMs.toFixed(0)}ms`, step + 1, steps) : null,
-      // Reading the latents waits for the step's GPU work; a callback that does not ask for
-      // them leaves the steps submitted back to back.
-      onStepEnd: callback_on_step_end ? async (step, timestep, { latents: sample }) => {
-        const kwargs = callback_on_step_end_tensor_inputs.length ? { latents: await sample.read() as Float32Array } : {};
-        // Diffusers passes the pipeline itself to the callback, not the GPU pipeline beneath it.
-        const replaced = replacedLatents(await callback_on_step_end(pipe, step, timestep, kwargs), latents.values.length);
-        if (replaced) sample.write(replaced);
-      } : null,
+      pipe, queueIdle: rt.queueIdle, transformer, scheduler, hsPackedT, encoderHiddenStatesT: hiddenStackT, latents,
+      signal, log, callback_on_step_end, callback_on_step_end_tensor_inputs,
     });
 
     if (signal) {
@@ -178,16 +156,16 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
     if (release_transformer_before_decode) log?.("vae", "transformer released");
     const vae = await this.#decoder!.use(signal);
     if (output_type === "latent") return vae.unpackLatents(hsPackedT, latents.latentH, latents.latentW);
-    return decodeFlux2PackedLatentsToRgb({ rt, vae, hsPackedT, latents, log });
+    return decodeFlux2PackedLatentsToRgb({ queueIdle: rt.queueIdle, vae, hsPackedT, latents, log });
   }
 
   #transformerReleased = false;
 
-  async destroy(): Promise<void> {
-    if (this.#destroyed) return;
-    this.#destroyed = true;
+  destroy(): Promise<void> {
+    if (this.#closing) return this.#closing;
+    this.#closing = waitForReleases([this.#text, this.#denoiser, this.#decoder].flatMap(stage => stage ? [stage.close()] : []));
     this.#stopLoading();
-    await waitForReleases([this.#text, this.#denoiser, this.#decoder].flatMap(stage => stage ? [stage.close()] : []));
+    return this.#closing;
   }
 
   async encodePrompt(
@@ -204,12 +182,10 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
 
     const textEncoder = await this.#text.use(signal);
     try {
-      // Start after pending uploads so the measured interval covers only the encode.
-      const fences = log ? makeGpuPhaseFences(this.rt) : null;
-      fences?.mark(() => {});
+      const mark = log && startGpuTimer(this.rt.queueIdle);
       log?.("text_encoder", "text encode submitted");
       const encoded = await textEncoder.encode(inputIds, { scope, validTokenCount: tokenCount });
-      fences?.mark((phaseMs) => log?.("text_encoder", `text encode done — ${phaseMs.toFixed(0)}ms`));
+      mark?.(ms => log?.("text_encoder", `text encode done — ${ms.toFixed(0)}ms`));
       promptStates.set(encoded, this.rt.context.device);
       return encoded;
     } finally {
@@ -218,7 +194,7 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
   }
 
   async #requireTransformer(signal?: AbortSignal): Promise<Flux2Transformer2DModelGpu> {
-    if (this.#destroyed) throw new Error("Flux2KleinPipeline has been destroyed");
+    if (this.#closing) throw new Error("Flux2KleinPipeline has been destroyed");
     if (this.#transformerReleased) throw new Error("The transformer was freed by release_transformer_before_decode");
     const transformer = await this.#denoiser?.use(signal);
     if (!transformer) throw new Error("This pipeline was loaded without a transformer");
@@ -301,12 +277,7 @@ export class Flux2KleinPipelineGpu implements Flux2GpuPipeline {
   }
 }
 
-/**
- * The progress callback as phase lines, each with the bytes held on the device at that moment.
- * An out-of-memory generation on a phone kills the process without
- * throwing, so the last line painted is the only reading anyone gets, and the activations that
- * decide whether a checkpoint fits are allocated after the loader's last event.
- */
+/** Include GPU memory use during generation, when activations can push it above the load-time peak. */
 function phaseLog(rt: Flux2PipelineRuntime, progress: PipelineProgressCallback | null | undefined): Flux2PhaseLog | null {
   if (!progress) return null;
   return (stage, message, step, total) => progress(stage, step, total, { message, residency: { ...rt.context.memory } });

@@ -23,11 +23,12 @@ type StageOptions = {
   checkPlan: NonNullable<WeightOptions["checkPlan"]>;
 };
 
-export type Flux2Stage<T extends { destroy(): void }> = ReturnType<typeof flux2Stage<T>>;
+type Component = { destroy(): Promise<void> };
+export type Flux2Stage<T extends Component = Component> = ReturnType<typeof flux2Stage<T>>;
 
 /** Each Bonsai component owns its GPU context. Only the pipeline owns the checkpoint,
  * so offloading leaves the header, local weights and prompt states available. */
-export function flux2Stage<T extends { destroy(): void }>(
+export function flux2Stage<T extends Component>(
   { io, ioOptions, cpu, signal, report, checkPlan }: StageOptions,
   component: Flux2Component, root: ResourceRoot, rel: string,
   plan: (header: WeightOptions["safeTensors"]) => { weightSpecs: Weight[]; release(): void },
@@ -37,7 +38,7 @@ export function flux2Stage<T extends { destroy(): void }>(
   let current: T | null = null;
   const weights = new ResidentWeights<T>(value => {
     current = null;
-    value.destroy();
+    return value.destroy();
   });
 
   function open(stop: AbortSignal) {
@@ -65,9 +66,9 @@ export function flux2Stage<T extends { destroy(): void }>(
         stop.throwIfAborted();
         report({ component, phase: "loaded", ...timings });
         current = loaded;
-        return current;
+        return loaded;
       } catch (error) {
-        loaded?.destroy();
+        try { await loaded?.destroy(); } catch { /* Preserve the load error. */ }
         throw error;
       } finally {
         await safeTensors.close();

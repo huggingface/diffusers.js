@@ -64,7 +64,7 @@ export interface Flux2GpuPipeline {
   readonly components: Flux2LoadedComponents;
   generate(options: Flux2KleinPipelineCallOptions, pipe: Flux2KleinPipeline): Promise<Flux2DecodedImage | Float32Array>;
   encodePrompt(prompt: string, options?: { progress?: PipelineProgressCallback | null }): Promise<KernelGpuTensor>;
-  destroy(): unknown;
+  destroy(): Promise<void>;
 }
 
 /** The components a load streamed; null where it skipped one. */
@@ -128,15 +128,15 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
     try {
       const runtime = flux2PipelineRuntime(own?.context ?? await deviceContext(options.device!));
       const pipeline = await Flux2KleinPipelineGpu.fromSnapshot(runtime, modelRoot, options, getPipelineIo());
-      return new Flux2KleinPipeline({ runtime: { destroy: async () => own?.release(), queueIdle: runtime.queueIdle }, pipeline, ownsRuntime: !!own });
+      return new Flux2KleinPipeline(pipeline, own?.release ?? runtime.queueIdle);
     } catch (error) {
       await own?.release();
       throw error;
     }
   }
 
-  readonly #runtime: { destroy(): unknown; queueIdle?(): Promise<void> };
-  readonly #ownsRuntime: boolean;
+  readonly #release: () => Promise<void>;
+  #disposal?: Promise<void>;
   #gpuPipeline: Flux2GpuPipeline | null;
   /** Null when this pipeline was loaded without the component (the staged two-phase load). */
   readonly transformer: Flux2Transformer2DModel | null;
@@ -145,13 +145,10 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
   readonly tokenizer: Qwen2Tokenizer | null;
   readonly vae: AutoencoderKLFlux2 | null;
 
-  private constructor({ runtime, pipeline, ownsRuntime }: {
-    runtime: { destroy(): unknown; queueIdle?(): Promise<void> }; pipeline: Flux2GpuPipeline; ownsRuntime: boolean;
-  }) {
+  private constructor(pipeline: Flux2GpuPipeline, release: () => Promise<void>) {
     super();
-    this.#runtime = runtime;
     this.#gpuPipeline = pipeline;
-    this.#ownsRuntime = ownsRuntime;
+    this.#release = release;
     ({ transformer: this.transformer, text_encoder: this.text_encoder, tokenizer: this.tokenizer, vae: this.vae } = pipeline.components);
   }
 
@@ -202,16 +199,11 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
     return { prompt_embeds };
   }
 
-  async dispose(): Promise<void> {
-    if (!this.#gpuPipeline) return;
-    const pipeline = this.#gpuPipeline;
+  dispose(): Promise<void> {
+    if (this.#disposal) return this.#disposal;
+    this.#disposal = this.#requireGpuPipeline().destroy().finally(this.#release);
     this.#gpuPipeline = null;
-    try {
-      await pipeline.destroy();
-    } finally {
-      if (this.#ownsRuntime) await this.#runtime.destroy();
-      else await this.#runtime.queueIdle?.();
-    }
+    return this.#disposal;
   }
 }
 

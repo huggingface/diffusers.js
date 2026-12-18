@@ -133,7 +133,6 @@ export class Qwen3TextEncoderGpu {
   readonly #ops: Qwen3TextOps;
   #session?: { seq: number; graph: Awaited<ReturnType<typeof compileTextEncoder>> };
   #submitted: Promise<void> = Promise.resolve();
-  #disposed = false;
 
   private constructor(rt: Flux2Runtime, context: KernelContext, ops: Qwen3TextOps, config: Qwen3TextEncoderConfig,
     embed: QuantizedLinearGpu, layers: Qwen3TextLayerWeights[]) {
@@ -261,7 +260,7 @@ export class Qwen3TextEncoderGpu {
     }
     const seq = inputIds.length;
     const queued = this.#submitted.then(async () => {
-      if (this.#disposed) throw new Error("Qwen3TextEncoderGpu has been destroyed");
+      if (this.#context.destroyed) throw new Error("Qwen3TextEncoderGpu has been destroyed");
       if (this.#session?.seq !== seq) {
         this.#session?.graph.destroy();
         this.#session = undefined;
@@ -289,11 +288,8 @@ export class Qwen3TextEncoderGpu {
     return queued;
   }
 
-  destroy(): void {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    this.#session?.graph.destroy();
+  destroy(): Promise<void> {
     this.#session = undefined;
-    void this.#context.destroy();
+    return this.#context.destroy();
   }
 }

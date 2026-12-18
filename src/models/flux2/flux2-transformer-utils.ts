@@ -36,27 +36,17 @@ export function resolveTransformerQuantization(
 }
 
 export function bf16BiasIsNegHalfScale(scalesBytes: Uint8Array, biasesBytes: Uint8Array): boolean {
-  if (scalesBytes.byteLength !== biasesBytes.byteLength) return false;
-  // Scan BF16 pairs as 16-bit words on aligned views. Slices of a shared buffer can
-  // start at an odd byte offset, so keep the byte-wise fallback below.
-  if (scalesBytes.byteOffset % 2 === 0 && biasesBytes.byteOffset % 2 === 0 && scalesBytes.byteLength % 2 === 0) {
-    const scales = new Uint16Array(scalesBytes.buffer, scalesBytes.byteOffset, scalesBytes.byteLength / 2);
-    const biases = new Uint16Array(biasesBytes.buffer, biasesBytes.byteOffset, biasesBytes.byteLength / 2);
-    for (let i = 0; i < scales.length; ++i) {
-      const scale = scales[i];
-      const exponent = scale & 0x7f80;
-      if (exponent === 0 || exponent === 0x7f80) return false;
-      if (biases[i] !== ((((scale & 0x7fff) - 0x0080) | 0x8000) & 0xffff)) return false;
-    }
-    return true;
-  }
-  for (let i = 0; i < scalesBytes.byteLength; i += 2) {
-    const scale = scalesBytes[i] | (scalesBytes[i + 1] << 8);
+  const length = scalesBytes.byteLength;
+  if (length !== biasesBytes.byteLength || length % 2 !== 0) return false;
+  // A tensor slice can start on an odd byte boundary.
+  const scales = new DataView(scalesBytes.buffer, scalesBytes.byteOffset, length);
+  const biases = new DataView(biasesBytes.buffer, biasesBytes.byteOffset, length);
+  for (let i = 0; i < length; i += 2) {
+    const scale = scales.getUint16(i, true);
     const exponent = scale & 0x7f80;
-    if (exponent === 0 || exponent === 0x7f80) return false;
-    const expected = (((scale & 0x7fff) - 0x0080) | 0x8000) & 0xffff;
-    const bias = biasesBytes[i] | (biasesBytes[i + 1] << 8);
-    if (bias !== expected) return false;
+    // Decrement the exponent and flip the sign only when both values are normal.
+    if (exponent <= 0x0080 || exponent === 0x7f80) return false;
+    if (biases.getUint16(i, true) !== ((scale - 0x0080) ^ 0x8000)) return false;
   }
   return true;
 }

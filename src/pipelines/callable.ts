@@ -101,7 +101,7 @@ export async function denoiseEuler<Pipe>(pipe: Pipe,
 }
 
 /** The latents a `callback_on_step_end` returned, or undefined when it kept them. */
-export function replacedLatents(replaced: { latents?: Float32Array } | void, length: number): Float32Array | undefined {
+function replacedLatents(replaced: { latents?: Float32Array } | void, length: number): Float32Array | undefined {
   if (replaced?.latents === undefined) return undefined;
   if (replaced.latents.length !== length) {
     throw new Error(`callback_on_step_end must return latents of ${length} values`);

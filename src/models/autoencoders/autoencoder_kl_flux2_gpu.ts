@@ -50,7 +50,6 @@ type TensorAssign = (tensor: KernelGpuTensor) => void;
 
 export class AutoencoderKLFlux2Gpu {
   #session?: { key: string; input: KernelGpuTensor; graph: Awaited<ReturnType<typeof compileFluxVae>> };
-  #disposed = false;
   #submitted: Promise<void> = Promise.resolve();
   readonly #rt: ComputeOptions;
   get device() { return this.#rt.device; }
@@ -72,11 +71,9 @@ export class AutoencoderKLFlux2Gpu {
     this.computeDtype = computeDtype;
   }
 
-  destroy(): void {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    this.#session?.graph.destroy();
-    void this.context.destroy();
+  destroy(): Promise<void> {
+    this.#session = undefined;
+    return this.context.destroy();
   }
 
   /** Build the weight tree from the header alone, also used by the device support check. */
@@ -331,7 +328,7 @@ export class AutoencoderKLFlux2Gpu {
   #run<T>(source: KernelGpuTensor, h: number, w: number, output: FluxVaeOutput,
     consume: (tensor: KernelGpuTensor, done: Promise<void>) => T | Promise<T>): Promise<T> {
     const queued = this.#submitted.then(async () => {
-      if (this.#disposed) throw new Error("AutoencoderKLFlux2Gpu has been destroyed");
+      if (this.context.destroyed) throw new Error("AutoencoderKLFlux2Gpu has been destroyed");
       const shape = output === "image" ? [this.config.latent_channels, h, w] : source.shape;
       const key = [output, source.dtype, h, w, ...shape].join("/");
       if (this.#session?.key !== key) {

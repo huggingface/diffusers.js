@@ -61,6 +61,9 @@ export interface WanPipeline {
 
 export type WanComponents = Pick<WanPipeline, "transformer" | "text_encoder" | "vae" | "scheduler">;
 
+// A modular pipeline reuses the same host adapters across denoiser precision changes.
+export const wanAdapters = Symbol();
+
 // A snapshot takes the encoder file directly. A repo ID selects from its registered files.
 function resolveWan(path: string, options: { revision?: string; text_encoder_gguf_file?: string }) {
   return resolvePipeline(path, "WanPipeline", options, "text_encoder_gguf_file");
@@ -90,10 +93,12 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
   });
   readonly #residentVae = this.component("vae", (context, reads) =>
     readComponentWeights({ ...this.vae.source, reads }, "vae", files => loadVaeKernels(context, files, wanVaeDecoderWeightShapes(this.vae.config))));
-  readonly #lora = new LoraAdapters<WanLoraAdapter>();
+  readonly #lora;
 
-  private constructor(components: WanComponents & { tokenizer: Tokenizer }, load: StreamedLoadOptions) {
+  private constructor(components: WanComponents & { tokenizer: Tokenizer },
+    load: StreamedLoadOptions & { [wanAdapters]?: LoraAdapters<WanLoraAdapter> }) {
     super(load);
+    this.#lora = load[wanAdapters] ?? new LoraAdapters<WanLoraAdapter>();
     this.transformer = components.transformer;
     this.#transformerPlan = wanTransformerWeightPlan(this.transformer.config);
     this.text_encoder = components.text_encoder;

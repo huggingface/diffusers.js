@@ -26,10 +26,9 @@ export function makeFlux2PackedLatents({ generator, grid, latentChannels, latent
   const patchedC = latentChannels * 4;
   if (latents && latents.length !== imageSeq * patchedC) throw new Error(`latents must hold ${patchedC} x ${patchH} x ${patchW} values`);
   return {
-    ...grid,
+    patchH, patchW,
     values: packTokens(latents ?? generator.randn(patchedC * imageSeq), patchedC, imageSeq),
     shape: [imageSeq, patchedC] as [number, number],
-    patchedC,
     latentH: patchH * 2,
     latentW: patchW * 2,
   };
