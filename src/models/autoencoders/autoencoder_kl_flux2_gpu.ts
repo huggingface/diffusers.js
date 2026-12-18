@@ -20,11 +20,8 @@ import type { AutoencoderKLFlux2, AutoencoderKLFlux2Config } from "./autoencoder
 import { loadComponent, plannedWeightNames, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
 import { computeDtype, type ComputeOptions } from "../../utils/device.ts";
 import { bf16ToF16Lookup, packedBf16 } from "../../loaders/bf16.ts";
-import {
-  makeFusedUpsampleConvWeights,
-  makeTapIcConv3x3Weights,
-  padF16ForWriteBuffer,
-} from "./autoencoder_kl_flux2_weights.ts";
+import { upsampleParityFilters } from "../upsampling.ts";
+import { makeTapIcConv3x3Weights, padF16ForWriteBuffer } from "./autoencoder_kl_flux2_weights.ts";
 import { convLayout, upsamplePlan, type Upsampler, type Flux2ConvWeights, type Flux2GroupNormWeights } from "./autoencoder_kl_flux2_kernels.ts";
 
 export interface FromBf16SafeTensorsOptions extends WeightOptions {
@@ -148,7 +145,7 @@ export class AutoencoderKLFlux2Gpu {
           name, sourceDtype: "BF16", outputs: [{ dtype, shape: [inC * outC * k * k] }],
           run(bytes) {
             target.weight = constant(layout === "packed1x1" ? bf16BytesToFloat16BitsTransposed2d(bytes, outC, inC)
-              : makeTapIcConv3x3Weights({ weightF16: bf16BytesToFloat16Bits(bytes), inC, outC }));
+              : makeTapIcConv3x3Weights(bf16BytesToFloat16Bits(bytes), outC, inC));
           },
         });
       }
@@ -163,13 +160,12 @@ export class AutoencoderKLFlux2Gpu {
       const target = { phases, args: plan.args };
       const output = { dtype, shape: [channels * channels * 4] };
       const packedSource = plan.packed ? declarePackedBf16() : undefined;
-      const dims = { inC: channels, outC: channels };
       weightSpecs.push({
         name: `${base}.weight`, sourceDtype: "BF16",
         outputs: count => [...(packedSource?.(count) ?? []), output, output, output, output],
         async run(bytes) {
           if (!plan.packed) {
-            const weights = makeFusedUpsampleConvWeights({ weightF16: bf16BytesToFloat16Bits(bytes), ...dims });
+            const weights = upsampleParityFilters(bf16BytesToFloat16Bits(bytes), channels, channels);
             phases.push(...weights.map(constant));
             return;
           }
@@ -178,7 +174,7 @@ export class AutoencoderKLFlux2Gpu {
             const pack = await pinnedKernel("com.xenova.PackUpsampleConvWeights");
             for (let i = 0; i < 4; ++i) {
               const dst = loading().zeros(output);
-              await pack({ lut, src }, { args: { ...dims, phaseY: i >> 1, phaseX: i & 1 }, outputs: { dst } });
+              await pack({ lut, src }, { args: { inC: channels, outC: channels, phaseY: i >> 1, phaseX: i & 1 }, outputs: { dst } });
               phases.push(dst);
             }
           } finally {

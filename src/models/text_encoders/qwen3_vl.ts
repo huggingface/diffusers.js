@@ -137,7 +137,7 @@ export interface Qwen3VLTextPrompt {
   /** Keys each row may attend to, when fewer than the sequence: right padding past it is never
    *  attended, while its own rows still attend to every real token (Hugging Face's padding mask). */
   readonly keyLimit?: number;
-  /** Reuse the leading image rows when the recording used the same full sequence shape. */
+  /** Reuse the leading image rows for GPU output when the recording used the same full sequence shape. */
   readonly prefix?: { readonly cache: PrefixCache; readonly rows: number };
 }
 
@@ -205,8 +205,6 @@ interface HiddenStateDestinations {
   readonly layers?: readonly number[];
   readonly outputs: readonly KernelGpuTensor[];
 }
-type HiddenStateSelection = readonly number[] | HiddenStateDestinations | undefined;
-type StreamedTextResult<S> = S extends HiddenStateDestinations ? void : Float32Array[];
 type LayerWeights = Record<string, KernelGpuTensor>;
 type LoadTextLayers = (first: number, end: number) => Promise<LayerWeights>;
 
@@ -221,13 +219,13 @@ export async function loadQwen3VLLayers(context: KernelContext, files: Component
 
 /** `encodeStreamed` over the snapshot's text encoder, its layers uploaded as packed BF16 words a
  *  group at a time; `resident` keeps each group on the device for the next call. */
-export function encodeQwen3VLTextStreamed<S extends HiddenStateSelection>(context: KernelContext, files: ComponentWeightFiles, c: Qwen3VLTextConfig,
-  prompts: readonly Qwen3VLTextPrompt[], layersPerGroup: number, selection: S,
-  resident?: ResidentLayerGroups<KernelGpuTensor>): Promise<StreamedTextResult<S>> {
+export function encodeQwen3VLTextStreamed<D extends HiddenStateDestinations | undefined>(
+  context: KernelContext, files: ComponentWeightFiles, c: Qwen3VLTextConfig, prompts: readonly Qwen3VLTextPrompt[],
+  layersPerGroup: number, destinations: D, resident?: ResidentLayerGroups<KernelGpuTensor>) {
   const load = (first: number, end: number) => readComponentWeights(files, "text_encoder", (source) =>
     uploadWeights(context, source, qwen3VLDecoderShapes(c, first, end)));
   const { loadLayers, releaseLayers } = resident?.stream(load) ?? { loadLayers: load };
-  return new Qwen3VLTextEncoder(context, c, {}).encodeStreamed(prompts, loadLayers, layersPerGroup, selection, releaseLayers);
+  return new Qwen3VLTextEncoder(context, c, {}).encodeStreamed(prompts, loadLayers, layersPerGroup, destinations, releaseLayers);
 }
 
 export function qwen3VLVisionWeights(names: readonly string[]) {
@@ -315,26 +313,25 @@ export class Qwen3VLTextEncoder {
    *  tensors are destroyed once it has run. The next group loads while the current
    *  one computes, so at most two groups are resident.
    *  By default it returns the final `[seq - dropIndex, hiddenSize]` rows.
-   *  A selection stacks the requested layers per token and stops after the last selected layer.
-   *  Supplying GPU destinations writes those rows directly into the caller's buffers. */
+   *  GPU destinations receive those rows directly, or stack selected layers per token
+   *  and stop after the last selected layer. */
   encodeStreamed(prompts: readonly Qwen3VLTextPrompt[], loadLayers: LoadTextLayers, layersPerGroup: number): Promise<Float32Array[]>;
-  encodeStreamed<S extends HiddenStateSelection>(prompts: readonly Qwen3VLTextPrompt[],
-    loadLayers: LoadTextLayers, layersPerGroup: number, selection: S,
-    releaseLayers?: (weights: LayerWeights) => void): Promise<StreamedTextResult<S>>;
+  encodeStreamed<D extends HiddenStateDestinations | undefined>(prompts: readonly Qwen3VLTextPrompt[],
+    loadLayers: LoadTextLayers, layersPerGroup: number, destinations: D,
+    releaseLayers?: (weights: LayerWeights) => void): Promise<D extends HiddenStateDestinations ? void : Float32Array[]>;
   async encodeStreamed(prompts: readonly Qwen3VLTextPrompt[], loadLayers: LoadTextLayers, layersPerGroup: number,
-    selection?: HiddenStateSelection,
+    destinations?: HiddenStateDestinations,
     releaseLayers: (weights: LayerWeights) => void = weights => { for (const t of Object.values(weights)) t.destroy(); }): Promise<Float32Array[] | void> {
     const context = this.#context, c = this.#config, h = c.hidden_size, hd = c.head_dim;
-    const destinations = selection && "outputs" in selection ? selection.outputs : undefined;
-    const hiddenStates = selection && "outputs" in selection ? selection.layers : selection;
+    const hiddenStates = destinations?.layers;
     if (!Number.isInteger(layersPerGroup) || layersPerGroup <= 0) throw new Error("layersPerGroup must be a positive integer");
     if (hiddenStates && (hiddenStates.length === 0 || hiddenStates.some((k, i) =>
       !Number.isInteger(k) || k < 1 || k > c.num_hidden_layers || (i > 0 && k <= hiddenStates[i - 1]!)))) {
       throw new Error("hiddenStates must be increasing layer counts in [1, num_hidden_layers]");
     }
-    const layers = hiddenStates ? hiddenStates.at(-1)! : c.num_hidden_layers;
+    const layers = hiddenStates?.at(-1) ?? c.num_hidden_layers;
     const stackWidth = (hiddenStates?.length ?? 1) * h;
-    if (destinations && (destinations.length !== prompts.length || destinations.some((t, i) =>
+    if (destinations && (destinations.outputs.length !== prompts.length || destinations.outputs.some((t, i) =>
       t.dtype !== "float32" || t.shape.length !== 2 || t.shape[0] !== prompts[i].inputIds.length - prompts[i].dropIndex || t.shape[1] !== stackWidth))) {
       throw new Error("Invalid Qwen3-VL hidden-state destination shape or dtype");
     }
@@ -364,9 +361,9 @@ export class Qwen3VLTextEncoder {
         }
         imageEnd = start + encoding.tokens;
       }
-      if (prefix && (hiddenStates || keyLimit !== undefined || !Number.isInteger(prefix.rows) || prefix.rows <= dropIndex
+      if (prefix && (!destinations || hiddenStates || keyLimit !== undefined || !Number.isInteger(prefix.rows) || prefix.rows <= dropIndex
         || prefix.rows >= inputIds.length)) {
-        throw new Error("A recorded prefix needs the last layer's rows, no keyLimit and rows in (dropIndex, seq)");
+        throw new Error("A recorded prefix needs GPU output for the last layer, no keyLimit and rows in (dropIndex, seq)");
       }
     }
     // A different sequence length can select different reductions on the prefix itself.
@@ -385,15 +382,13 @@ export class Qwen3VLTextEncoder {
       recording.hidden ??= context.zeros({ dtype: "float32", shape: [prefix.rows, h] });
       return { start: 0, cache: recording, record: true };
     });
-    const features = { bnb4: this.#bnb4, copy: !!destinations || !!recording, prefix: plans.some(plan => plan.start > 0) };
+    const features = { bnb4: this.#bnb4, copy: !!destinations, prefix: plans.some(plan => plan.start > 0) };
     // Each prompt's hidden rows alternate between two buffers, one group to the next.
     const rows = prompts.map(({ inputIds }, i) => inputIds.length - plans[i].start);
     const owned: KernelGpuTensor[] = [];
     const own = (t: KernelGpuTensor) => { owned.push(t); return t; };
     let pending: Promise<Record<string, KernelGpuTensor>> | undefined;
     try {
-      // Host callers may request more layers than fit in one storage binding.
-      const hostLayers = !destinations && hiddenStates ? prompts.map((): Float32Array[] => []) : undefined;
       const states = rows.map(count => [0, 1].map(() => own(context.zeros({ dtype: "float32", shape: [count, h] }))));
       const ropes = prompts.map(({ inputIds, positions }, i) => {
         const { cos, sin } = makeRopeTables(inputIds.length, hd, c.rope_theta, positions, section);
@@ -435,7 +430,7 @@ export class Qwen3VLTextEncoder {
               }
               if (record && end === layers) copyRows(hidden, cache!.hidden!, cache!.rows, 0);
               if (destinations && slot >= 0) {
-                const { dropIndex } = prompts[i], dst = destinations[i];
+                const { dropIndex } = prompts[i], dst = destinations.outputs[i];
                 const cachedRows = Math.max(0, start - dropIndex), skip = Math.max(0, dropIndex - start);
                 if (cachedRows) copyRows(cache!.hidden!, dst, cachedRows, dropIndex);
                 copyRows(hidden, dst, rows[i] - skip, skip, stackWidth, cachedRows * stackWidth + slot * h);
@@ -449,36 +444,15 @@ export class Qwen3VLTextEncoder {
           } finally {
             graph.destroy();
           }
-          if (hostLayers && slot >= 0) {
-            for (const i of prompts.keys()) hostLayers[i].push(await states[i][side ^ 1].read() as Float32Array);
-          }
         } finally {
           releaseLayers(weights);
         }
       }
       if (recording) recording.recorded = true;
       if (destinations) return;
-      if (hostLayers) {
-        return prompts.map(({ inputIds, dropIndex }, i) => {
-          const rows = inputIds.length - dropIndex, stacked = new Float32Array(rows * stackWidth);
-          for (const [slot, layer] of hostLayers[i].entries()) {
-            for (let row = 0; row < rows; ++row) {
-              const start = (dropIndex + row) * h;
-              stacked.set(layer.subarray(start, start + h), row * stackWidth + slot * h);
-            }
-          }
-          return stacked;
-        });
-      }
       return await Promise.all(prompts.map(async ({ dropIndex }, i) => {
         const last = await states[i][side].read() as Float32Array;
-        const { start, cache } = plans[i];
-        if (!start) return last.subarray(dropIndex * h);
-        const out = new Float32Array(last.length + (start - dropIndex) * h);
-        const prefix = await cache!.hidden!.read() as Float32Array;
-        out.set(prefix.subarray(dropIndex * h));
-        out.set(last, (start - dropIndex) * h);
-        return out;
+        return last.subarray(dropIndex * h);
       }));
     } finally {
       for (const tensor of owned) tensor.destroy();

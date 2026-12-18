@@ -14,6 +14,7 @@ import { assertSourceDtype, sourceBytesToFloat32 } from "../../utils/dtypes/floa
 import { kernelGroup } from "../../kernels/pinned-kernel.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, requireWeight, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
+import { upsampleParityFilters } from "../upsampling.ts";
 import type { DreamLiteUNetModel } from "./dreamlite-components.ts";
 
 /** Diffusers' fixed epsilons: the transformers' GroupNorm, and the attention and text RMSNorms
@@ -65,30 +66,6 @@ export function loadDreamLiteUNet(context: KernelContext, files: ComponentWeight
 }
 
 const GEGLU_BIAS = ".ff.net.0.proj.bias";
-
-/**
- * A 3x3 convolution (padding 1) of a nearest 2x upsampling, split by output parity: output pixel
- * `(2m + a, 2n + b)` sees input rows `m - 1 + a` and `m + a` (columns likewise), so each parity is a
- * 2x2 convolution of the input whose taps sum the 3x3 taps that land on the same input pixel. Filter
- * `2a + b` of the four `[out, input, 2, 2]` filters; each sum of up to four taps is rounded once.
- */
-function upsampleParityFilters(w: Float32Array, out: number, input: number): Float32Array[] {
-  // Rows (or columns) of the 3x3 filter that each 2x2 tap sums, by parity.
-  const taps = [[[0], [1, 2]], [[0, 1], [2]]];
-  return [0, 1, 2, 3].map((parity) => {
-    const rows = taps[parity >> 1]!, cols = taps[parity & 1]!, filter = new Float32Array(out * input * 4);
-    for (let f = 0; f < out * input; ++f) {
-      for (let r = 0; r < 2; ++r) {
-        for (let s = 0; s < 2; ++s) {
-          let sum = 0;
-          for (const i of rows[r]!) for (const j of cols[s]!) sum += w[f * 9 + i * 3 + j]!;
-          filter[f * 4 + r * 2 + s] = sum;
-        }
-      }
-    }
-    return filter;
-  });
-}
 
 const ops = kernelGroup({
   conv: "ai.onnx.Conv", groupNorm: "com.microsoft.GroupNorm", layerNorm: "ai.onnx.LayerNormalization", rms: "co.huggingface.RMSNorm",

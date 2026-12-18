@@ -6,14 +6,14 @@ import { roundToBf16 } from "../../utils/math/torch-rng.ts";
 import { FlowMatchEulerDiscreteScheduler, setImageTimesteps, validateImageShift } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { AutoencoderTiny, AutoencoderTinyCoder, tinyDecoderWeights } from "../../models/autoencoders/autoencoder-tiny.ts";
 import { checkDenoisingOptions, denoiseEuler, type DenoisingOptions } from "../callable.ts";
-import { StreamedPipeline, type StreamedLoadOptions } from "../streamed-pipeline.ts";
+import { LoraPipeline, loraAdapters } from "../lora-pipeline.ts";
+import type { StreamedLoadOptions } from "../streamed-pipeline.ts";
 import { packTokens, resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage, type ImageLike } from "../../utils/raw-image.ts";
 import { AutoencoderKLQwenImage21, QwenImage21Transformer2DModel } from "../../models/qwenimage21/qwen-image21-components.ts";
 import { loadComponents, resolvePipeline, readPipelineSnapshot, repoFile, resolveRepo, resolveLora, resolveTextEncoderGguf } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { GGUFQuantizationConfig } from "../../quantizers/quantization.ts";
-import { LoraAdapters } from "../../loaders/lora-adapters.ts";
 import { loadGgufEmbeddings } from "../../loaders/embedding-table.ts";
 import {
   encodeQwen3VLTextStreamed, loadQwen3VLEmbeddings, loadQwen3VLLayers, qwen3VLVisionWeights,
@@ -21,7 +21,7 @@ import {
   type Qwen3VLTextPrompt,
 } from "../../models/text_encoders/qwen3_vl.ts";
 import { QwenImage21Transformer, type SamplingBuffers } from "../../models/qwenimage21/qwen-image21-transformer.ts";
-import { readLora, uploadLora, type LoraAdapter } from "../../loaders/lora-weights.ts";
+import { readLora, uploadLora } from "../../loaders/lora-weights.ts";
 import { QWEN_IMAGE21_CONDITIONING_WEIGHTS, qwenImage21TransformerWeightShapes } from "../../models/qwenimage21/qwen-image21-transformer-config.ts";
 import { QwenImage21VaeDecoder } from "../../models/qwenimage21/qwen-image21-vae.ts";
 import { loadVaeKernels, type VaeKernels } from "../../models/autoencoders/vae-layers.ts";
@@ -114,7 +114,7 @@ export function isTurbo(pipe: QwenImage21Pipeline) { return savedSchedules.has(p
  *
  * Weights load in `from_pretrained` and stay resident; see `enable_model_cpu_offload`.
  */
-export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCallOptions], Promise<QwenImagePipelineOutput<RawImage[] | Float32Array>>, "text_encoder" | "transformer" | "vae"> {
+export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOptions], Promise<QwenImagePipelineOutput<RawImage[] | Float32Array>>, "text_encoder" | "transformer" | "vae"> {
   readonly transformer: QwenImage21Transformer2DModel;
   readonly text_encoder: Qwen3VLForConditionalGeneration;
   #vae: ImageVae;
@@ -123,7 +123,6 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
   #scheduler!: FlowMatchEulerDiscreteScheduler;
   /** The text encoder's vision tower, for condition images. */
   readonly #vision?: Vision;
-  readonly #lora = new LoraAdapters<LoraAdapter>();
   #adapterRevision = 0;
   // The snapshot's denoiser loads as GGUF-shaped weights with no quantized tensors.
   readonly #transformerContext = this.componentContext("transformer");
@@ -306,34 +305,13 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
    * low-rank update in f32.
    */
   async load_lora_weights(path: string, options: { weight_name?: string; adapter_name?: string; revision?: string } = {}): Promise<void> {
-    await this.#lora.load(options.adapter_name, async () => {
+    await this[loraAdapters].load(options.adapter_name, async () => {
       const location = await resolveLora(path, "QwenImage21Pipeline", options);
       return this.stream("lora", (reads) => readLora(location, qwenImage21TransformerWeightShapes(this.transformer.config), reads));
     });
     // A reloaded adapter can reuse the old name even while an edit is running.
     ++this.#adapterRevision;
   }
-
-  /** Diffusers' `set_adapters`: activate these adapters, each at its weight (default 1). */
-  set_adapters(adapterNames: string | readonly string[], adapterWeights?: number | readonly number[]): void {
-    this.#lora.set(adapterNames, adapterWeights);
-  }
-
-  /** Diffusers' `get_active_adapters`. */
-  get_active_adapters(): string[] { return this.#lora.activeEntries.map(({ name }) => name); }
-
-  /** Diffusers' `get_list_adapters`: loaded adapters per component. */
-  get_list_adapters(): { transformer: string[] } { return { transformer: this.#lora.allNames }; }
-
-  /** Diffusers' `delete_adapters`. */
-  delete_adapters(adapterNames: string | readonly string[]): void { this.#lora.delete(adapterNames); }
-
-  /** Diffusers' `unload_lora_weights`: drop every adapter. */
-  unload_lora_weights(): void { this.#lora.unload(); }
-
-  /** Diffusers' `disable_lora` / `enable_lora`: bypass the adapters without unloading them. */
-  disable_lora(): void { this.#lora.enabled = false; }
-  enable_lora(): void { this.#lora.enabled = true; }
 
   #configureVae(model: Autoencoder): ImageVae {
     if (isTinyVae(model)) {
@@ -512,10 +490,11 @@ export class QwenImage21Pipeline extends StreamedPipeline<[QwenImage21PipelineCa
     let prediction: KernelGpuTensor | undefined;
     const models: QwenImage21Transformer[] = [];
     try {
-      uploaded = uploadLora(context, this.#lora.active, loraScale);
+      const adapters = this[loraAdapters];
+      uploaded = uploadLora(context, adapters.active, loraScale);
       const { lora } = uploaded;
       const imagePrefix = edit?.prefixFor(JSON.stringify([
-        positive.states.shape[0], latentH, latentW, this.#lora.enabled, this.#lora.activeEntries, loraScale, this.#adapterRevision,
+        positive.states.shape[0], latentH, latentW, adapters.enabled, adapters.activeEntries, loraScale, this.#adapterRevision,
       ]));
       const create = (prompt: EncodedPrompt, sampling: SamplingBuffers) => new QwenImage21Transformer(
         context, this.transformer.config, dense, context.fromGpuBuffer(prompt.states.buffer, prompt.states), latentH, latentW,
