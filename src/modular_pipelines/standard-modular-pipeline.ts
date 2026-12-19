@@ -1,7 +1,19 @@
 // A modular wrapper loads its standard pipeline before returning.
 import { Callable, type StepEndCallback } from "../pipelines/callable.ts";
 
-interface ModularCall<Pipe> { output?: string; callback_on_step_end?: StepEndCallback<Pipe> }
+interface ModularCall<Pipe, Output extends string> {
+  output?: Output;
+  callback_on_step_end?: StepEndCallback<Pipe>;
+}
+
+/** Return the selected field and pass the modular pipeline to step callbacks. */
+export type ModularOptions<Pipe, Options, Output extends string = "images"> =
+  Omit<Options, "output_type" | "callback_on_step_end"> & ModularCall<Pipe, Output>;
+
+export function checkModularOutput({ output, output_type }: { output?: string; output_type?: string }, expected = "images") {
+  if (output !== undefined && output !== expected) throw new Error(`output must be "${expected}"`);
+  if (output_type !== undefined && output_type !== "pil") throw new Error('output_type must be "pil"');
+}
 
 type ComponentsOf<Components> = { readonly [Name in keyof Components]: Components[Name] | null };
 
@@ -82,7 +94,9 @@ export abstract class StandardModularPipeline<
   }
 
   /** Give step callbacks the modular pipeline the caller invoked. */
-  protected callOptions<T extends ModularCall<this>>({ output: _output, callback_on_step_end: callback, ...options }: T) {
+  protected callOptions<T extends ModularCall<this, string>>(call: T, expected?: string) {
+    checkModularOutput(call, expected);
+    const { output: _output, callback_on_step_end: callback, ...options } = call;
     const stepEnd: StepEndCallback<Pipe> | undefined = callback &&
       ((_pipe, step, timestep, kwargs) => callback(this, step, timestep, kwargs));
     return { ...options, output_type: "pil" as const, callback_on_step_end: stepEnd };

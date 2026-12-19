@@ -180,7 +180,7 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
       output_type = "pt", instruction = TEXT2MUSIC_INSTRUCTION, max_text_length = 256, max_lyric_length = 2048, bpm, keyscale, timesignature,
       task_type = "text2music", timesteps, signal } = options;
     signal?.throwIfAborted();
-    checkDenoisingOptions(options);
+    checkDenoisingOptions(options, "pt");
     for (const name of ["src_audio", "reference_audio", "audio_codes"]) {
       if ((options as unknown as Record<string, unknown>)[name] != null) throw new Error(`${name} is not supported yet: this release generates from text only`);
     }

@@ -1,18 +1,19 @@
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
 import type { ResourceReadOptions } from "../../utils/model-io/resource-root-io.ts";
 import { createGpuResourceScope, type GpuResourceScope } from "../../utils/gpu-resources.ts";
-import { createPipelineDevice, pipelineDevice, getPipelineIo } from "../pipeline-runtime.ts";
+import { createPipelineDevice, getPipelineIo } from "../pipeline-runtime.ts";
 import { vaeFiles } from "../../loaders/component-weights.ts";
-import { resolveSnapshot } from "../../loaders/hub.ts";
+import { readPipelineSnapshot, resolvePipeline } from "../../loaders/hub.ts";
 import { waitForReleases } from "../../loaders/resident-weights.ts";
 import { vaeScaleFactor, type AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
+import { checkStreamedPipelineAvailability } from "../availability.ts";
 import { Callable, checkDenoisingOptions, type DenoisingOptions } from "../callable.ts";
 import type { PipelineProgressCallback } from "../progress.ts";
 import { deviceContext, type StreamedLoadOptions } from "../streamed-pipeline.ts";
 import type { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage } from "../../utils/raw-image.ts";
-import { Qwen2Tokenizer, textEncoderFiles, transformerFiles, type Flux2Components, type Flux2Transformer2DModel, type Qwen3ForCausalLM } from "../../models/flux2/flux2-components.ts";
+import { textEncoderFiles, transformerFiles, type Flux2Components, type Flux2Transformer2DModel, type Qwen2Tokenizer, type Qwen3ForCausalLM } from "../../models/flux2/flux2-components.ts";
 import { flux2CheckSupport } from "./flux2-support.ts";
 import { decodeFlux2PackedLatentsToRgb, runFlux2DenoisingSteps, setFlux2Timesteps, type Flux2PhaseLog } from "./generation-utils.ts";
 import { startGpuTimer } from "./gpu-phase-fences.ts";
@@ -75,24 +76,9 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
    * checkpoints and devices return `{ ok: false, reason }`. If the headers cannot be read,
    * the check returns `{ ok: true }` and the subsequent load reports any read error.
    */
-  static async checkAvailability(modelRootOrId: string, options: Pick<PipelineLoadOptions, "revision" | "fetch"> = {}): Promise<{ ok: boolean; reason?: string }> {
-    let modelRoot: string;
-    try {
-      modelRoot = await resolveSnapshot(modelRootOrId, { pipeline: "Flux2KleinPipeline", revision: options.revision });
-    } catch (error) {
-      return { ok: false, reason: error instanceof Error ? error.message : String(error) };
-    }
-    const gpu = await pipelineDevice();
-    if ("reason" in gpu) return { ok: false, reason: gpu.reason };
-    try {
-      const reason = await flux2CheckSupport(modelRoot, getPipelineIo(), gpu.device, options.fetch);
-      return reason ? { ok: false, reason } : { ok: true };
-    } catch {
-      // Headers unreadable (offline / CORS / no range support): don't block — the real load surfaces it.
-      return { ok: true };
-    } finally {
-      await gpu.release();
-    }
+  static checkAvailability(modelRootOrId: string, options: Pick<PipelineLoadOptions, "revision" | "fetch"> = {}) {
+    return checkStreamedPipelineAvailability(resolvePipeline(modelRootOrId, "Flux2KleinPipeline", options),
+      ({ root }, device) => flux2CheckSupport(root, getPipelineIo(), device, options.fetch));
   }
 
   /**
@@ -104,19 +90,19 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
    * load. Components explicitly set to null are skipped.
    */
   static async from_pretrained(modelRootOrId: string, options: PipelineLoadOptions = {}): Promise<Flux2KleinPipeline> {
-    const modelRoot = await resolveSnapshot(modelRootOrId, { pipeline: "Flux2KleinPipeline", revision: options.revision, files: [
-      "model_index.json",
-      ...(options.scheduler ? [] : ["scheduler/scheduler_config.json"]),
-      ...(options.text_encoder !== null && !options.tokenizer ? Qwen2Tokenizer.files : []),
-      ...(options.text_encoder === undefined ? Object.values(textEncoderFiles()) : []),
-      ...(options.transformer === undefined ? Object.values(transformerFiles()) : []),
-      ...(options.vae === undefined ? Object.values(vaeFiles) : []),
-    ] });
+    const { root } = await readPipelineSnapshot(resolvePipeline(modelRootOrId, "Flux2KleinPipeline", options), {
+      optionalIndex: true, tokenizer: options.text_encoder !== null && !options.tokenizer,
+      files: [
+        ...(options.text_encoder === undefined ? Object.values(textEncoderFiles()) : []),
+        ...(options.transformer === undefined ? Object.values(transformerFiles()) : []),
+        ...(options.vae === undefined ? Object.values(vaeFiles) : []),
+      ],
+    });
     // A caller-supplied device keeps prompt embeddings alive across pipeline loads.
     const own = options.device ? undefined : await createPipelineDevice();
     try {
       const context = own?.context ?? await deviceContext(options.device!);
-      const loaded = await loadFlux2(context, modelRoot, options, getPipelineIo());
+      const loaded = await loadFlux2(context, root, options, getPipelineIo());
       return new Flux2KleinPipeline(loaded, own?.release ?? loaded.rt.queueIdle);
     } catch (error) {
       await own?.release();

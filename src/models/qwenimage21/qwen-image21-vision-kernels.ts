@@ -13,11 +13,11 @@ export const visionOps = {
 } satisfies KernelGroup;
 type VisionOps = LoadedKernels<typeof visionOps>;
 
-export interface QwenImage21VisionEncoding<T = Float32Array> {
+export interface QwenImage21VisionEncoding {
   readonly grid: Qwen35VisionGrid;
   readonly tokens: number;
-  readonly features: T;
-  readonly deepstack: readonly T[];
+  readonly features: GPUBuffer;
+  readonly deepstack: readonly GPUBuffer[];
 }
 
 function compileVision(context: KernelContext, config: QwenImage21VisionConfig, weights: VisionParameters,
@@ -85,37 +85,8 @@ export class QwenImage21VisionEncoder {
     this.#ops = ops;
   }
 
-  encode(pixels: Float32Array, width: number, height: number): Promise<QwenImage21VisionEncoding> {
-    return this.#encode(pixels, width, height, outputs => Promise.all(outputs.map(async tensor => {
-      const data = await tensor.read();
-      if (!(data instanceof Float32Array)) throw new Error("Expected float32 Qwen3-VL vision features");
-      return data;
-    })));
-  }
-
-  /** Snapshot graph outputs for the text encoder. The caller owns these copy-only buffers
-   * even after the tower changes grids or offloads its weights and context. */
-  encodeToGpu(pixels: Float32Array | KernelGpuTensor, width: number, height: number): Promise<QwenImage21VisionEncoding<GPUBuffer>> {
-    return this.#encode(pixels, width, height, outputs => {
-      const device = this.#context.device, encoder = device.createCommandEncoder();
-      const buffers: GPUBuffer[] = [];
-      try {
-        for (const src of outputs) {
-          const dst = device.createBuffer({ size: src.byteLength, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
-          buffers.push(dst);
-          encoder.copyBufferToBuffer(src.buffer, src.byteOffset, dst, 0, src.byteLength);
-        }
-        device.queue.submit([encoder.finish()]);
-        return buffers;
-      } catch (error) {
-        for (const buffer of buffers) buffer.destroy();
-        throw error;
-      }
-    });
-  }
-
-  async #encode<T>(pixels: Float32Array | KernelGpuTensor, width: number, height: number,
-    snapshot: (outputs: KernelGpuTensor[]) => T[] | Promise<T[]>): Promise<QwenImage21VisionEncoding<T>> {
+  /** The caller owns the snapshots even after the tower changes grids or offloads its weights. */
+  async encode(pixels: Float32Array | KernelGpuTensor, width: number, height: number): Promise<QwenImage21VisionEncoding> {
     const grid = qwen35VisionGridForSize(this.#config, { width, height });
     const { tokens, patches } = qwen35VisionGridShape(this.#config, grid);
     const rows = pixels instanceof Float32Array ? qwen35VisionPatchRows(this.#config, grid, pixels)
@@ -131,10 +102,23 @@ export class QwenImage21VisionEncoder {
     }
     const { graph } = this.#prepared;
     graph.run({ pixels: rows });
-    // Queue the snapshot before another encode can overwrite these graph outputs.
-    const [features, ...deepstack] = await snapshot([graph.outputs.features,
-      ...this.#config.deepstackLayers.map((_, i) => graph.outputs[qwen35VisionDeepstackOutput(i)])]);
-    return { grid, tokens, features, deepstack };
+    // Submit every copy before a concurrent encode can overwrite the graph outputs.
+    const device = this.#context.device, encoder = device.createCommandEncoder();
+    const buffers: GPUBuffer[] = [];
+    try {
+      const outputs = [graph.outputs.features, ...this.#config.deepstackLayers.map((_, i) => graph.outputs[qwen35VisionDeepstackOutput(i)])];
+      for (const src of outputs) {
+        const dst = device.createBuffer({ size: src.byteLength, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+        buffers.push(dst);
+        encoder.copyBufferToBuffer(src.buffer, src.byteOffset, dst, 0, src.byteLength);
+      }
+      device.queue.submit([encoder.finish()]);
+      const [features, ...deepstack] = buffers;
+      return { grid, tokens, features, deepstack };
+    } catch (error) {
+      for (const buffer of buffers) buffer.destroy();
+      throw error;
+    }
   }
 
   #clearGraph(): void {

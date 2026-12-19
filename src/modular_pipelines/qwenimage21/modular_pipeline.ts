@@ -4,20 +4,15 @@
 //   pipe.update_components({ guider: new ClassifierFreeGuidance({ guidance_scale: 4 }) });
 //   const [image] = await pipe({ prompt, negative_prompt, generator: new Generator().manual_seed(0), output: "images" });
 
-import type { DenoisingOptions } from "../../pipelines/callable.ts";
 import { ClassifierFreeGuidance, guidanceScale } from "../../guiders/guiders.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
-import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
+import { StandardModularPipeline, type ModularOptions } from "../standard-modular-pipeline.ts";
 import { QwenImage21Pipeline, isTinyVae, isTurbo, type QwenImage21Components as Components, type QwenImage21PipelineCallOptions } from "../../pipelines/qwenimage21/qwen-image21-pipeline.ts";
 
 type LoadOptions = NonNullable<Parameters<typeof QwenImage21Pipeline.from_pretrained>[1]>;
 
 /** The inputs of QwenImage21AutoBlocks: text to image, or editing `image`. */
-export interface QwenImage21ModularCallOptions
-  extends Omit<QwenImage21PipelineCallOptions, "true_cfg_scale" | "output_type" | keyof DenoisingOptions<unknown>>, DenoisingOptions<QwenImage21ModularPipeline> {
-  /** What to return; this release returns the images. */
-  output?: "images";
-}
+export type QwenImage21ModularCallOptions = ModularOptions<QwenImage21ModularPipeline, Omit<QwenImage21PipelineCallOptions, "true_cfg_scale">>;
 
 /** Diffusers' `QwenImage21ModularPipeline`. */
 export class QwenImage21ModularPipeline extends StandardModularPipeline<

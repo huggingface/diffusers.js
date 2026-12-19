@@ -10,6 +10,7 @@ import { Flux2Transformer2DModel, Qwen3ForCausalLM, textEncoderFiles, transforme
 import { pipelineIoOptions } from "./stage.ts";
 import type { ResourceReadOptions, ResourceRoot, ResourceRootIo } from "../../utils/model-io/resource-root-io.ts";
 import type { LazySafeTensors } from "../../utils/safetensors/lazy-reader.ts";
+import { SafeTensorsError } from "../../utils/safetensors/metadata.ts";
 import type { DeviceCapabilities } from "../../utils/device.ts";
 
 /** Return the first buffer limit that would prevent loading the default components. */
@@ -19,7 +20,12 @@ export async function flux2CheckSupport(modelRoot: ResourceRoot, io: ResourceRoo
   const options = pipelineIoOptions(fetch);
   const read: ReadJson = (root, rel) => io.readJsonResource(root, rel, options);
   const check = async (file: string, plan: (header: LazySafeTensors) => { weightSpecs: Weight[]; release(): void }) => {
-    const header = await io.openSafeTensorsResource(modelRoot, file, options);
+    // Defer network failures to the load. Corrupt headers and invalid plans still fail preflight.
+    const header = await io.openSafeTensorsResource(modelRoot, file, options).catch(error => {
+      if (error instanceof SafeTensorsError) throw error;
+      return null;
+    });
+    if (!header) return null;
     try {
       const weights = plan(header);
       try {

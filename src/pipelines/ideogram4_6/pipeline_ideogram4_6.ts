@@ -111,12 +111,10 @@ export function tokenizeIdeogram46Prompt(tokenizer: Tokenizer, prompt: string, m
 }
 
 export function checkInputs(options: Ideogram46PipelineCallOptions, minSide: number, unit: number, channels: number): ImageGrid {
-  const { height = DEFAULT_SIZE, width = DEFAULT_SIZE, num_inference_steps = DEFAULT_STEPS, guidance_scale = 1,
-    output_type = "pil" } = options;
+  const { height = DEFAULT_SIZE, width = DEFAULT_SIZE, num_inference_steps = DEFAULT_STEPS, guidance_scale = 1 } = options;
   if (typeof options.prompt !== "string") throw new Error("prompt must be a string");
   if (options.reference_images != null) throw new Error("reference_images is not supported yet: this release generates from text only");
   checkDenoisingOptions(options);
-  if (output_type !== "pil" && output_type !== "latent") throw new Error('output_type must be "pil" or "latent"');
   if (guidance_scale !== 1) throw new Error("guidance_scale other than 1 is not supported yet: the released model samples without guidance");
   if (!Number.isInteger(num_inference_steps) || num_inference_steps < 1) throw new Error(`num_inference_steps must be >= 1, got ${num_inference_steps}`);
   if ((options.height === undefined) !== (options.width === undefined)) throw new Error("Pass both height and width, or neither.");

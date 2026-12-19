@@ -29,11 +29,9 @@ export function transformerProjections(g: KernelGraphBuilder, ops: TransformerOp
   quant: Readonly<Record<string, GgufQuantWeight>>, lora: LoraGpuLayers) {
   const projection = ggufProjections(g, ops, weights, quant, { model: "Qwen-Image" });
   function project(name: string, x: Tensor, y?: Tensor, blockProjection = false) {
-    const key = `${name}.weight`, shape = shapes[key], inFeatures = shape[1];
-    if (x.shape[1] !== inFeatures) throw new Error(`${name} expected ${inFeatures} features, got ${x.shape[1]}`);
-    const layers = lora[name];
+    const key = `${name}.weight`, layers = lora[name];
     // Both BF16 routes select the same unsplit FP32 reduction for these block projections.
-    let result = projection.project(key, x, shape, {
+    let result = projection.project(key, x, shapes[key], {
       out: layers?.length ? undefined : y, bf16: blockProjection && x.shape[0] >= 256,
     });
     layers?.forEach((layer, i) => {

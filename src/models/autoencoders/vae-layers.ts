@@ -1,5 +1,5 @@
 /** Kernels and resident weights for the Qwen-Image VAE and Wan's causal video VAE, and the layers they share. */
-import { type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
+import type { KernelContext, KernelGpuTensor, KernelGraphBuilder, KernelSymbolicTensor } from "@huggingface/kernels";
 import type { ShardedSafeTensors } from "../../utils/safetensors/sharded-reader.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { loadWithKernels, withComponentContext } from "../../loaders/weight-plan.ts";

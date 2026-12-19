@@ -43,10 +43,15 @@ export interface DenoisingOptions<Pipe> {
   signal?: AbortSignal;
 }
 
-/** Enforce the output count and callback input types for JavaScript callers. */
-export function checkDenoisingOptions({ num_images_per_prompt = 1, num_videos_per_prompt = 1, callback_on_step_end_tensor_inputs: inputs = [] }: {
+/** Check JavaScript call options before tokenization or GPU work. */
+export function checkDenoisingOptions(options: {
   num_images_per_prompt?: number; num_videos_per_prompt?: number; callback_on_step_end_tensor_inputs?: readonly string[];
-}): void {
+  output_type?: string; attention_kwargs?: { scale?: number };
+}, format: "pil" | "pt" = "pil"): void {
+  const { num_images_per_prompt = 1, num_videos_per_prompt = 1, callback_on_step_end_tensor_inputs: inputs = [],
+    output_type = format, attention_kwargs } = options;
+  if (output_type !== format && output_type !== "latent") throw new Error(`output_type must be "${format}" or "latent"`);
+  if (attention_kwargs?.scale !== undefined && !Number.isFinite(attention_kwargs.scale)) throw new Error("attention_kwargs.scale must be finite");
   if (num_images_per_prompt !== 1) throw new Error("num_images_per_prompt must be 1");
   if (num_videos_per_prompt !== 1) throw new Error("num_videos_per_prompt must be 1");
   if (!Array.isArray(inputs) || inputs.length > 1 || (inputs.length && inputs[0] !== "latents")) {

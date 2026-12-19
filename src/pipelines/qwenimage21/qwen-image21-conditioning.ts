@@ -30,7 +30,7 @@ export interface ConditionVae {
 export class QwenImage21Conditions {
   readonly textPrefix = new PrefixCache();
   readonly imagePrefix = new PrefixCache();
-  readonly #vision: QwenImage21VisionEncoding<GPUBuffer>[] = [];
+  readonly #vision: QwenImage21VisionEncoding[] = [];
   readonly #images: (ConditionImage & { grid: Grid })[];
   readonly #resolution: number;
   readonly #context: KernelContext;
@@ -88,7 +88,7 @@ export class QwenImage21Conditions {
         for (const [i, input] of inputs.entries()) {
           const pixels = "rgba" in input ? qwenImage21VisionPixels(input, config.imageMean, config.imageStd) : input;
           const { width, height } = this.#images[i].size;
-          this.#vision.push(await tower.encodeToGpu(pixels, width, height));
+          this.#vision.push(await tower.encode(pixels, width, height));
         }
       });
     } finally {

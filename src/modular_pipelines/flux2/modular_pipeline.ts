@@ -4,23 +4,16 @@
 //   const [image] = await pipe({ prompt, generator: new Generator().manual_seed(0), output: "images" });
 //
 // Flux2KleinPipeline loads the weights and runs the steps.
-import type { StepEndCallback } from "../../pipelines/callable.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
-import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
+import { StandardModularPipeline, type ModularOptions } from "../standard-modular-pipeline.ts";
 import type { Flux2Components } from "../../models/flux2/flux2-components.ts";
-import { Flux2KleinPipeline, type Flux2KleinPipelineCallOptions, type Flux2Component, type PipelineLoadOptions } from "../../pipelines/flux2/flux2-klein-pipeline.ts";
+import { Flux2KleinPipeline, type Flux2KleinPipelineCallOptions, type Flux2Component, type PipelineLoadOptions as LoadOptions } from "../../pipelines/flux2/flux2-klein-pipeline.ts";
 
 type Components = { [Key in keyof Flux2Components]-?: NonNullable<Flux2Components[Key]> };
-type LoadOptions = PipelineLoadOptions;
 
 /** The inputs of Flux2KleinAutoBlocks' text-to-image workflow. */
-export interface Flux2KleinModularCallOptions
-  extends Omit<Flux2KleinPipelineCallOptions, "prompt" | "guidance_scale" | "output_type" | "prompt_embeds" | "release_transformer_before_decode" | "callback_on_step_end"> {
-  prompt: string;
-  callback_on_step_end?: StepEndCallback<Flux2KleinModularPipeline>;
-  /** What to return; this release returns the images. */
-  output?: "images";
-}
+export type Flux2KleinModularCallOptions = ModularOptions<Flux2KleinModularPipeline,
+  Omit<Flux2KleinPipelineCallOptions, "guidance_scale" | "prompt_embeds" | "release_transformer_before_decode">> & { prompt: string };
 
 /** Diffusers' `Flux2KleinModularPipeline`, the step-distilled and guidance-free Flux2 Klein, for the
  *  Bonsai checkpoints. Their `model_index.json` does not say `is_distilled`, which Diffusers reads as

@@ -10,7 +10,7 @@
 import { FlowMatchEulerDiscreteScheduler, linearSigmas } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { checkDenoisingOptions, denoiseEuler, type DenoisingOptions } from "../../pipelines/callable.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../../pipelines/streamed-pipeline.ts";
-import { assertCanUpdate } from "../standard-modular-pipeline.ts";
+import { assertCanUpdate, checkModularOutput } from "../standard-modular-pipeline.ts";
 import { packTokens, resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage } from "../../utils/raw-image.ts";
 import { GGUFQuantizationConfig } from "../../quantizers/quantization.ts";
@@ -118,7 +118,7 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
     ++this.#pendingLoads;
     try {
       const root = this.#root;
-      const signal = this.loadSignal, options = snapshotOptions(signal, this.#token);
+      const signal = this.loadSignal, options = snapshotOptions({ signal, token: this.#token });
       const components = await loadComponents({
         transformer: this.#transformer ?? Flux3Transformer2DModel.from_single_file(this.#defaultGguf!, { ...options, config: root, quantization_config: new GGUFQuantizationConfig() }),
         text_encoder: this.#text_encoder ?? Qwen3VLForConditionalGeneration.from_pretrained(root, options),
@@ -182,6 +182,7 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
   get scheduler(): FlowMatchEulerDiscreteScheduler { return this.#scheduler; }
 
   async _call(options: Flux3DistilledCallOptions): Promise<RawImage[]> {
+    checkModularOutput(options);
     checkDenoisingOptions(options);
     const transformerComponent = this.#transformer, text_encoder = this.#text_encoder, tokenizer = this.#tokenizer, vae = this.#vae;
     if (!transformerComponent || !text_encoder || !tokenizer || !vae) throw new Error("Call load_components() before generating");

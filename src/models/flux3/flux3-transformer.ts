@@ -111,11 +111,7 @@ export async function createFlux3Transformer(context: KernelContext, c: Flux3Tra
     sigmas: { dtype: "float32", shape: [2] }, time: timeShape, target: timeShape,
   } }, (g, inputs) => {
     const { project } = ggufProjections(g, projections, weights.dense, weights.quant, { model: "FLUX.3", cacheWeights: true });
-    const linear = (name: string, x: Tensor) => {
-      const shape = shapes[name]!, inFeatures = shape[1];
-      if (x.shape[1] !== inFeatures) throw new Error(`${name} expected ${inFeatures} features, got ${x.shape[1]}`);
-      return project(name, x, shape, { bf16: x.shape[0]! >= 64, explicitOutputShape: true });
-    };
+    const linear = (name: string, x: Tensor) => project(name, x, shapes[name]!, { bf16: x.shape[0]! >= 64 });
     const silu = (x: Tensor) => g.op(ops.swish, { x }, { attrs: { alpha: 1 } }).y;
     const add = (a: Tensor, b: Tensor) => g.op(ops.add, { a, b }).c;
     const norm = (x: Tensor, mod: Tensor) => g.op(ops.norm, { xT: x, shiftBufT: mod, scaleBufT: mod }, {

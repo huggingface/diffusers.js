@@ -4,19 +4,15 @@
 //   const [image] = await pipe({ prompt, generator: new Generator().manual_seed(0), output: "images" });
 //
 // DreamLiteMobilePipeline runs the steps.
-import type { DenoisingOptions } from "../../pipelines/callable.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
-import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
+import { StandardModularPipeline, type ModularOptions } from "../standard-modular-pipeline.ts";
 import { DreamLiteMobilePipeline, type DreamLiteMobileComponents as Components, type DreamLiteMobilePipelineCallOptions } from "../../pipelines/dreamlite/dreamlite-mobile-pipeline.ts";
 
 type LoadOptions = NonNullable<Parameters<typeof DreamLiteMobilePipeline.from_pretrained>[1]>;
 
 /** The inputs of the pipeline's blocks. The checkpoint is guidance-distilled, so there is no guider. */
-export interface DreamLiteMobileModularCallOptions extends Omit<DreamLiteMobilePipelineCallOptions,
-  "guidance_scale" | "image_guidance_scale" | "output_type" | keyof DenoisingOptions<unknown>>, DenoisingOptions<DreamLiteMobileModularPipeline> {
-  /** What to return; this release returns the images. */
-  output?: "images";
-}
+export type DreamLiteMobileModularCallOptions = ModularOptions<DreamLiteMobileModularPipeline,
+  Omit<DreamLiteMobilePipelineCallOptions, "guidance_scale" | "image_guidance_scale">>;
 
 /** A modular pipeline for DreamLiteMobilePipeline checkpoints, which Diffusers does not define. */
 export class DreamLiteMobileModularPipeline extends StandardModularPipeline<
