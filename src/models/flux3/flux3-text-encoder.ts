@@ -4,7 +4,7 @@
 // recipe), and the hidden states after layers 4, 8, ..., 32 are stacked per token.
 //
 // Padding takes position id 1, as in the transformers version FLUX.3 was trained with.
-import { encodeQwen3VLTextStreamed, type Qwen3VLTextConfig } from "../text_encoders/qwen3_vl.ts";
+import { encodeQwen3VLTextStreamed, type Qwen3VLProcessor, type Qwen3VLTextConfig } from "../text_encoders/qwen3_vl.ts";
 import type { ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
 import type { ResidentLayerGroups } from "../../loaders/resident-weights.ts";
@@ -12,37 +12,20 @@ import type { ResidentLayerGroups } from "../../loaders/resident-weights.ts";
 /** `text_encoder_out_layers`: the `hidden_states` indices stacked into the prompt embedding. */
 export const FLUX3_TEXT_OUT_LAYERS: readonly number[] = [4, 8, 12, 16, 20, 24, 28, 32];
 /** The text window is the prompt's length rounded up to this many tokens. */
-export const FLUX3_TEXT_PAD_MULTIPLE = 80;
-export const FLUX3_MAX_SEQUENCE_LENGTH = 8192;
+const FLUX3_TEXT_PAD_MULTIPLE = 80;
 /** Layers streamed per group: one keeps the resident set small. */
 export const FLUX3_TEXT_LAYERS_PER_GROUP = 1;
 
-interface Flux3Tokenizer {
-  encode(text: string): { ids: number[] } | Promise<{ ids: number[] }>;
-}
-
-interface Flux3TokenizedPrompt {
-  /** The padded window. */
-  readonly inputIds: Uint32Array;
-  /** Real (unpadded) tokens; the rest are padding. */
-  readonly realLength: number;
-}
-
-/** Qwen3-VL's chat template for one user message with the generation prompt. */
-export function flux3PromptText(prompt: string): string {
-  return `<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n`;
-}
-
-export async function tokenizeFlux3Prompt(tokenizer: Flux3Tokenizer, prompt: string,
-  maxSequenceLength = FLUX3_MAX_SEQUENCE_LENGTH): Promise<Flux3TokenizedPrompt> {
-  const ids = (await tokenizer.encode(flux3PromptText(prompt))).ids.slice(0, maxSequenceLength);
-  const [padId] = (await tokenizer.encode("<|endoftext|>")).ids;
-  if (padId === undefined) throw new Error("The tokenizer has no <|endoftext|> padding token");
+export function tokenizeFlux3Prompt(processor: Qwen3VLProcessor, prompt: string, maxSequenceLength = 8192) {
+  if (!Number.isInteger(maxSequenceLength) || maxSequenceLength <= 0) throw new Error("max_sequence_length must be a positive integer");
+  const { ids, padId } = processor.encodeUserMessage(prompt, maxSequenceLength);
   const padded = Math.min(Math.ceil(ids.length / FLUX3_TEXT_PAD_MULTIPLE) * FLUX3_TEXT_PAD_MULTIPLE, maxSequenceLength);
   const inputIds = new Uint32Array(padded).fill(padId);
   inputIds.set(ids);
   return { inputIds, realLength: ids.length };
 }
+
+type Flux3TokenizedPrompt = ReturnType<typeof tokenizeFlux3Prompt>;
 
 /** Position ids: `0..realLength-1`, then 1 for every padding token, the same on all three MRoPE axes. */
 export function flux3TextPositions(tokens: Flux3TokenizedPrompt): Int32Array {

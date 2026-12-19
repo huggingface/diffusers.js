@@ -9,9 +9,9 @@
 // the timestep the step jumps to (a flow map: the step-distilled checkpoint). Every modulation is
 // one vector per mode, so a step's per-token work is the blocks alone. Activations are f32.
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { buildRopeTables } from "../embeddings.ts";
+import { buildRopeTables, fluxPositionIds, timestepEmbedding } from "../embeddings.ts";
 import { attentionScale } from "../attention.ts";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import { ggufProjections, projectionOps } from "../projections.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
@@ -33,26 +33,8 @@ export interface Flux3TransformerConfig {
   flow_map: boolean;
 }
 
-/**
- * Diffusers' `get_timestep_embedding(t, dim, flip_sin_to_cos=True, downscale_freq_shift=0)` in
- * PyTorch's float32 arithmetic: the angles `t * freq` reach about 1000 radians, where float32
- * rounding moves them by up to ~6e-5, and every modulation vector is computed from these values.
- */
-export function flux3TimestepEmbedding(timestep: number, dim: number, maxPeriod = 10000): Float32Array {
-  const half = dim / 2, out = new Float32Array(dim), logPeriod = Math.fround(-Math.log(maxPeriod)), t = Math.fround(timestep);
-  for (let k = 0; k < half; ++k) {
-    const freq = Math.fround(Math.exp(Math.fround(Math.fround(logPeriod * k) / half)));
-    const angle = Math.fround(t * freq);
-    out[k] = Math.fround(Math.cos(angle));
-    out[half + k] = Math.fround(Math.sin(angle));
-  }
-  return out;
-}
-
 /** The model was trained with image row/column positions scaled by this (Flux3PrepareLatentsStep). */
 const FLUX3_IMAGE_ROPE_SCALE = 0.5;
-
-const BLOCK_PROJECTIONS = ["q_proj", "k_proj", "v_proj", "attn_out", "mlp_in", "mlp_out"] as const;
 
 /** Text-to-image weights `[out, in]` (or `[n]`), by GGUF name; reference-image modes are left out. */
 export function flux3TransformerWeightShapes(c: Flux3TransformerConfig): Record<string, readonly number[]> {
@@ -74,9 +56,9 @@ export function flux3TransformerWeightShapes(c: Flux3TransformerConfig): Record<
     shapes["ref_time_in.out_layer.weight"] = [inner, inner];
   }
   const block = (prefix: string) => {
-    for (const name of BLOCK_PROJECTIONS) {
-      shapes[`${prefix}.${name}.weight`] = name === "mlp_in" ? [2 * mlp, inner] : name === "mlp_out" ? [inner, mlp] : [inner, inner];
-    }
+    for (const name of ["q_proj", "k_proj", "v_proj", "attn_out"]) shapes[`${prefix}.${name}.weight`] = [inner, inner];
+    shapes[`${prefix}.mlp_in.weight`] = [2 * mlp, inner];
+    shapes[`${prefix}.mlp_out.weight`] = [inner, mlp];
     shapes[`${prefix}.norm.query_norm.scale`] = [hd];
     shapes[`${prefix}.norm.key_norm.scale`] = [hd];
   };
@@ -87,47 +69,43 @@ export function flux3TransformerWeightShapes(c: Flux3TransformerConfig): Record<
 
 /** Upload the denoiser from a GGUF: quantized projections stay packed, BF16 and F32 tensors dense. */
 export function loadFlux3TransformerGguf(context: KernelContext, path: string, config: Flux3TransformerConfig,
-  reads?: ReadCounter): Promise<GgufWeights<KernelGpuTensor>> {
+  reads?: ReadCounter): Promise<GgufWeights> {
   return loadKernelGgufFile(context, path, source => identityGgufMap(source, flux3TransformerWeightShapes(config), "FLUX.3"), { reads });
 }
 
-const flux3Ops = kernelGroup({
+const flux3Ops = {
   add: "ai.onnx.Add", concat: "ai.onnx.Concat", norm: "com.xenova.LayerNormModulate",
   attention: "com.xenova.Attention", axpy: "com.xenova.Axpy",
   swish: "ai.onnx.Swish", rope: "com.xenova.RMSNormRopeColumns",
   gate: "co.huggingface.GatedMlpActivation", euler: "com.xenova.FlowMatchEulerStep",
-});
+} satisfies KernelGroup;
 type Tensor = KernelGpuTensor | KernelSymbolicTensor | { data: Float32Array; shape: readonly number[] };
 
 /** Compile one generation's denoiser for its prompt and image geometry. */
-export async function createFlux3Transformer(context: KernelContext, c: Flux3TransformerConfig, weights: GgufWeights<KernelGpuTensor>,
+export async function createFlux3Transformer(context: KernelContext, c: Flux3TransformerConfig, weights: GgufWeights,
   promptEmbeds: KernelGpuTensor, latentH: number, latentW: number, sample: KernelGpuTensor) {
   if (!c.flow_map) throw new Error("This FLUX.3 denoiser runs the step-distilled (flow_map) checkpoint");
   const [textSeq, width] = promptEmbeds.shape;
   if (promptEmbeds.dtype !== "float32" || promptEmbeds.shape.length !== 2 || width !== c.joint_attention_dim) {
     throw new Error("FLUX.3 prompt embedding shape or dtype mismatch");
   }
-  const [ops, projections] = await Promise.all([flux3Ops(), projectionOps(weights.dense, weights.quant)]);
+  const [ops, projections] = await Promise.all([loadKernels(flux3Ops), projectionOps(weights.dense, weights.quant)]);
   const heads = c.num_attention_heads, headDim = c.attention_head_dim, inner = heads * headDim;
   const mlpInner = Math.trunc(inner * c.mlp_ratio), eps = c.eps;
   const imageSeq = latentH * latentW, totalSeq = textSeq + imageSeq;
   const shapes = flux3TransformerWeightShapes(c);
-  const textIds = new Float32Array(textSeq * 4), imageIds = new Float32Array(imageSeq * 4);
-  for (let row = 0; row < textSeq; ++row) textIds[row * 4 + 3] = row;
-  for (let row = 0; row < imageSeq; ++row) {
-    imageIds[row * 4 + 1] = Math.floor(row / latentW) * FLUX3_IMAGE_ROPE_SCALE;
-    imageIds[row * 4 + 2] = (row % latentW) * FLUX3_IMAGE_ROPE_SCALE;
-  }
-  const jointIds = new Float32Array(totalSeq * 4);
-  jointIds.set(textIds); jointIds.set(imageIds, textSeq * 4);
-  const table = (ids: Float32Array, rows: number) => {
-    const { cos, sin } = buildRopeTables({ ids, seqLen: rows, axesDim: c.axes_dims_rope, theta: c.rope_theta });
-    const shape = [rows, headDim];
-    return [{ data: cos, shape }, { data: sin, shape }] as const;
+  const rope = buildRopeTables({
+    ids: fluxPositionIds(textSeq, latentH, latentW, FLUX3_IMAGE_ROPE_SCALE), seqLen: totalSeq,
+    axesDim: c.axes_dims_rope, theta: c.rope_theta ?? 10000,
+  });
+  if (rope.headDim !== headDim) throw new Error("FLUX.3 rotary axes must span the attention head");
+  const table = (first: number, rows: number) => {
+    const view = (data: Float32Array) => ({ data: data.subarray(first * headDim, (first + rows) * headDim), shape: [rows, headDim] });
+    return [view(rope.cos), view(rope.sin)] as const;
   };
-  const txtRope = table(textIds, textSeq), imgRope = table(imageIds, imageSeq), jointRope = table(jointIds, totalSeq);
+  const txtRope = table(0, textSeq), imgRope = table(textSeq, imageSeq), jointRope = table(0, totalSeq);
   const timeShape = { dtype: "float32", shape: [1, c.timestep_channels] } as const;
-  const zeroTime = { data: flux3TimestepEmbedding(0, c.timestep_channels), shape: timeShape.shape };
+  const zeroTime = { data: timestepEmbedding(0, c.timestep_channels, "float32"), shape: timeShape.shape };
   // Keep widened projections in reusable step scratch. Hoisting them would retain a full FP32 copy of each weight.
   const graph = await compileGraph({ context, precomputeConstants: false, inputs: {
     sigmas: { dtype: "float32", shape: [2] }, time: timeShape, target: timeShape,
@@ -191,8 +169,9 @@ export async function createFlux3Transformer(context: KernelContext, c: Flux3Tra
     const velocity = linear("final_layer.image.linear.weight", norm(hidden, finalMod));
     return g.op(ops.euler, { sampleT: sample, velocityT: velocity, sigmasT: inputs.sigmas });
   });
+  // Preserve the float32 rounding between the pipeline normalization and the embedding scale.
   const timeEmbedding = (scheduled: number) =>
-    flux3TimestepEmbedding(Math.fround(Math.fround(scheduled / 1000) * 1000), c.timestep_channels);
+    timestepEmbedding(Math.fround(Math.fround(scheduled / 1000) * 1000), c.timestep_channels, "float32");
   return {
     step(timestep: number, target: number, sigmas: Float32Array): Promise<void> {
       return graph.run({ sigmas, time: timeEmbedding(timestep), target: timeEmbedding(target) });

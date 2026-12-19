@@ -2,6 +2,7 @@
 import type { ByteSource } from "./byte-source.ts";
 import { packIntoChunks, type RangeEntry } from "./chunking.ts";
 import { countReads, type ReadCounter } from "./counted-reads.ts";
+import { wrapByteSource } from "./direct-byte-destination.ts";
 import { DEFAULT_CHUNK_LIMITS, readWeightRange, runChunks } from "./stream-range-chunks.ts";
 
 type Span = Pick<RangeEntry, "begin" | "end">;
@@ -148,8 +149,7 @@ export class CachedSpans {
       this.available = false;
       return source;
     }
-    return {
-      ...source,
+    return wrapByteSource(source, {
       readTensor: async (begin, end) => {
         const bytes = await source.readTensor(begin, end);
         if (bytes?.length === end - begin) this.#ranges.push({ begin, end });
@@ -166,6 +166,6 @@ export class CachedSpans {
         }
         this.available = false;
       },
-    };
+    });
   }
 }

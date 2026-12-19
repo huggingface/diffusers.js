@@ -1,66 +1,35 @@
 import { packTokens } from "../../utils/generator.ts";
 
+/** FLUX.2 and FLUX.3 pack 2x2 latent patches into each image token. */
+export function fluxImageGrid(height: number, width: number, vaeScale: number) {
+  const tokenPixels = vaeScale * 2;
+  if (!Number.isInteger(height) || !Number.isInteger(width) || height < tokenPixels || width < tokenPixels) {
+    throw new Error(`height and width must be integers of at least ${tokenPixels}`);
+  }
+  const patchH = Math.floor(height / tokenPixels), patchW = Math.floor(width / tokenPixels);
+  return { patchH, patchW, imageSeq: patchH * patchW };
+}
+
 interface Flux2PackedLatentsOptions {
-  /** The noise source: a `Generator`, whose stream Diffusers' `torch.randn` call draws from. */
   generator: { randn(count: number): Float32Array };
-  height: number;
-  width: number;
-  latentChannels?: number;
-  /** Channel-major `[latentChannels * 4, height / 16, width / 16]` latents to use instead of drawing noise. */
+  grid: ReturnType<typeof fluxImageGrid>;
+  latentChannels: number;
+  /** Channel-major `[latentChannels * 4, patchH, patchW]` latents to use instead of drawing noise. */
   latents?: Float32Array | null;
 }
 
-export interface Flux2PackedLatents {
-  values: Float32Array;
-  shape: [number, number];
-  imageSeq: number;
-  patchH: number;
-  patchW: number;
-  patchedC: number;
-  latentH: number;
-  latentW: number;
-  latentC: number;
-}
+export type Flux2PackedLatents = ReturnType<typeof makeFlux2PackedLatents>;
 
-export function makeFlux2PackedLatents({
-  generator,
-  height,
-  width,
-  latentChannels = 32,
-  latents = null,
-}: Flux2PackedLatentsOptions): Flux2PackedLatents {
-  const size = normalizeFlux2ImageSize(height, width);
-  assertPositiveInteger("latentChannels", latentChannels);
-  const latentH = size.height / 8;
-  const latentW = size.width / 8;
-  const patchH = size.height / 16;
-  const patchW = size.width / 16;
-  const imageSeq = patchH * patchW;
+export function makeFlux2PackedLatents({ generator, grid, latentChannels, latents }: Flux2PackedLatentsOptions) {
+  if (!Number.isInteger(latentChannels) || latentChannels <= 0) throw new Error("latentChannels must be a positive integer");
+  const { patchH, patchW, imageSeq } = grid;
   const patchedC = latentChannels * 4;
   if (latents && latents.length !== imageSeq * patchedC) throw new Error(`latents must hold ${patchedC} x ${patchH} x ${patchW} values`);
   return {
+    patchH, patchW,
     values: packTokens(latents ?? generator.randn(patchedC * imageSeq), patchedC, imageSeq),
-    shape: [imageSeq, patchedC],
-    imageSeq,
-    patchH,
-    patchW,
-    patchedC,
-    latentH,
-    latentW,
-    latentC: latentChannels,
+    shape: [imageSeq, patchedC] as [number, number],
+    latentH: patchH * 2,
+    latentW: patchW * 2,
   };
-}
-
-/** Validate and floor `height` and `width` down to multiples of 16 (matching Diffusers' Flux2 Klein). */
-export function normalizeFlux2ImageSize(height: number, width: number): { height: number; width: number } {
-  if (!Number.isInteger(height) || !Number.isInteger(width) || height < 16 || width < 16) {
-    throw new Error("height and width must be integers of at least 16");
-  }
-  return { height: Math.floor(height / 16) * 16, width: Math.floor(width / 16) * 16 };
-}
-
-function assertPositiveInteger(name: string, value: number): void {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new Error(`${name} must be a positive integer`);
-  }
 }

@@ -4,8 +4,9 @@
 // first token is the timbre embedding. With one unpadded prompt, packing the three is concatenation:
 // lyrics, timbre, prompt.
 import { compileGraph, type KernelContext, type KernelGpuTensor } from "@huggingface/kernels";
+import { loadKernels } from "../../kernels/pinned-kernel.ts";
 import { qwen3LayerShapes } from "../text_encoders/qwen3.ts";
-import { uploadWeights } from "../../loaders/upload-weights.ts";
+import { bf16ProjectionPlan, uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import { aceStepLayers, aceStepOps, DIFFUSERS_ATTENTION, qwen3Layer, readBf16AsFloat32, rotaryTables, slidingWindowMask, type Tensor } from "./ace-step-layers.ts";
 
@@ -40,32 +41,30 @@ export function aceStepLayerTypes(count: number, given?: readonly string[] | nul
 
 /** The weights of the encoder stacks the encoder runs; `null_condition_emb` (guidance only) and the
  *  timbre encoder's unused `special_token` are not read. */
-export function aceStepConditionEncoderWeightShapes(c: AceStepConditionEncoderConfig): Record<string, readonly number[]> {
+export function aceStepConditionEncoderWeightPlan(c: AceStepConditionEncoderConfig) {
   if (c.attention_bias) throw new Error("AceStepConditionEncoder: attention biases are not supported");
-  const h = c.hidden_size;
-  const shapes: Record<string, readonly number[]> = { "text_projector.weight": [h, c.text_hidden_dim] };
+  const h = c.hidden_size, dense: Record<string, readonly number[]> = {};
+  const projections: Record<string, readonly [number, number]> = { "text_projector.weight": [h, c.text_hidden_dim] };
   const encoder = (name: string, input: number, layers: number) => {
-    Object.assign(shapes, { [`${name}.embed_tokens.weight`]: [h, input], [`${name}.embed_tokens.bias`]: [h], [`${name}.norm.weight`]: [h] });
-    for (let i = 0; i < layers; ++i) Object.assign(shapes, qwen3LayerShapes(`${name}.layers.${i}`, c, DIFFUSERS_ATTENTION));
+    projections[`${name}.embed_tokens.weight`] = [h, input];
+    dense[`${name}.embed_tokens.bias`] = [h];
+    dense[`${name}.norm.weight`] = [h];
+    const stack = qwen3LayerShapes(`${name}.layers`, c, 0, layers, DIFFUSERS_ATTENTION);
+    Object.assign(projections, stack.projections);
+    Object.assign(dense, stack.norms);
   };
   encoder("lyric_encoder", c.text_hidden_dim, c.num_lyric_encoder_hidden_layers);
   encoder("timbre_encoder", c.timbre_hidden_dim, c.num_timbre_encoder_hidden_layers);
-  return shapes;
+  return bf16ProjectionPlan(projections, dense);
 }
 
-/** Upload the encoder: the matrices as BF16 words, norms and biases widened to f32. */
-export function loadAceStepConditionEncoder(context: KernelContext, files: ComponentWeightFiles,
-  c: AceStepConditionEncoderConfig): Promise<Record<string, KernelGpuTensor>> {
-  const shapes = aceStepConditionEncoderWeightShapes(c);
-  return readComponentWeights(files, "condition_encoder", (source) =>
-    uploadWeights(context, source, shapes, { convert: (name) => name.endsWith(".weight") && shapes[name]!.length === 2 ? undefined : "float32" }));
-}
-
-/** The checkpoint's encoded silence `[frames, timbre_hidden_dim]`, widened from BF16: the reference
- *  audio when there is none, and the source latents of text-to-music. */
-export function readAceStepSilenceLatent(files: ComponentWeightFiles, c: AceStepConditionEncoderConfig): Promise<Float32Array> {
-  return readComponentWeights(files, "condition_encoder", (source) =>
-    readBf16AsFloat32(source, SILENCE, [1, source.info(SILENCE).shape[1]!, c.timbre_hidden_dim]));
+/** For text-to-music, the checkpoint's encoded silence supplies the reference and source latents. */
+export function loadAceStepConditionEncoder(context: KernelContext, files: ComponentWeightFiles, c: AceStepConditionEncoderConfig) {
+  const { shapes, convert } = aceStepConditionEncoderWeightPlan(c);
+  return readComponentWeights(files, "condition_encoder", async source => {
+    const silence = await readBf16AsFloat32(source, SILENCE, [1, source.info(SILENCE).shape[1]!, c.timbre_hidden_dim]);
+    return { weights: await uploadWeights(context, source, shapes, { convert }), silence };
+  });
 }
 
 /**
@@ -78,7 +77,7 @@ export async function encodeAceStepConditions(context: KernelContext, c: AceStep
   const h = c.hidden_size, textDim = c.text_hidden_dim, timbreDim = c.timbre_hidden_dim;
   const textSeq = text.length / textDim, lyricSeq = lyrics.length / textDim, frames = reference.length / timbreDim;
   for (const seq of [textSeq, lyricSeq, frames]) if (!Number.isInteger(seq) || seq <= 0) throw new Error("AceStepConditionEncoder input shape mismatch");
-  const k = await aceStepOps();
+  const k = await loadKernels(aceStepOps);
   const graph = await compileGraph({
     context, precomputeConstants: false, inputs: {
       text: { dtype: "float32", shape: [textSeq, textDim] }, lyrics: { dtype: "float32", shape: [lyricSeq, textDim] },

@@ -4,7 +4,7 @@
 
 import { createContext, type KernelContext, type KernelGpuTensor } from "@huggingface/kernels";
 import { bf16BytesToFloat32 } from "../../../utils/dtypes/float.ts";
-import { pinnedKernel } from "../../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel } from "../../../kernels/pinned-kernel.ts";
 import { compileTextEncoder, qwen3TextOps, type Qwen3TextOps } from "./qwen3-text-encoder-graph.ts";
 import { valuesPerWord } from "../mlx-quant.ts";
 import { uint32Words } from "../../../utils/io/bytes.ts";
@@ -133,7 +133,6 @@ export class Qwen3TextEncoderGpu {
   readonly #ops: Qwen3TextOps;
   #session?: { seq: number; graph: Awaited<ReturnType<typeof compileTextEncoder>> };
   #submitted: Promise<void> = Promise.resolve();
-  #disposed = false;
 
   private constructor(rt: Flux2Runtime, context: KernelContext, ops: Qwen3TextOps, config: Qwen3TextEncoderConfig,
     embed: QuantizedLinearGpu, layers: Qwen3TextLayerWeights[]) {
@@ -246,7 +245,7 @@ export class Qwen3TextEncoderGpu {
     config: Qwen3TextEncoderConfig;
   }): Promise<Qwen3TextEncoderGpu> {
     const context = await createContext({ device: rt.context.device });
-    return loadComponent(context, options, () => this.planWeights(rt, config, context), qwen3TextOps,
+    return loadComponent(context, options, () => this.planWeights(rt, config, context), () => loadKernels(qwen3TextOps),
       ({ embedQ, layers }, ops) => new Qwen3TextEncoderGpu(rt, context, ops, config, embedQ, layers));
   }
 
@@ -255,13 +254,13 @@ export class Qwen3TextEncoderGpu {
   async encode(
     inputIds: Uint32Array,
     { scope = null, validTokenCount = inputIds.length }: { scope?: GpuResourceScope | null; validTokenCount?: number } = {},
-  ): Promise<{ hiddenStackT: KernelGpuTensor; seq: number; stackDim: number }> {
+  ): Promise<KernelGpuTensor> {
     if (!Number.isInteger(validTokenCount) || validTokenCount <= 0 || validTokenCount > inputIds.length) {
       throw new Error(`validTokenCount must be an integer in [1, ${inputIds.length}]`);
     }
     const seq = inputIds.length;
     const queued = this.#submitted.then(async () => {
-      if (this.#disposed) throw new Error("Qwen3TextEncoderGpu has been destroyed");
+      if (this.#context.destroyed) throw new Error("Qwen3TextEncoderGpu has been destroyed");
       if (this.#session?.seq !== seq) {
         this.#session?.graph.destroy();
         this.#session = undefined;
@@ -279,7 +278,7 @@ export class Qwen3TextEncoderGpu {
           hiddenStackT.byteOffset, Math.ceil(stack.byteLength / 4) * 4);
         this.#context.device.queue.submit([encoder.finish()]);
         scope?.track(hiddenStackT);
-        return { hiddenStackT, seq, stackDim: stack.shape[1] };
+        return hiddenStackT;
       } catch (error) {
         hiddenStackT.destroy();
         throw error;
@@ -289,11 +288,8 @@ export class Qwen3TextEncoderGpu {
     return queued;
   }
 
-  destroy(): void {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    this.#session?.graph.destroy();
+  destroy(): Promise<void> {
     this.#session = undefined;
-    void this.#context.destroy();
+    return this.#context.destroy();
   }
 }

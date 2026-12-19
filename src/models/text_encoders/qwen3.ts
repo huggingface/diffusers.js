@@ -20,26 +20,29 @@ export interface Qwen3AttentionNames {
 /** transformers' Qwen3 names. */
 export const QWEN3_ATTENTION: Qwen3AttentionNames = { q: "q_proj", k: "k_proj", v: "v_proj", o: "o_proj", qNorm: "q_norm", kNorm: "k_norm" };
 
-/** One Qwen3-style decoder layer's weight shapes under `prefix` (`.../layers.<i>`). */
+/** Qwen3 decoder layers [first, end). Checkpoints may quantize the projections independently of the norms. */
 export function qwen3LayerShapes(prefix: string,
   c: Pick<Qwen3Config, "hidden_size" | "intermediate_size" | "num_attention_heads" | "num_key_value_heads" | "head_dim">,
-  names = QWEN3_ATTENTION): Record<string, readonly [number] | readonly [number, number]> {
+  first: number, end: number, names = QWEN3_ATTENTION) {
   // The attention width can differ from the hidden size.
   const h = c.hidden_size, hd = c.head_dim;
   const q = c.num_attention_heads * hd, kv = c.num_key_value_heads * hd, inter = c.intermediate_size;
-  return {
-    [`${prefix}.input_layernorm.weight`]: [h],
-    [`${prefix}.post_attention_layernorm.weight`]: [h],
-    [`${prefix}.self_attn.${names.qNorm}.weight`]: [hd],
-    [`${prefix}.self_attn.${names.kNorm}.weight`]: [hd],
-    [`${prefix}.self_attn.${names.q}.weight`]: [q, h],
-    [`${prefix}.self_attn.${names.k}.weight`]: [kv, h],
-    [`${prefix}.self_attn.${names.v}.weight`]: [kv, h],
-    [`${prefix}.self_attn.${names.o}.weight`]: [h, q],
-    [`${prefix}.mlp.gate_proj.weight`]: [inter, h],
-    [`${prefix}.mlp.up_proj.weight`]: [inter, h],
-    [`${prefix}.mlp.down_proj.weight`]: [h, inter],
-  };
+  const norms: Record<string, readonly [number]> = {}, projections: Record<string, readonly [number, number]> = {};
+  for (let i = first; i < end; ++i) {
+    const p = `${prefix}.${i}`, attn = `${p}.self_attn`;
+    norms[`${p}.input_layernorm.weight`] = [h];
+    norms[`${p}.post_attention_layernorm.weight`] = [h];
+    norms[`${attn}.${names.qNorm}.weight`] = [hd];
+    norms[`${attn}.${names.kNorm}.weight`] = [hd];
+    projections[`${attn}.${names.q}.weight`] = [q, h];
+    projections[`${attn}.${names.k}.weight`] = [kv, h];
+    projections[`${attn}.${names.v}.weight`] = [kv, h];
+    projections[`${attn}.${names.o}.weight`] = [h, q];
+    projections[`${p}.mlp.gate_proj.weight`] = [inter, h];
+    projections[`${p}.mlp.up_proj.weight`] = [inter, h];
+    projections[`${p}.mlp.down_proj.weight`] = [h, inter];
+  }
+  return { norms, projections };
 }
 
 // Qwen3VLForConditionalGeneration wraps Qwen3VLModel under `model`.

@@ -1,31 +1,25 @@
 /** Wan text-to-video, with the API of Diffusers' `WanPipeline`. */
 import type { Tokenizer } from "@huggingface/tokenizers";
-import { denoise, type DenoisingOptions } from "../callable.ts";
+import { checkDenoisingOptions, denoise, type DenoisingOptions } from "../callable.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../streamed-pipeline.ts";
 import { resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage } from "../../utils/raw-image.ts";
-import { loadComponents, readPipelineSnapshot, resolveLora, resolveTextEncoderGguf } from "../../loaders/hub.ts";
+import { loadComponents, resolvePipeline, readPipelineSnapshot, resolveLora, resolveTextEncoderGguf } from "../../loaders/hub.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { LoraAdapters } from "../../loaders/lora-adapters.ts";
 import type { ComputeDtype } from "../../quantizers/quantization.ts";
 import { float32ArrayToFloat16Bits } from "../../utils/dtypes/float.ts";
 import { readWanLora, type WanLoraAdapter } from "./wan-lora.ts";
 import { readComponentWeights, weightsFromShapes } from "../../loaders/component-weights.ts";
-import { destroyGgufWeights } from "../../loaders/gguf-weights.ts";
+import { destroyGgufWeights, loadKernelGgufFile, type GgufWeightMapper } from "../../loaders/gguf-weights.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
 import { UniPCMultistepScheduler, type UniPCMultistepConfig } from "../../schedulers/scheduling_unipc_multistep.ts";
 import { loadGgufEmbeddings } from "../../loaders/embedding-table.ts";
-import { encodeUmt5, loadUmt5Gguf, umt5WeightShapes } from "../../models/wan/umt5-encoder.ts";
-import {
-  WanTransformer,
-  loadWanTransformerWeights,
-  wanStepLinear,
-  wanTransformerWeightShapes,
-  type WanTransformerLora,
-} from "../../models/wan/wan-transformer.ts";
+import { encodeUmt5, umt5GgufMap } from "../../models/wan/umt5-encoder.ts";
+import { WanTransformer, loadWanTransformerWeights, wanTransformerWeightPlan, type WanTransformerLora } from "../../models/wan/wan-transformer.ts";
 import { WanVaeDecoder, wanVaeDecoderWeightShapes } from "../../models/wan/wan-vae.ts";
 import { loadVaeKernels } from "../../models/autoencoders/vae-layers.ts";
-import { WanTransformer3DModel, UMT5EncoderModel, AutoencoderKLWan } from "../../models/wan/wan-components.ts";
+import { WanTransformer3DModel, UMT5EncoderModel, AutoencoderKLWan, wanDtype } from "../../models/wan/wan-components.ts";
 
 /** The keyword arguments of Diffusers' `WanPipeline.__call__` that this pipeline takes. */
 export interface WanPipelineCallOptions extends DenoisingOptions<WanPipeline> {
@@ -67,6 +61,14 @@ export interface WanPipeline {
 
 export type WanComponents = Pick<WanPipeline, "transformer" | "text_encoder" | "vae" | "scheduler">;
 
+// A modular pipeline reuses the same host adapters across denoiser precision changes.
+export const wanAdapters = Symbol();
+
+// A snapshot takes the encoder file directly. A repo ID selects from its registered files.
+function resolveWan(path: string, options: { revision?: string; text_encoder_gguf_file?: string }) {
+  return resolvePipeline(path, "WanPipeline", options, "text_encoder_gguf_file");
+}
+
 /**
  * Diffusers' `WanPipeline`:
  *
@@ -83,31 +85,38 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
   readonly vae: AutoencoderKLWan;
   readonly tokenizer: Tokenizer;
   scheduler: UniPCMultistepScheduler;
-  readonly #text = this.textEncoder(
-    reads => loadGgufEmbeddings(this.text_encoder.source.gguf_file, this.text_encoder.config.vocab_size, this.text_encoder.config.d_model, reads,
-      () => Object.keys(umt5WeightShapes(this.text_encoder.config))),
-    (context, reads) => loadUmt5Gguf(context, this.text_encoder.source.gguf_file, this.text_encoder.config, reads),
-    destroyGgufWeights);
+  readonly #text;
+  readonly #transformerPlan;
   readonly #residentTransformer = this.component("transformer", (context, reads) => {
-    const { source, config, dtype } = this.transformer;
-    return readComponentWeights({ ...source, reads }, "transformer", files => loadWanTransformerWeights(context, files, config, dtype));
+    const { source, dtype } = this.transformer;
+    return readComponentWeights({ ...source, reads }, "transformer", files => loadWanTransformerWeights(context, files, this.#transformerPlan, dtype));
   });
   readonly #residentVae = this.component("vae", (context, reads) =>
     readComponentWeights({ ...this.vae.source, reads }, "vae", files => loadVaeKernels(context, files, wanVaeDecoderWeightShapes(this.vae.config))));
-  readonly #lora = new LoraAdapters<WanLoraAdapter>();
+  readonly #lora;
 
-  private constructor(components: WanComponents & { tokenizer: Tokenizer }, load: StreamedLoadOptions) {
+  private constructor(components: WanComponents & { tokenizer: Tokenizer },
+    load: StreamedLoadOptions & { [wanAdapters]?: LoraAdapters<WanLoraAdapter> }) {
     super(load);
+    this.#lora = load[wanAdapters] ?? new LoraAdapters<WanLoraAdapter>();
     this.transformer = components.transformer;
+    this.#transformerPlan = wanTransformerWeightPlan(this.transformer.config);
     this.text_encoder = components.text_encoder;
     this.vae = components.vae;
     this.tokenizer = components.tokenizer;
     this.scheduler = components.scheduler;
+
+    const { config, source } = this.text_encoder;
+    const mapWeights: GgufWeightMapper = reader => umt5GgufMap(reader, config);
+    this.#text = this.textEncoder(
+      reads => loadGgufEmbeddings(source.gguf_file, config.vocab_size, config.d_model, reads, mapWeights),
+      (context, reads) => loadKernelGgufFile(context, source.gguf_file, mapWeights, { reads }),
+      destroyGgufWeights);
   }
 
   /** Check checkpoint support and WebGPU availability without fetching weights. */
   static checkAvailability(pretrained_model_name_or_path: string, options: { revision?: string } = {}): Promise<PipelineAvailability> {
-    return checkStreamedPipelineAvailability(pretrained_model_name_or_path, "WanPipeline", options);
+    return checkStreamedPipelineAvailability(resolveWan(pretrained_model_name_or_path, options));
   }
 
   /**
@@ -132,14 +141,15 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
      *  was saved in. Default `"float32"`. */
     dtype?: ComputeDtype;
   } = {}): Promise<WanPipeline> {
-    const { root, repoId, entry, textEncoderGguf, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot<UniPCMultistepConfig>(
-      pretrained_model_name_or_path, "WanPipeline", options);
+    if (options.dtype) wanDtype(options.dtype, options.transformer);
+    const { root, componentOptions, repoId, entry, textEncoderGguf, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot<UniPCMultistepConfig>(
+      resolveWan(pretrained_model_name_or_path, options));
     const gguf_file = options.text_encoder ? undefined : repoId ? await resolveTextEncoderGguf(textEncoderGguf) : options.text_encoder_gguf_file;
     const components = await loadComponents({
-      transformer: options.transformer ?? (entry?.transformer ? WanTransformer3DModel.from_pretrained(repoId!, { ...entry.transformer, dtype: options.dtype })
-        : WanTransformer3DModel.from_pretrained(root, { variant: options.variant, dtype: options.dtype })),
-      text_encoder: options.text_encoder ?? UMT5EncoderModel.from_pretrained(root, { gguf_file }),
-      vae: options.vae ?? AutoencoderKLWan.from_pretrained(root),
+      transformer: options.transformer ?? (entry?.transformer ? WanTransformer3DModel.from_pretrained(repoId!, { ...componentOptions, ...entry.transformer, dtype: options.dtype })
+        : WanTransformer3DModel.from_pretrained(root, { ...componentOptions, variant: options.variant, dtype: options.dtype })),
+      text_encoder: options.text_encoder ?? UMT5EncoderModel.from_pretrained(root, { ...componentOptions, gguf_file }),
+      vae: options.vae ?? AutoencoderKLWan.from_pretrained(root, componentOptions),
       tokenizer: readTokenizer(),
       scheduler: options.scheduler ?? readSchedulerConfig().then(UniPCMultistepScheduler.from_config),
     }, options.signal);
@@ -149,7 +159,7 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
         throw new Error('dtype "float16" needs a device with the shader-f16 feature');
       }
       await pipe.#text.preload();
-      await pipe.#residentTransformer.preload(weightsFromShapes(pipe.transformer, wanTransformerWeightShapes));
+      await pipe.#residentTransformer.preload(weightsFromShapes(pipe.transformer, () => pipe.#transformerPlan.shapes));
       await pipe.#residentVae.preload(weightsFromShapes(pipe.vae, wanVaeDecoderWeightShapes));
     });
   }
@@ -164,7 +174,7 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
   load_lora_weights(path: string, options: { weight_name?: string; adapter_name?: string; revision?: string } = {}): Promise<void> {
     return this.#lora.load(options.adapter_name, async () => {
       const location = await resolveLora(path, "WanPipeline", options);
-      return this.stream("lora", (reads) => readWanLora(location, wanTransformerWeightShapes(this.transformer.config), reads));
+      return this.stream("lora", (reads) => readWanLora(location, this.#transformerPlan.shapes, reads));
     });
   }
 
@@ -175,7 +185,7 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
   unload_lora_weights(): void { this.#lora.unload(); }
 
   /** The active adapters' layers on the device, each in the precision its linear computes in, scaled by `callScale`. */
-  #uploadLora(context: KernelContext, callScale: number, tensors: KernelGpuTensor[]): WanTransformerLora {
+  #uploadLora(context: KernelContext, base: Record<string, KernelGpuTensor>, callScale: number, tensors: KernelGpuTensor[]): WanTransformerLora {
     const lora: Record<string, WanTransformerLora[string][number][]> = {};
     const upload = (half: boolean, shape: number[], data: Float32Array): KernelGpuTensor => {
       const tensor = context.constant(half ? { shape, dtype: "float16", data: float32ArrayToFloat16Bits(data) } : { shape, data });
@@ -185,7 +195,7 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
     for (const { adapter, weight: adapterWeight } of this.#lora.active) {
       const weight = adapterWeight * callScale;
       for (const [module, { down, up, rank, scale }] of adapter.layers) {
-        const half = this.transformer.dtype === "float16" && wanStepLinear(`${module}.weight`), bias = adapter.biases.get(module);
+        const half = base[`${module}.weight`]!.dtype === "float16", bias = adapter.biases.get(module);
         (lora[module] ??= []).push({ down: upload(half, [rank, down.length / rank], down), up: upload(half, [up.length / rank, rank], up),
           ...(bias ? { bias: upload(half, [bias.length], bias) } : {}), scale: scale * weight, biasScale: weight });
       }
@@ -228,20 +238,22 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
     const { prompt, negative_prompt, height = 480, width = 832, num_inference_steps = 50, guidance_scale = 5, latents: inputLatents,
       output_type = "pil", max_sequence_length = 512, attention_kwargs, signal } = options;
     signal?.throwIfAborted();
+    checkDenoisingOptions(options);
     const c = this.transformer.config, vae = this.vae.config;
-    if (!Number.isInteger(height) || !Number.isInteger(width) || height <= 0 || width <= 0 || height % 16 || width % 16) {
-      throw new Error(`\`height\` and \`width\` have to be divisible by 16 but are ${height} and ${width}.`);
+    const spatial = 2 ** vae.temperal_downsample.length;
+    const gridH = spatial * c.patch_size[1], gridW = spatial * c.patch_size[2];
+    if (!Number.isInteger(height) || !Number.isInteger(width) || height <= 0 || width <= 0 || height % gridH || width % gridW) {
+      throw new Error(`height must be a multiple of ${gridH} and width a multiple of ${gridW}, got ${height} and ${width}`);
     }
     if (!Number.isFinite(guidance_scale)) throw new Error("guidance_scale must be finite");
     const loraScale = attention_kwargs?.scale ?? 1;
     if (c.in_channels !== vae.z_dim || c.out_channels !== vae.z_dim || vae.latents_mean.length !== vae.z_dim || vae.latents_std.length !== vae.z_dim) {
       throw new Error("Wan transformer/VAE channel configuration mismatch");
     }
-    // Wan 2.1's VAE: 8x in space; in time one frame, then 4 per latent frame.
-    const temporal = 2 ** vae.temperal_downsample.filter(Boolean).length, spatial = 2 ** vae.temperal_downsample.length;
+    const temporal = 2 ** vae.temperal_downsample.filter(Boolean).length;
     const requested = options.num_frames ?? 81;
     if (!Number.isInteger(requested) || requested <= 0) throw new Error("num_frames must be a positive integer");
-    const latentFrames = Math.floor((requested % temporal === 1 ? requested - 1 : requested) / temporal) + 1;
+    const latentFrames = Math.floor(requested / temporal) + 1;
     const latentH = height / spatial, latentW = width / spatial;
     const count = c.in_channels * latentFrames * latentH * latentW;
     if (inputLatents && inputLatents.length !== count) throw new Error(`latents must hold ${c.in_channels} x ${latentFrames} x ${latentH} x ${latentW} values`);
@@ -261,7 +273,7 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
     const latents = await this.#residentTransformer.run(async (weights, context) => {
       const tensors: KernelGpuTensor[] = [];
       try {
-        const lora = this.#uploadLora(context, loraScale, tensors);
+        const lora = this.#uploadLora(context, weights.tensors, loraScale, tensors);
         const denoiser = new WanTransformer(context, c, weights, latentFrames, latentH, latentW,
           { threshold: this.transformer._cache_config?.threshold, lora });
         try {

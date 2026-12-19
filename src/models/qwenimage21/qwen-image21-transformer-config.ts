@@ -14,6 +14,9 @@ export interface QwenImage21TransformerConfig {
   causal_condition: boolean;
 }
 
+/** QwenImage21TimestepProjEmbeddings fixes this width independently of the model's hidden size. */
+export const QWEN_IMAGE21_TIMESTEP_DIM = 256;
+
 /** Weights that see only the timestep: after the schedule's conditioning is
  *  computed they are no longer read. */
 export const QWEN_IMAGE21_CONDITIONING_WEIGHTS: readonly string[] = [
@@ -31,7 +34,7 @@ export function qwenImage21TransformerWeightShapes(c: QwenImage21TransformerConf
     "txt_in.text_norm.weight": [c.context_in_dim],
     "txt_in.in_layer.weight": [d, c.context_in_dim],
     "txt_in.out_layer.weight": [d, d],
-    "time_text_embed.timestep_embedder.linear_1.weight": [d, 256],
+    "time_text_embed.timestep_embedder.linear_1.weight": [d, QWEN_IMAGE21_TIMESTEP_DIM],
     "time_text_embed.timestep_embedder.linear_2.weight": [d, d],
     "modulation.1.weight": [4 * d, d],
     "norm_out.linear.weight": [d, d],
@@ -48,18 +51,6 @@ export function qwenImage21TransformerWeightShapes(c: QwenImage21TransformerConf
     out[`${p}.img_mlp.gate_layer.weight`] = [mlp, d];
     out[`${p}.img_mlp.proj.weight`] = [mlp, d];
     out[`${p}.img_mlp.out.weight`] = [d, mlp];
-  }
-  return out;
-}
-
-/** Matches QwenImage21TemporalTimesteps: 256 channels, cos half followed by sin half. */
-export function qwenImage21TimeEmbedding(timestep: number): Float32Array {
-  const half = 128;
-  const out = new Float32Array(256);
-  for (let j = 0; j < half; ++j) {
-    const angle = timestep * Math.exp(-Math.log(10000) * j / half);
-    out[j] = Math.cos(angle);
-    out[half + j] = Math.sin(angle);
   }
   return out;
 }

@@ -9,6 +9,7 @@ import { readCachedWeightRange, streamRangeChunks } from "../io/stream-range-chu
 import type { ReadCounter } from "../io/counted-reads.ts";
 import type { TensorByteSource, WeightChunk, WeightSource, WeightSourceStreamOptions } from "../weights/stream.ts";
 import type { ByteRangeOptions, ByteSource } from "../io/byte-source.ts";
+import { wrapByteSource } from "../io/direct-byte-destination.ts";
 
 interface LazySafeTensorsOptions {
   source: ByteSource;
@@ -63,7 +64,7 @@ export class LazySafeTensors implements WeightSource, TensorByteSource {
   /** Independent read options over a shared header. The owner keeps the source open. */
   borrow(wrap: (source: ByteSource) => ByteSource): LazySafeTensors {
     return new LazySafeTensors({
-      source: { ...wrap(this.#source), async close() {} }, tensors: this.#tensors, dataStart: this.#dataStart,
+      source: wrapByteSource(wrap(this.#source), { async close() {} }), tensors: this.#tensors, dataStart: this.#dataStart,
       metadata: this.metadata, headerByteLength: this.headerByteLength, dataLength: this.dataByteLength,
     });
   }
@@ -103,26 +104,6 @@ export class LazySafeTensors implements WeightSource, TensorByteSource {
       throw new SafeTensorsError(`Byte range [${begin}, ${end}) is outside tensor ${name} (${length} bytes)`);
     }
     return this.#read(info.dataOffsets[0] + begin, info.dataOffsets[0] + end, options);
-  }
-
-  async batchBytes(names: readonly string[], options?: ByteRangeOptions): Promise<Map<string, Uint8Array>> {
-    if (names.length === 0) return new Map();
-    const infos: [string, TensorInfo][] = names.map((name) => [name, this.#requireInfo(name)]);
-    let begin = Infinity;
-    let end = 0;
-    for (const [, info] of infos) {
-      if (info.dataOffsets[0] < begin) begin = info.dataOffsets[0];
-      if (info.dataOffsets[1] > end) end = info.dataOffsets[1];
-    }
-    // Cache-aware (mirrors tensorBytes): the coalesced [begin,end) span is deterministic for a given
-    // name-set, so its byte-range cache key is stable across loads — a full re-load hits the persistent
-    // (IndexedDB) cache instead of re-downloading. Plain file/HTTP sources no-op these hooks.
-    const bytes = await this.#read(begin, end, options);
-    const out = new Map<string, Uint8Array>();
-    for (const [name, info] of infos) {
-      out.set(name, bytes.subarray(info.dataOffsets[0] - begin, info.dataOffsets[1] - begin));
-    }
-    return out;
   }
 
   #entries(names?: readonly string[] | null): RangeEntry[] {

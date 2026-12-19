@@ -3,7 +3,7 @@
 // cache), so each file's bytes count once, however often they are read.
 import type { ByteRangeOptions, ByteSource } from "./byte-source.ts";
 import { CountedRanges } from "./chunking.ts";
-import { DirectByteReadUnavailableError } from "./direct-byte-destination.ts";
+import { wrapByteSource } from "./direct-byte-destination.ts";
 
 /** Told what a load reads, as it reads it. */
 export interface ReadCounter {
@@ -34,46 +34,29 @@ export function countReads(source: ByteSource, counter: ReadCounter): ByteSource
       },
     };
   };
-  const counted: ByteSource = {
-    ...source,
-    async readRange(begin: number, end: number, options?: ByteRangeOptions): Promise<Uint8Array> {
+  const { readAll } = source;
+  return wrapByteSource(source, {
+    async readRange(begin, end, options) {
       const bytes = await source.readRange(begin, end, reading(begin, end, options));
       counter.read(source.url, begin, end, false);
       return bytes;
     },
-    async readTensor(begin: number, end: number): Promise<Uint8Array | null> {
+    async readRangeInto(begin, end, destination, options) {
+      await source.readRangeInto!(begin, end, destination, reading(begin, end, options));
+      counter.read(source.url, begin, end, false);
+    },
+    async readTensor(begin, end) {
       stop?.throwIfAborted();
       const bytes = await source.readTensor(begin, end);
       if (bytes) counter.read(source.url, begin, end, true);
       return bytes;
     },
-  };
-  if (source.readAll) {
-    const readAll = source.readAll;
-    counted.readAll = async (options) => {
+    readAll: readAll && (async (options) => {
       const bytes = await readAll.call(source, reading(0, source.size ?? Infinity, options));
       counter.read(source.url, 0, bytes.byteLength, false);
       return bytes;
-    };
-  }
-  if (source.readRangeInto) {
-    counted.readRangeInto = async (begin, end, destination, options) => {
-      const readRangeInto = source.readRangeInto;
-      // A transport can find out mid-load that it cannot fill caller-owned storage, and drops the
-      // method (see withByteRangeCache): mirror that, so later reads take readRange.
-      if (!readRangeInto) {
-        delete counted.readRangeInto;
-        throw new DirectByteReadUnavailableError("The counted source disabled direct response-body reads");
-      }
-      try {
-        await readRangeInto.call(source, begin, end, destination, reading(begin, end, options));
-        counter.read(source.url, begin, end, false);
-      } finally {
-        if (!source.readRangeInto) delete counted.readRangeInto;
-      }
-    };
-  }
-  return counted;
+    }),
+  });
 }
 
 /** Progress over everything read through a counter: `loaded`, the distinct bytes read so far, and

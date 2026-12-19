@@ -104,16 +104,6 @@ export class ShardedSafeTensors implements WeightSource, TensorByteSource {
     return this.#requireShard(name).tensorByteRange(name, begin, end, options);
   }
 
-  async batchBytes(names: readonly string[], options?: ByteRangeOptions): Promise<Map<string, Uint8Array>> {
-    // Coalescing is only meaningful within one file; split the request per shard.
-    const perShard = this.#byShard(names);
-    const out = new Map<string, Uint8Array>();
-    for (const [shard, shardNames] of perShard) {
-      for (const [name, bytes] of await shard.batchBytes(shardNames, options)) out.set(name, bytes);
-    }
-    return out;
-  }
-
   async streamAll(
     onChunk: (chunk: SafeTensorsChunk) => unknown | Promise<unknown>,
     { names = null, onProgress, ...rest }: StreamAllOptions = {},

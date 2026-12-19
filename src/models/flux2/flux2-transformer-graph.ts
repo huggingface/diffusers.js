@@ -1,31 +1,27 @@
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { kernelGroup, pinnedKernel } from "../../kernels/pinned-kernel.ts";
-import type { PinnedKernelContracts } from "../../kernels/revisions.ts";
+import { loadKernels, pinnedKernel, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { attentionScale } from "../attention.ts";
 import { denseF16PackedTiles } from "./kernels/com.xenova/dense-f16-packed-tiles.ts";
-import type { ComputeOptions } from "../../utils/device.ts";
-import { makeFlux2TransformerExecutionPolicy } from "./flux2-runtime-policy.ts";
+import type { Flux2TransformerPolicy } from "./flux2-runtime-policy.ts";
 
-type AffineArgs = PinnedKernelContracts["com.xenova.AffineMatMul"]["args"];
-
-const layers = kernelGroup({
+const layers = {
   linear: "com.xenova.AffineMatMul", axpy: "com.xenova.Axpy",
   attention: "com.xenova.Attention", dense: "com.xenova.DenseMatMul",
   norm: "com.xenova.LayerNormModulate", rope: "com.xenova.RMSNormRopeColumns",
   gate: "co.huggingface.GatedMlpActivation", copy: "com.xenova.StridedCopy",
   swish: "ai.onnx.Swish", cast: "ai.onnx.Cast", identity: "ai.onnx.Identity",
   concat: "ai.onnx.Concat", matmul: "com.xenova.GgufLinear",
-});
+} satisfies KernelGroup;
 
 export async function denoiserOps(needsGemm: boolean) {
-  const [ops, gemm] = await Promise.all([layers(), needsGemm ? pinnedKernel("ai.onnx.Gemm") : undefined]);
+  const [ops, gemm] = await Promise.all([loadKernels(layers), needsGemm ? pinnedKernel("ai.onnx.Gemm") : undefined]);
   return { ...ops, gemm };
 }
 export type FluxDenoiserOps = Awaited<ReturnType<typeof denoiserOps>>;
 
 export interface Flux2TransformerGraphModel {
-  readonly rt: ComputeOptions;
   readonly config: {
+    policy: Flux2TransformerPolicy;
     inner_dim: number;
     num_attention_heads: number;
     attention_head_dim: number;
@@ -33,13 +29,10 @@ export interface Flux2TransformerGraphModel {
     eps: number;
     in_channels: number;
     out_channels: number;
-    ts_channels: number;
+    timestep_guidance_channels: number;
     num_layers: number;
     num_single_layers: number;
     fusedSingleOutRows: number;
-    bits: number;
-    groupSize: number;
-    quantSolver?: string;
   };
   readonly w: Flux2TransformerGraphWeights | null;
 }
@@ -91,13 +84,13 @@ export interface FluxDenoiserBuffers {
 }
 
 export function compileDenoiser(context: KernelContext, model: Flux2TransformerGraphModel, ops: FluxDenoiserOps, buffers: FluxDenoiserBuffers) {
-  return compileGraph({ context, inputs: { timestep: { dtype: "float32", shape: [1, model.config.ts_channels] } } },
+  return compileGraph({ context, inputs: { timestep: { dtype: "float32", shape: [1, model.config.timestep_guidance_channels] } } },
     (g, { timestep }) => ({ noise: emitFlux2TransformerStep(g, model, ops, buffers, timestep) }));
 }
 
 export function emitFlux2TransformerStep(g: KernelGraphBuilder, model: Flux2TransformerGraphModel, ops: FluxDenoiserOps,
   { latents, context, cosT, sinT }: FluxDenoiserBuffers, tsEmb: KernelSymbolicTensor) {
-  const { rt, config: cfg } = model;
+  const { config: cfg } = model;
   const w = model.w;
   if (!w) throw new Error("Flux2 transformer weights have been destroyed");
   const imageSeq = latents.shape[0], textSeq = context.shape[0];
@@ -107,8 +100,8 @@ export function emitFlux2TransformerStep(g: KernelGraphBuilder, model: Flux2Tran
   const headDim = cfg.attention_head_dim;
   const mlpInner = cfg.mlp_inner;
   const eps = cfg.eps;
-  const policy = makeFlux2TransformerExecutionPolicy(rt, cfg);
-  const { actDtype, useSubgroupMatrix } = policy;
+  const { policy } = cfg;
+  const { bits, groupSize, actDtype, useSubgroupMatrix } = policy;
   const singleMatmulSeq = useSubgroupMatrix ? Math.ceil(totalSeq / 32) * 32 : totalSeq;
 
   const scratch = (rows: number, width = inner, dtype: "float16" | "float32" = actDtype) =>
@@ -134,30 +127,7 @@ export function emitFlux2TransformerStep(g: KernelGraphBuilder, model: Flux2Tran
     // A projection can read a subset of the input rows or a full padded tile.
     const [M, outFeatures] = out.shape;
     const inFeatures = a.shape[1];
-    const affine = (options: Partial<AffineArgs>) => g.op(ops.linear, { aT: a, bitsT: lin.bitsT, scalesT: lin.scalesT }, {
-      args: { M, inFeatures, outFeatures, bits: cfg.bits, groupSize: cfg.groupSize,
-        scaleBiasDtype: lin.binaryScaleOnly ? "bfloat16" : actDtype,
-        scaleBiasLayout: policy.useSubgroupMatrixF16 ? "group-out" : "out-group", ...options },
-      outputs: { outT: out },
-    }).outT;
-    if (policy.useBinaryLutMatmul) {
-      if (actDtype !== "float16") throw new Error(`${name}: binary-LUT policy requires float16 activations`);
-      return affine({
-        useBinaryLut4: true,
-        assumeBiasNegHalfScale: Boolean(lin.binaryScaleOnly),
-        scaleOnly: Boolean(lin.binaryScaleOnly),
-      });
-    }
-    if (policy.useSubgroupMatrix) {
-      return affine({
-        useF16: policy.useSubgroupMatrixF16, allowSubgroupMatrix: true,
-        // f16 result matrices where the device has no 16x16x16 f16->f32 kernel: the steps stay within
-        // the reference's float16 error, and f32 results would slow every step.
-        accumulatorDtype: "float16",
-        assumeTernaryBias: policy.assumeQuantBiasFromScale, aRowOffset,
-      });
-    }
-    if (actDtype === "float16" && !policy.useTernaryTiledMatmul) {
+    if (policy.useDenseF16Fallback) {
       if (!lin.denseT) throw new Error(`${name}: dense f16 route requires a denseT weight tensor`);
       const kind = M >= 128 && inFeatures === inner && outFeatures >= inner * 3 ? "dual" : "matmul";
       const tiles = denseF16PackedTiles(kind, M);
@@ -165,14 +135,19 @@ export function emitFlux2TransformerStep(g: KernelGraphBuilder, model: Flux2Tran
         aT: a, wT: lin.denseT,
       }, { outputs: { outT: out }, args: { kind, M, inFeatures, outFeatures, ...tiles } }).outT;
     }
-    // The portable path reads the packed MLX weights directly.
-    const quantLayoutOk = (cfg.bits === 1 && cfg.groupSize === 128) || (cfg.bits === 2 && cfg.groupSize === 128) || (cfg.bits === 4 && cfg.groupSize === 64);
-    return affine({
-      allowSubgroupMatrix: M >= 16 && actDtype === "float16" && quantLayoutOk,
-      useF16: actDtype === "float16",
-      assumeTernaryBias: cfg.bits === 2,
-      strategy: "generic", accumulatorDtype: "float32",
-    });
+    const scaleOnly = Boolean(lin.binaryScaleOnly);
+    return g.op(ops.linear, { aT: a, bitsT: lin.bitsT, scalesT: lin.scalesT }, {
+      args: {
+        M, inFeatures, outFeatures, aRowOffset, bits, groupSize,
+        scaleBiasDtype: scaleOnly ? "bfloat16" : actDtype, scaleBiasLayout: policy.scaleBiasLayout,
+        assumeTernaryBias: policy.assumeTernaryBias,
+        useBinaryLut4: policy.useBinaryLutMatmul, scaleOnly, assumeBiasNegHalfScale: scaleOnly,
+        useF16: actDtype === "float16", allowSubgroupMatrix: useSubgroupMatrix,
+        // Keep f16 results on devices without a 16x16x16 f16-to-f32 matrix kernel.
+        accumulatorDtype: useSubgroupMatrix ? "float16" : "float32",
+      },
+      outputs: { outT: out },
+    }).outT;
   };
 
   // Full attention; the op picks its kernel.

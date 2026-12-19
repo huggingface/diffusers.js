@@ -15,9 +15,9 @@ import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymb
 import type { GGUFRangeReader } from "../../utils/gguf/range-reader.ts";
 import { buildRopeTables } from "../embeddings.ts";
 import { attentionScale } from "../attention.ts";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
-import { uploadWeights } from "../../loaders/upload-weights.ts";
+import { bf16ProjectionPlan, uploadWeights } from "../../loaders/upload-weights.ts";
 import { openGguf } from "../../loaders/checkpoints.ts";
 import { checkedWeightDtype, readComponentWeights, requireWeight, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
@@ -54,34 +54,31 @@ function checkConfig(c: KandinskyImageSRTransformerConfig): void {
   if (c.model_dim % c.axes_dims.reduce((a, b) => a + b, 0)) throw new Error("model_dim must be a multiple of the head width sum(axes_dims)");
 }
 
-/** Every tensor `[out, in]` (or `[n]`, `[rows, n]`) by name, the same in the GGUF and the safetensors. */
-export function kandinskyImageSRTransformerWeightShapes(c: KandinskyImageSRTransformerConfig): Record<string, readonly number[]> {
+/** The GGUF and safetensors checkpoints use the same shapes and names. */
+export function kandinskyImageSRTransformerWeightPlan(c: KandinskyImageSRTransformerConfig) {
   checkConfig(c);
   const D = c.model_dim, rows = c.baked_timesteps.length, patch = c.patch_size[1]! * c.patch_size[2]!;
   const headDim = c.axes_dims.reduce((a, b) => a + b, 0);
-  const shapes: Record<string, readonly number[]> = {
-    "visual_embeddings.in_layer.weight": [D, patch * c.in_visual_dim],
-    "visual_embeddings.in_layer.bias": [D],
-    "time_embed_table": [rows, c.time_dim],
-    "out_layer.modulation.out_layer.weight": [2 * D, c.time_dim],
-    "out_layer.modulation.out_layer.bias": [2 * D],
-    "out_layer.out_layer.weight": [patch * c.out_visual_dim, D],
-    "out_layer.out_layer.bias": [patch * c.out_visual_dim],
-  };
+  const dense: Record<string, readonly number[]> = { "time_embed_table": [rows, c.time_dim] };
+  const projections: Record<string, readonly [number, number]> = {};
+  function linear(name: string, out: number, input: number) {
+    projections[`${name}.weight`] = [out, input];
+    dense[`${name}.bias`] = [out];
+  }
+  linear("visual_embeddings.in_layer", D, patch * c.in_visual_dim);
+  linear("out_layer.modulation.out_layer", 2 * D, c.time_dim);
+  linear("out_layer.out_layer", patch * c.out_visual_dim, D);
   for (let i = 0; i < c.num_visual_blocks; ++i) {
     const p = `visual_transformer_blocks.${i}`;
-    for (const name of ["to_query", "to_key", "to_value", "out_layer"]) {
-      shapes[`${p}.self_attention.${name}.weight`] = [D, D];
-      shapes[`${p}.self_attention.${name}.bias`] = [D];
-    }
-    shapes[`${p}.self_attention.query_norm.weight`] = [headDim];
-    shapes[`${p}.self_attention.key_norm.weight`] = [headDim];
-    shapes[`${p}.feed_forward.in_layer.weight`] = [c.ff_dim, D];
-    shapes[`${p}.feed_forward.out_layer.weight`] = [D, c.ff_dim];
-    shapes[`${p}.visual_modulation_table`] = [rows, 6 * D];
-    shapes[`${p}.xattn_bias_table`] = [rows, D];
+    for (const name of ["to_query", "to_key", "to_value", "out_layer"]) linear(`${p}.self_attention.${name}`, D, D);
+    dense[`${p}.self_attention.query_norm.weight`] = [headDim];
+    dense[`${p}.self_attention.key_norm.weight`] = [headDim];
+    projections[`${p}.feed_forward.in_layer.weight`] = [c.ff_dim, D];
+    projections[`${p}.feed_forward.out_layer.weight`] = [D, c.ff_dim];
+    dense[`${p}.visual_modulation_table`] = [rows, 6 * D];
+    dense[`${p}.xattn_bias_table`] = [rows, D];
   }
-  return shapes;
+  return bf16ProjectionPlan(projections, dense);
 }
 
 /** The table row the model reads for a flow time in (0, 1): the nearest baked timestep, as Diffusers' forward picks it. */
@@ -101,11 +98,11 @@ function checkEmbeddedConfig(source: GGUFRangeReader, c: KandinskyImageSRTransfo
 /** Check the same configuration, tensor names and shapes before a deferred upload. */
 export async function prepareKandinskyImageSRTransformer(source: KandinskyImageSRWeightSource,
   config: KandinskyImageSRTransformerConfig, reads: ReadCounter): Promise<void> {
-  const shapes = kandinskyImageSRTransformerWeightShapes(config);
+  const { shapes } = kandinskyImageSRTransformerWeightPlan(config);
   if ("gguf" in source) {
     const file = await openGguf(source.gguf, reads, gguf => {
       checkEmbeddedConfig(gguf, config);
-      return [...identityGgufMap(gguf, shapes, "Kandinsky ImageSR", { checkWidenable: true }).keys()];
+      return [...identityGgufMap(gguf, shapes, "Kandinsky ImageSR").keys()];
     });
     await file.close();
     return;
@@ -117,13 +114,11 @@ export async function prepareKandinskyImageSRTransformer(source: KandinskyImageS
 
 /** Upload the denoiser: Q8_0 projections stay packed and BF16 ones stay half words, every other tensor widens to f32. */
 export async function loadKandinskyImageSRTransformer(context: KernelContext, source: KandinskyImageSRWeightSource,
-  config: KandinskyImageSRTransformerConfig, reads?: ReadCounter): Promise<GgufWeights<KernelGpuTensor>> {
-  const shapes = kandinskyImageSRTransformerWeightShapes(config);
+  config: KandinskyImageSRTransformerConfig, reads?: ReadCounter): Promise<GgufWeights> {
+  const { shapes, convert } = kandinskyImageSRTransformerWeightPlan(config);
   if (!("gguf" in source)) {
-    // A projection is a two-dimensional `.weight`; the tables and the F32 head modulation widen.
-    const dense = await readComponentWeights({ ...source, reads }, "transformer", (weights) => uploadWeights(context, weights, shapes, {
-      dtypes: ["BF16", "F32"], convert: (name, dtype) => dtype === "BF16" && name.endsWith(".weight") && shapes[name]!.length === 2 ? undefined : "float32",
-    }));
+    const dense = await readComponentWeights({ ...source, reads }, "transformer", weights =>
+      uploadWeights(context, weights, shapes, { dtypes: ["BF16", "F32"], convert }));
     return { dense, quant: {} };
   }
   return loadKernelGgufFile(context, source.gguf, gguf => {
@@ -132,11 +127,11 @@ export async function loadKandinskyImageSRTransformer(context: KernelContext, so
   }, { reads, halfAsFloat32: true });
 }
 
-const ops = kernelGroup({
+const ops = {
   gemm: "ai.onnx.Gemm", matmul: "com.xenova.GgufLinear", add: "ai.onnx.Add", mul: "ai.onnx.Mul", div: "ai.onnx.Div",
   transpose: "ai.onnx.Transpose", norm: "com.xenova.LayerNormModulate", attention: "com.xenova.Attention", axpy: "com.xenova.Axpy",
   swish: "ai.onnx.Swish", rope: "com.xenova.RMSNormRopeColumns",
-});
+} satisfies KernelGroup;
 type Tensor = KernelGpuTensor | KernelSymbolicTensor;
 
 /** One call's step: a baked timestep row, the flow time the correction uses, and the autoencoder's
@@ -154,9 +149,9 @@ export interface KandinskyImageSRStep {
  * (dy, dx, channel) order, and its prediction comes back in (channel, dy, dx) order.
  */
 export async function createKandinskyImageSRTransformer(context: KernelContext, c: KandinskyImageSRTransformerConfig,
-  weights: GgufWeights<KernelGpuTensor>) {
-  const k = await ops();
-  const shapes = kandinskyImageSRTransformerWeightShapes(c);
+  weights: GgufWeights) {
+  const k = await loadKernels(ops);
+  const { shapes } = kandinskyImageSRTransformerWeightPlan(c);
   const [, ph, pw] = c.patch_size as [number, number, number];
   const latentH = c.baked_latent_size, latentW = c.baked_latent_size;
   if (latentH % ph || latentW % pw || latentH <= 0) throw new Error(`baked_latent_size must be a positive multiple of the ${ph}x${pw} patch`);

@@ -273,7 +273,7 @@ const { frames } = await pipe({
     "Soft blue winter shadows, warm late-afternoon rim light on the fox’s fur.",
   height: 480,
   width: 832,
-  num_frames: 81, // 5 seconds at 16 frames a second; a count that isn't 4k + 1 is rounded down to one
+  num_frames: 81, // About 5 seconds at 16 fps. Wan produces 4 * floor(num_frames / 4) + 1 frames.
   num_inference_steps: 4,
   guidance_scale: 1,
   generator: new Generator().manual_seed(0),

@@ -1,3 +1,31 @@
+/** Diffusers' get_timestep_embedding with cosine first and no frequency shift.
+ * The intermediate precision matters for large angles. The result is always float32. */
+export function timestepEmbedding(timestep: number, dim: number, precision: "float32" | "float64"): Float32Array {
+  const round = precision === "float32" ? Math.fround : (value: number) => value;
+  const half = dim / 2, scale = round(-Math.log(10000));
+  const out = new Float32Array(dim);
+  for (let i = 0; i < half; ++i) {
+    const exponent = round(round(scale * i) / half);
+    const frequency = round(Math.exp(exponent));
+    const angle = round(timestep * frequency);
+    out[i] = Math.cos(angle);
+    out[half + i] = Math.sin(angle);
+  }
+  return out;
+}
+
+/** FLUX text tokens advance along the last axis, followed by image patches in row-major order. */
+export function fluxPositionIds(textLength: number, height: number, width: number, imageScale = 1): Float32Array {
+  const ids = new Float32Array((textLength + height * width) * 4);
+  for (let i = 0; i < textLength; ++i) ids[4 * i + 3] = i;
+  for (let i = 0; i < height * width; ++i) {
+    const offset = 4 * (textLength + i);
+    ids[offset + 1] = Math.floor(i / width) * imageScale;
+    ids[offset + 2] = (i % width) * imageScale;
+  }
+  return ids;
+}
+
 /** Rotary embeddings for a token grid with one coordinate per axis.
  * Concatenate the axes and repeat each frequency twice, matching Diffusers'
  * get_1d_rotary_pos_embed with repeat_interleave_real enabled.
@@ -6,7 +34,7 @@ interface RopeTablesOptions {
   ids: Float32Array | Int32Array;
   seqLen: number;
   axesDim: readonly number[];
-  theta?: number;
+  theta: number;
 }
 
 interface RopeTables {
@@ -19,8 +47,9 @@ export function buildRopeTables({
   ids,            // Float32Array | Int32Array, length S * A (row-major)
   seqLen,         // S
   axesDim,        // number[] length A, all even
-  theta = 2000
+  theta,
 }: RopeTablesOptions): RopeTables {
+  if (!Number.isFinite(theta) || theta <= 0) throw new Error("RoPE theta must be positive and finite");
   const A = axesDim.length;
   if (ids.length !== seqLen * A) {
     throw new Error(`ids length ${ids.length} != seqLen*A = ${seqLen * A}`);

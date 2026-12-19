@@ -20,9 +20,9 @@ interface AutoencoderKLConfig {
 export class KandinskyImageSRTransformer3DModel extends ComponentBase<KandinskyImageSRTransformerConfig, KandinskyImageSRWeightSource> {
   /** From a Diffusers snapshot's `transformer` folder (BF16 safetensors). Its activations stay float32 whatever `dtype` is. */
   static async from_pretrained(pretrained_model_name_or_path: string,
-    { subfolder = "transformer", revision }: FromPretrainedOptions & { dtype?: ComputeDtype } = {}): Promise<KandinskyImageSRTransformer3DModel> {
+    options: FromPretrainedOptions & { dtype?: ComputeDtype } = {}): Promise<KandinskyImageSRTransformer3DModel> {
     const { config, source } = await readComponentFiles<KandinskyImageSRTransformerConfig>(
-      "KandinskyImageSRModularPipeline", "KandinskyImageSRTransformer3DModel", pretrained_model_name_or_path, subfolder, "transformer", revision);
+      "KandinskyImageSRTransformer3DModel", pretrained_model_name_or_path, "transformer", options, "KandinskyImageSRModularPipeline");
     return new KandinskyImageSRTransformer3DModel(config, source);
   }
 
@@ -50,9 +50,9 @@ export class AutoencoderKL extends ComponentBase<AutoencoderKLConfig, { readonly
   }
 
   static async from_pretrained(pretrained_model_name_or_path: string,
-    { subfolder = "vae", revision, dtype = "float32" }: FromPretrainedOptions & { dtype?: ComputeDtype } = {}): Promise<AutoencoderKL> {
-    const { config, root } = await readComponentConfig<AutoencoderKLConfig>("AutoencoderKL", pretrained_model_name_or_path, subfolder, "vae",
-      { pipeline: "KandinskyImageSRModularPipeline", revision });
+    { dtype = "float32", ...options }: FromPretrainedOptions & { dtype?: ComputeDtype } = {}): Promise<AutoencoderKL> {
+    const { config, root } = await readComponentConfig<AutoencoderKLConfig>("AutoencoderKL", pretrained_model_name_or_path, "vae",
+      { ...options, pipeline: "KandinskyImageSRModularPipeline" });
     if (config.use_quant_conv || config.use_post_quant_conv || config.norm_num_groups !== 32 || !config.mid_block_add_attention) {
       throw new Error("AutoencoderKL: only FLUX.1's layout is supported (no quant convolutions, 32 groups, mid-block attention)");
     }

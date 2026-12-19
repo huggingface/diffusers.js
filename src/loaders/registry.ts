@@ -90,8 +90,11 @@ export function supportedModel(repoId: string, expected?: SupportedModel["kind"]
 }
 
 /** The GGUF file a call asked for, checked against the repo's allowed files. */
-export function supportedGgufFile(repoId: string, model: SupportedPipelineModel, requested?: string): string {
-  if (!model.gguf) throw new Error(`gguf_file applies to a supported GGUF repo id, not ${repoId}`);
+export function supportedGgufFile(repoId: string, model: SupportedPipelineModel | undefined, requested?: string): string | undefined {
+  if (!model?.gguf) {
+    if (requested === undefined) return undefined;
+    throw new Error(`gguf_file applies to a supported GGUF repo id, not ${repoId}`);
+  }
   return allowedFile(repoId, "gguf_file", model.gguf, requested);
 }
 

@@ -109,28 +109,38 @@ export async function loadWeights(
   await stream.load(safeTensors, undefined, options);
 }
 
-/** Keep the component context alive until both uploads and kernel resolution settle.
- * A successful load transfers ownership of the context to the component. */
-export async function loadComponent<P extends { weightSpecs: Weight[]; release(): void; waitForUploads?: boolean }, Ops, T>(
-  context: KernelContext, options: WeightOptions & { roundF32?: boolean },
-  plan: () => P, kernels: (plan: P) => Promise<Ops>, create: (weights: P, ops: Ops) => T,
-): Promise<T> {
+/** Drain both tasks before releasing a plan or its context, even if kernel setup throws synchronously. */
+export async function loadWithKernels<W, Ops>(upload: Promise<W>, kernels: () => Promise<Ops>, fence?: GPUQueue) {
+  const [weights, ops] = await Promise.allSettled([upload, Promise.resolve().then(kernels)]);
+  if (weights.status === "rejected") throw weights.reason;
+  if (fence) await fence.onSubmittedWorkDone();
+  if (ops.status === "rejected") throw ops.reason;
+  return [weights.value, ops.value] as const;
+}
+
+/** The component owns the context on success. A failed load releases it. */
+export async function withComponentContext<T>(context: KernelContext, load: () => Promise<T>): Promise<T> {
   try {
-    const weights = plan();
-    try {
-      options.checkPlan?.(weights.weightSpecs, options.safeTensors);
-      const [upload, ops] = await Promise.allSettled([
-        loadWeights(weights.weightSpecs, options), Promise.resolve().then(() => kernels(weights)),
-      ]);
-      if (upload.status === "rejected") throw upload.reason;
-      if (weights.waitForUploads) await context.device.queue.onSubmittedWorkDone();
-      if (ops.status === "rejected") throw ops.reason;
-      return create(weights, ops.value);
-    } finally {
-      weights.release();
-    }
+    return await load();
   } catch (error) {
     await context.destroy();
     throw error;
   }
+}
+
+export async function loadComponent<P extends { weightSpecs: Weight[]; release(): void; waitForUploads?: boolean }, Ops, T>(
+  context: KernelContext, options: WeightOptions & { roundF32?: boolean },
+  plan: () => P, kernels: (plan: P) => Promise<Ops>, create: (weights: P, ops: Ops) => T,
+): Promise<T> {
+  return withComponentContext(context, async () => {
+    const weights = plan();
+    try {
+      options.checkPlan?.(weights.weightSpecs, options.safeTensors);
+      const [, ops] = await loadWithKernels(loadWeights(weights.weightSpecs, options), () => kernels(weights),
+        weights.waitForUploads ? context.device.queue : undefined);
+      return create(weights, ops);
+    } finally {
+      weights.release();
+    }
+  });
 }

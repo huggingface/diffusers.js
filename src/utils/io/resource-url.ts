@@ -34,9 +34,14 @@ export class ResourceFetchError extends Error {
 }
 
 export function resolveUrlResource(root: ResourceRoot, rel: string): string {
-  const base = ensureTrailingSlash(String(root));
-  const url = isUrlLike(base) ? base : new URL(base, globalThis.location?.href);
-  return new URL(rel, url).toString();
+  const base = new URL(root || "/", globalThis.location?.href);
+  base.pathname = ensureTrailingSlash(base.pathname);
+  const url = new URL(rel, base);
+  // Keep a snapshot's signed query within its directory. A file's own query takes precedence.
+  if (base.search && !url.search && url.origin === base.origin && url.pathname.startsWith(base.pathname)) {
+    url.search = base.search;
+  }
+  return url.href;
 }
 
 export async function fetchCachedText(url: string, options: ResourceReadOptions = {}): Promise<string> {

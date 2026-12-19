@@ -9,7 +9,7 @@ import {
   bf16BytesToFloat16BitsTransposed2d,
 } from "../../utils/dtypes/float.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
-import { pinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import {
   compileFluxVae, fluxVaeOps, type FluxVaeOps, type FluxVaeOutput,
   type Flux2VaeAttentionW, type Flux2VaeEncoderW, type Flux2VaeGraphWeights, type Flux2VaeResnetW,
@@ -20,11 +20,8 @@ import type { AutoencoderKLFlux2, AutoencoderKLFlux2Config } from "./autoencoder
 import { loadComponent, plannedWeightNames, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
 import { computeDtype, type ComputeOptions } from "../../utils/device.ts";
 import { bf16ToF16Lookup, packedBf16 } from "../../loaders/bf16.ts";
-import {
-  makeFusedUpsampleConvWeights,
-  makeTapIcConv3x3Weights,
-  padF16ForWriteBuffer,
-} from "./autoencoder_kl_flux2_weights.ts";
+import { upsampleParityFilters } from "../upsampling.ts";
+import { makeTapIcConv3x3Weights, padF16ForWriteBuffer } from "./autoencoder_kl_flux2_weights.ts";
 import { convLayout, upsamplePlan, type Upsampler, type Flux2ConvWeights, type Flux2GroupNormWeights } from "./autoencoder_kl_flux2_kernels.ts";
 
 export interface FromBf16SafeTensorsOptions extends WeightOptions {
@@ -50,7 +47,6 @@ type TensorAssign = (tensor: KernelGpuTensor) => void;
 
 export class AutoencoderKLFlux2Gpu {
   #session?: { key: string; input: KernelGpuTensor; graph: Awaited<ReturnType<typeof compileFluxVae>> };
-  #disposed = false;
   #submitted: Promise<void> = Promise.resolve();
   readonly #rt: ComputeOptions;
   get device() { return this.#rt.device; }
@@ -72,11 +68,9 @@ export class AutoencoderKLFlux2Gpu {
     this.computeDtype = computeDtype;
   }
 
-  destroy(): void {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    this.#session?.graph.destroy();
-    void this.context.destroy();
+  destroy(): Promise<void> {
+    this.#session = undefined;
+    return this.context.destroy();
   }
 
   /** Build the weight tree from the header alone, also used by the device support check. */
@@ -151,7 +145,7 @@ export class AutoencoderKLFlux2Gpu {
           name, sourceDtype: "BF16", outputs: [{ dtype, shape: [inC * outC * k * k] }],
           run(bytes) {
             target.weight = constant(layout === "packed1x1" ? bf16BytesToFloat16BitsTransposed2d(bytes, outC, inC)
-              : makeTapIcConv3x3Weights({ weightF16: bf16BytesToFloat16Bits(bytes), inC, outC }));
+              : makeTapIcConv3x3Weights(bf16BytesToFloat16Bits(bytes), outC, inC));
           },
         });
       }
@@ -166,13 +160,12 @@ export class AutoencoderKLFlux2Gpu {
       const target = { phases, args: plan.args };
       const output = { dtype, shape: [channels * channels * 4] };
       const packedSource = plan.packed ? declarePackedBf16() : undefined;
-      const dims = { inC: channels, outC: channels };
       weightSpecs.push({
         name: `${base}.weight`, sourceDtype: "BF16",
         outputs: count => [...(packedSource?.(count) ?? []), output, output, output, output],
         async run(bytes) {
           if (!plan.packed) {
-            const weights = makeFusedUpsampleConvWeights({ weightF16: bf16BytesToFloat16Bits(bytes), ...dims });
+            const weights = upsampleParityFilters(bf16BytesToFloat16Bits(bytes), channels, channels);
             phases.push(...weights.map(constant));
             return;
           }
@@ -181,7 +174,7 @@ export class AutoencoderKLFlux2Gpu {
             const pack = await pinnedKernel("com.xenova.PackUpsampleConvWeights");
             for (let i = 0; i < 4; ++i) {
               const dst = loading().zeros(output);
-              await pack({ lut, src }, { args: { ...dims, phaseY: i >> 1, phaseX: i & 1 }, outputs: { dst } });
+              await pack({ lut, src }, { args: { inC: channels, outC: channels, phaseY: i >> 1, phaseX: i & 1 }, outputs: { dst } });
               phases.push(dst);
             }
           } finally {
@@ -323,7 +316,7 @@ export class AutoencoderKLFlux2Gpu {
     computeDtype, ...options }: FromBf16SafeTensorsOptions): Promise<AutoencoderKLFlux2Gpu> {
     return loadComponent(context, options,
       () => this.planWeights({ device: rt.device, computeDtype }, config, options.safeTensors, context, { encoder, patchLayout }),
-      fluxVaeOps, ({ w }, ops) => new AutoencoderKLFlux2Gpu(rt, context, ops, config, w, halfPrecisionQk, computeDtype));
+      () => loadKernels(fluxVaeOps), ({ w }, ops) => new AutoencoderKLFlux2Gpu(rt, context, ops, config, w, halfPrecisionQk, computeDtype));
   }
 
   /** Serialize graph setup and command submission. Readback and GPU execution can overlap
@@ -331,7 +324,7 @@ export class AutoencoderKLFlux2Gpu {
   #run<T>(source: KernelGpuTensor, h: number, w: number, output: FluxVaeOutput,
     consume: (tensor: KernelGpuTensor, done: Promise<void>) => T | Promise<T>): Promise<T> {
     const queued = this.#submitted.then(async () => {
-      if (this.#disposed) throw new Error("AutoencoderKLFlux2Gpu has been destroyed");
+      if (this.context.destroyed) throw new Error("AutoencoderKLFlux2Gpu has been destroyed");
       const shape = output === "image" ? [this.config.latent_channels, h, w] : source.shape;
       const key = [output, source.dtype, h, w, ...shape].join("/");
       if (this.#session?.key !== key) {

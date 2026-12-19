@@ -22,12 +22,13 @@ export function roundHalfEven(x: number): number {
   return floor % 2 === 0 ? floor : floor + 1;
 }
 
-/** Diffusers' `calculate_dimensions(target_area, ratio)`: the multiple-of-32 size of
- *  about `targetArea` pixels with aspect `ratio` (width / height). */
-export function qwenImage21ConditionSize(targetArea: number, ratio: number): { width: number; height: number } {
-  const width = Math.sqrt(targetArea * ratio);
-  const height = width / ratio;
-  return { width: roundHalfEven(width / 32) * 32, height: roundHalfEven(height / 32) * 32 };
+/** Diffusers' `calculate_dimensions(target_area, ratio)`: round to the nearest grid of
+ *  2×2 latent patches for the requested area and aspect ratio. */
+export function qwenImage21ConditionSize(image: Pick<QwenImage21ImageInput, "width" | "height">, resolution: number, multiple: number) {
+  const ratio = image.width / image.height, side = Math.sqrt(resolution ** 2 * ratio);
+  const width = roundHalfEven(side / multiple) * multiple, height = roundHalfEven(side / ratio / multiple) * multiple;
+  if (!width || !height) throw new Error(`Condition image ${image.width}x${image.height} is too elongated for output_resolution ${resolution}`);
+  return { width, height };
 }
 
 function validateQwenImage21Image(image: QwenImage21ImageInput): void {

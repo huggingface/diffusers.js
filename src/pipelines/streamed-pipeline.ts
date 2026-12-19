@@ -2,6 +2,7 @@
 import { createPipelineDevice } from "./pipeline-runtime.ts";
 import { ComponentCheckpoints, pipelineReads, placement, type DeviceMap } from "../loaders/checkpoints.ts";
 import { prepareComponent, type ComponentSource } from "../loaders/component-weights.ts";
+import { withComponentContext } from "../loaders/weight-plan.ts";
 import { Callable } from "./callable.ts";
 import { createContext, type KernelContext } from "@huggingface/kernels";
 import type { ReadCounter } from "../utils/io/counted-reads.ts";
@@ -182,12 +183,15 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
   /** Keep prompt lookup independent of the encoder's GPU lifetime. */
   protected textEncoder<T>(readRows: ReadEmbeddings, load: (context: KernelContext, reads: ReadCounter) => Promise<T>,
     dispose?: (value: T) => void | Promise<void>) {
-    const prepare = async (reads: ReadCounter) => { this.embeddings ??= await readRows(reads); };
+    const prepare = async (reads: ReadCounter, companion?: ComponentSource) => {
+      this.embeddings ??= await readRows(reads);
+      if (companion) await prepareComponent("text_encoder", companion, reads);
+    };
     const encoder = this.component("text_encoder", async (context, reads) => {
       await prepare(reads);
       return load(context, reads);
     }, dispose);
-    return { preload: () => encoder.preload(prepare), run: encoder.run };
+    return { preload: (companion?: ComponentSource) => encoder.preload(reads => prepare(reads, companion)), run: encoder.run };
   }
 
   /** Text encoders that load a group of layers at a time can keep each group between calls.
@@ -254,7 +258,8 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
    *  events as `load` reads its files through `reads`. The load's signal and those of the calls
    *  running stop it: before it starts, and in the reads made through `reads`, so a component that
    *  streams again after an offload stops with its call. A LoRA reports as the component `"lora"`. */
-  protected async stream<T>(component: StreamedComponent | "lora", load: (reads: ReadCounter) => Promise<T>): Promise<T> {
+  protected async stream<T>(component: StreamedComponent | "lora", load: (reads: ReadCounter) => Promise<T>,
+    dispose?: (value: T) => void | Promise<void>): Promise<T> {
     const signal = this.loadSignal;
     signal?.throwIfAborted();
     const callback = this.#load.progress_callback;
@@ -273,8 +278,14 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
     }
     const reads = pipelineReads(files, signal, progress => report?.({ phase: "download", component, ...progress }));
     const loaded = await load(reads);
-    report?.({ phase: "loaded", component });
-    return loaded;
+    try {
+      report?.({ phase: "loaded", component });
+      return loaded;
+    } catch (error) {
+      // A throwing callback prevents the caller from taking ownership.
+      await dispose?.(loaded);
+      throw error;
+    }
   }
 
   /** Register a lazy component with its own context. Only pipeline-owned tensors may
@@ -290,22 +301,10 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
       }
     };
     const resident = this.residentWeights(name, release);
-    const open = async (): Promise<Loaded> => {
-      let context: KernelContext | undefined;
-      let loaded: Loaded | undefined;
-      try {
-        return await this.stream(name, async (reads) => {
-          context = await this.newContext();
-          loaded = { context, value: await load(context, reads) };
-          return loaded;
-        });
-      } catch (error) {
-        // A progress callback can throw even after the loader has succeeded.
-        if (loaded) await release(loaded);
-        else await context?.destroy();
-        throw error;
-      }
-    };
+    const open = () => this.stream(name, async reads => {
+      const context = await this.newContext();
+      return withComponentContext(context, async () => ({ context, value: await load(context, reads) }));
+    }, release);
     return {
       preload: async (source: LocalWeights) => {
         if (this.#loadsOnCpu(name)) await this.prepare(name, source);

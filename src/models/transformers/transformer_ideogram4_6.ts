@@ -1,7 +1,7 @@
 // Ideogram 4.6 denoises a single sequence of text and image tokens. The NF4 checkpoint
 // fuses the three attention projections into qkv and stores the output projection as o.
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup, type LoadedKernels } from "../../kernels/pinned-kernel.ts";
 import { ComponentBase, type FromPretrainedOptions } from "../../loaders/hub.ts";
 import { readComponentFiles, readComponentWeights, requireWeight, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import type { LoraGpuLayers } from "../../loaders/lora-weights.ts";
@@ -25,9 +25,9 @@ interface Ideogram46TransformerConfig {
 /** `Ideogram46Transformer2DModel`: the denoiser, from the NF4 checkpoint. */
 export class Ideogram46Transformer2DModel extends ComponentBase<Ideogram46TransformerConfig, ComponentWeightFiles> {
   static async from_pretrained(pretrained_model_name_or_path: string,
-    { subfolder = "transformer", revision, token }: FromPretrainedOptions & { token?: string } = {}): Promise<Ideogram46Transformer2DModel> {
+    options: FromPretrainedOptions & { token?: string } = {}): Promise<Ideogram46Transformer2DModel> {
     const { config, source } = await readComponentFiles<Ideogram46TransformerConfig>(
-      "Ideogram46Pipeline", "Ideogram46Transformer2DModel", pretrained_model_name_or_path, subfolder, "transformer", revision, token,
+      "Ideogram46Transformer2DModel", pretrained_model_name_or_path, "transformer", options, "Ideogram46Pipeline",
     );
     return new Ideogram46Transformer2DModel(config, source);
   }
@@ -140,18 +140,18 @@ export function ideogram46LoraShapes(c: Ideogram46TransformerConfig): Record<str
   return shapes;
 }
 
-const ideogram46Ops = kernelGroup({
+const ideogram46Ops = {
   euler: "com.xenova.FlowMatchEulerStep", bnb4: "com.microsoft.MatMulBnb4", matmul: "com.xenova.GgufLinear", add: "ai.onnx.Add", mul: "ai.onnx.Mul",
   tanh: "ai.onnx.Tanh", silu: "ai.onnx.Swish", siluMul: "com.xenova.SiLUMul", rms: "co.huggingface.RMSNorm",
   rope: "co.huggingface.RopeApply", attention: "com.xenova.Attention", layerNorm: "ai.onnx.LayerNormalization",
   concat: "ai.onnx.Concat", transpose: "ai.onnx.Transpose", gemm: "ai.onnx.Gemm",
-});
-type Ops = Awaited<ReturnType<typeof ideogram46Ops>>;
+} satisfies KernelGroup;
+type Ops = LoadedKernels<typeof ideogram46Ops>;
 type Tensor = KernelGpuTensor | KernelSymbolicTensor | { data: Float32Array; shape: readonly number[] };
 
 /** Upload the denoiser: NF4 projections as stored, norms and biases in float32. */
 export async function loadIdeogram46Transformer(context: KernelContext, files: ComponentWeightFiles, c: Ideogram46TransformerConfig): Promise<Nf4Weights> {
-  const { bnb4 } = await ideogram46Ops();
+  const { bnb4 } = await loadKernels(ideogram46Ops);
   return readComponentWeights(files, "transformer", (source) => loadNf4Weights(context, source, transformerPlan(c), bnb4));
 }
 
@@ -250,7 +250,7 @@ function compileDenoiser(context: KernelContext, ops: Ops, c: Ideogram46Transfor
  *  the active adapters' layers by Diffusers module name (see `ideogram46LoraShapes`). */
 export async function createIdeogram46Transformer(context: KernelContext, c: Ideogram46TransformerConfig, weights: Nf4Weights,
   textStates: KernelGpuTensor, tapped: number, sample: KernelGpuTensor, gridH: number, gridW: number, lora: LoraGpuLayers = {}) {
-  const ops = await ideogram46Ops();
+  const ops = await loadKernels(ideogram46Ops);
   const inner = c.num_attention_heads * c.attention_head_dim, llm = c.llm_features_dim, tokens = textStates.shape[0]!;
   if (textStates.dtype !== "float32" || textStates.shape.length !== 2 || textStates.shape[1] !== llm || llm % tapped !== 0) {
     throw new Error(`Ideogram 4.6 text states must be float32 [tokens, ${llm}], a whole number of hidden states per token`);

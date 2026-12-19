@@ -2,16 +2,16 @@
 import type { Tokenizer } from "@huggingface/tokenizers";
 import type { KernelGpuTensor } from "@huggingface/kernels";
 import { normalQuantile } from "../../utils/math/torch-rng.ts";
-import { denoiseEuler, type DenoisingOptions } from "../callable.ts";
-import { StreamedPipeline, type StreamedLoadOptions } from "../streamed-pipeline.ts";
+import { checkDenoisingOptions, denoiseEuler, type DenoisingOptions } from "../callable.ts";
+import { LoraPipeline, loraAdapters } from "../lora-pipeline.ts";
+import type { StreamedLoadOptions } from "../streamed-pipeline.ts";
 import { resolveGenerator, type Generator } from "../../utils/generator.ts";
 import { RawImage } from "../../utils/raw-image.ts";
-import { loadComponents, readPipelineSnapshot, resolveLora } from "../../loaders/hub.ts";
-import { LoraAdapters } from "../../loaders/lora-adapters.ts";
-import { readLora, uploadLora, type LoraAdapter } from "../../loaders/lora-weights.ts";
+import { loadComponents, resolvePipeline, readPipelineSnapshot, resolveLora } from "../../loaders/hub.ts";
+import { readLora, uploadLora } from "../../loaders/lora-weights.ts";
 import { checkStreamedPipelineAvailability, type PipelineAvailability } from "../availability.ts";
 import { FlowMatchEulerDiscreteScheduler } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
-import { AutoencoderKLFlux2 } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
+import { AutoencoderKLFlux2, vaeScaleFactor } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
 import { loadBf16Embeddings } from "../../loaders/embedding-table.ts";
 import { QWEN3_VL_BASE_EMBEDDING } from "../../models/text_encoders/qwen3.ts";
 import { nf4WeightNames } from "../../quantizers/bnb/nf4.ts";
@@ -112,14 +112,11 @@ export function tokenizeIdeogram46Prompt(tokenizer: Tokenizer, prompt: string, m
 
 export function checkInputs(options: Ideogram46PipelineCallOptions, minSide: number, unit: number, channels: number): ImageGrid {
   const { height = DEFAULT_SIZE, width = DEFAULT_SIZE, num_inference_steps = DEFAULT_STEPS, guidance_scale = 1,
-    num_images_per_prompt = 1, output_type = "pil", callback_on_step_end_tensor_inputs: inputs = [] } = options;
+    output_type = "pil" } = options;
   if (typeof options.prompt !== "string") throw new Error("prompt must be a string");
   if (options.reference_images != null) throw new Error("reference_images is not supported yet: this release generates from text only");
-  if (num_images_per_prompt !== 1) throw new Error("num_images_per_prompt must be 1");
+  checkDenoisingOptions(options);
   if (output_type !== "pil" && output_type !== "latent") throw new Error('output_type must be "pil" or "latent"');
-  if (!Array.isArray(inputs) || inputs.length > 1 || (inputs.length && inputs[0] !== "latents")) {
-    throw new Error('callback_on_step_end_tensor_inputs must be [] or ["latents"]');
-  }
   if (guidance_scale !== 1) throw new Error("guidance_scale other than 1 is not supported yet: the released model samples without guidance");
   if (!Number.isInteger(num_inference_steps) || num_inference_steps < 1) throw new Error(`num_inference_steps must be >= 1, got ${num_inference_steps}`);
   if ((options.height === undefined) !== (options.width === undefined)) throw new Error("Pass both height and width, or neither.");
@@ -150,14 +147,13 @@ export type Ideogram46Components = Pick<Ideogram46Pipeline, "transformer" | "tex
  * Weights load in `from_pretrained` and stay resident;
  * see `enable_model_cpu_offload`.
  */
-export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCallOptions], Promise<Ideogram46PipelineOutput<RawImage[] | Float32Array>>, "text_encoder" | "transformer" | "vae"> {
+export class Ideogram46Pipeline extends LoraPipeline<[Ideogram46PipelineCallOptions], Promise<Ideogram46PipelineOutput<RawImage[] | Float32Array>>, "text_encoder" | "transformer" | "vae"> {
   readonly transformer: Ideogram46Transformer2DModel;
   readonly text_encoder: Qwen3VLModel;
   readonly vae: AutoencoderKLFlux2;
   readonly tokenizer: Tokenizer;
   readonly config: Ideogram46PipelineConfig;
   scheduler: FlowMatchEulerDiscreteScheduler;
-  readonly #lora = new LoraAdapters<LoraAdapter>();
 
   readonly #text = this.textEncoder(
     reads => {
@@ -192,7 +188,7 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
 
   /** Check checkpoint support and WebGPU availability without fetching weights. */
   static checkAvailability(pretrained_model_name_or_path: string, options: { revision?: string } = {}): Promise<PipelineAvailability> {
-    return checkStreamedPipelineAvailability(pretrained_model_name_or_path, "Ideogram46Pipeline", options);
+    return checkStreamedPipelineAvailability(resolvePipeline(pretrained_model_name_or_path, "Ideogram46Pipeline", options));
   }
 
   /**
@@ -203,7 +199,8 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
    */
   static async from_pretrained(pretrained_model_name_or_path: string,
     options: StreamedLoadOptions & { token?: string } & Partial<Ideogram46Components> & Partial<Ideogram46PipelineConfig> = {}): Promise<Ideogram46Pipeline> {
-    const { root, index, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(pretrained_model_name_or_path, "Ideogram46Pipeline", options);
+    const { root, componentOptions, index, readTokenizer, readSchedulerConfig } = await readPipelineSnapshot(
+      resolvePipeline(pretrained_model_name_or_path, "Ideogram46Pipeline", options));
     const config = { ...DEFAULT_CONFIG };
     for (const key of Object.keys(config) as (keyof Ideogram46PipelineConfig)[]) {
       const value = options[key] ?? index[key] ?? config[key];
@@ -211,11 +208,10 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
       config[key] = value;
     }
     if (config.std <= 0) throw new Error("Ideogram46Pipeline std must be positive");
-    const { token } = options;
     const components = await loadComponents({
-      transformer: options.transformer ?? Ideogram46Transformer2DModel.from_pretrained(root, { token }),
-      text_encoder: options.text_encoder ?? Qwen3VLModel.from_pretrained(root, { token }),
-      vae: options.vae ?? AutoencoderKLFlux2.from_pretrained(root, { token }),
+      transformer: options.transformer ?? Ideogram46Transformer2DModel.from_pretrained(root, componentOptions),
+      text_encoder: options.text_encoder ?? Qwen3VLModel.from_pretrained(root, componentOptions),
+      vae: options.vae ?? AutoencoderKLFlux2.from_pretrained(root, componentOptions),
       tokenizer: readTokenizer(),
       scheduler: options.scheduler ?? readSchedulerConfig().then(FlowMatchEulerDiscreteScheduler.from_config),
     }, options.signal);
@@ -229,7 +225,7 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
     });
   }
 
-  get vae_scale_factor(): number { return 2 ** (this.vae.config.block_out_channels.length - 1); }
+  get vae_scale_factor(): number { return vaeScaleFactor(this.vae.config); }
 
   /**
    * Diffusers' `load_lora_weights`: `path` is a `.safetensors` file, or a directory or snapshot URL
@@ -238,32 +234,11 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
    * Adapters stay unfused: the denoiser adds each adapted projection's low-rank update in f32.
    */
   async load_lora_weights(path: string, options: { weight_name?: string; adapter_name?: string; revision?: string } = {}): Promise<void> {
-    await this.#lora.load(options.adapter_name, async () => {
+    await this[loraAdapters].load(options.adapter_name, async () => {
       const location = await resolveLora(path, "Ideogram46Pipeline", options);
       return this.stream("lora", (reads) => readLora(location, ideogram46LoraShapes(this.transformer.config), reads));
     });
   }
-
-  /** Diffusers' `set_adapters`: activate these adapters, each at its weight (default 1). */
-  set_adapters(adapterNames: string | readonly string[], adapterWeights?: number | readonly number[]): void {
-    this.#lora.set(adapterNames, adapterWeights);
-  }
-
-  /** Diffusers' `get_active_adapters`. */
-  get_active_adapters(): string[] { return this.#lora.activeEntries.map(({ name }) => name); }
-
-  /** Diffusers' `get_list_adapters`: loaded adapters per component. */
-  get_list_adapters(): { transformer: string[] } { return { transformer: this.#lora.allNames }; }
-
-  /** Diffusers' `delete_adapters`. */
-  delete_adapters(adapterNames: string | readonly string[]): void { this.#lora.delete(adapterNames); }
-
-  /** Diffusers' `unload_lora_weights`: drop every adapter. */
-  unload_lora_weights(): void { this.#lora.unload(); }
-
-  /** Diffusers' `disable_lora` / `enable_lora`: bypass the adapters without unloading them. */
-  disable_lora(): void { this.#lora.enabled = false; }
-  enable_lora(): void { this.#lora.enabled = true; }
 
   async #encodePrompt(options: Ideogram46PipelineCallOptions): Promise<KernelGpuTensor> {
     this.stage(options, "text_encoder");
@@ -295,7 +270,7 @@ export class Ideogram46Pipeline extends StreamedPipeline<[Ideogram46PipelineCall
       await this.#transformer.run(async (weights, context) => {
         const text = context.fromGpuBuffer(states.buffer, states);
         const sample = context.fromGpuBuffer(latents.buffer, latents);
-        const adapters = uploadLora(context, this.#lora.active, options.attention_kwargs?.scale ?? 1);
+        const adapters = uploadLora(context, this[loraAdapters].active, options.attention_kwargs?.scale ?? 1);
         try {
           const model = await createIdeogram46Transformer(context, this.transformer.config, weights, text,
             TEXT_LAYERS.length, sample, grid.gridH, grid.gridW, adapters.lora);

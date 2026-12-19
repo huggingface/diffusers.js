@@ -1,4 +1,4 @@
-import { Q4_0_BLOCK_ELEMENTS, ggmlTensorByteLength } from "./block-dequant.ts";
+import { Q4_0_BLOCK_ELEMENTS, ggmlBlockLayout } from "./block-layout.ts";
 
 export const TRANSCODE_BATCH_MAX_SOURCE_BYTES = 64 * 1024 * 1024;
 
@@ -13,38 +13,9 @@ export interface BlockQuantSourceChunk {
   readonly directMappable: boolean;
 }
 
-interface BlockQuantSourceGeometry {
-  readonly elementsPerSourceBlock: number;
-  readonly bytesPerSourceBlock: number;
-  readonly outputBlocksPerSourceBlock: number;
-}
-
 function gcd(a: number, b: number): number {
   while (b !== 0) [a, b] = [b, a % b];
   return a;
-}
-
-/**
- * Recover a GGML type's indivisible source-block geometry from the core's authoritative byte-length
- * validator. Every block-quant route emits 32-element output blocks, while its source block is one
- * of 32/64/128/256 elements. Trying those sizes in ascending order finds the smallest legal unit and
- * avoids copying a second, loader-local table of format constants.
- */
-function blockQuantSourceGeometry(type: number): BlockQuantSourceGeometry {
-  for (let outputBlocks = 1; outputBlocks <= 8; ++outputBlocks) {
-    const elements = outputBlocks * Q4_0_BLOCK_ELEMENTS;
-    try {
-      const bytes = ggmlTensorByteLength(type, elements);
-      return {
-        elementsPerSourceBlock: elements,
-        bytesPerSourceBlock: bytes,
-        outputBlocksPerSourceBlock: outputBlocks,
-      };
-    } catch {
-      // This candidate split a larger GGML source block; keep probing up to the 256-element maximum.
-    }
-  }
-  throw new Error(`Cannot determine GGML source-block geometry for type ${type}`);
 }
 
 /**
@@ -69,21 +40,23 @@ export function planBlockQuantSourceChunks(
     throw new Error(`Invalid block-quant chunk byte cap ${maxSourceBytes}`);
   }
   const cap = Math.min(maxSourceBytes, TRANSCODE_BATCH_MAX_SOURCE_BYTES);
-  const geometry = blockQuantSourceGeometry(type);
-  if (elementCount % geometry.elementsPerSourceBlock !== 0) {
-    throw new Error(
-      `GGML type ${type} element count ${elementCount} is not divisible by source block ${geometry.elementsPerSourceBlock}`,
-    );
+  const [blockElements, blockBytes] = ggmlBlockLayout(type);
+  const outputBlocksPerSource = blockElements / Q4_0_BLOCK_ELEMENTS;
+  if (!Number.isInteger(outputBlocksPerSource)) {
+    throw new Error(`GGML type ${type} source block cannot form whole ${Q4_0_BLOCK_ELEMENTS}-element output blocks`);
   }
-  const sourceBlocks = elementCount / geometry.elementsPerSourceBlock;
-  const expectedBytes = sourceBlocks * geometry.bytesPerSourceBlock;
+  if (elementCount % blockElements !== 0) {
+    throw new Error(`GGML type ${type} element count ${elementCount} is not divisible by source block ${blockElements}`);
+  }
+  const sourceBlocks = elementCount / blockElements;
+  const expectedBytes = sourceBlocks * blockBytes;
   if (expectedBytes !== byteLength) {
     throw new Error(`GGML type ${type} byte length ${byteLength} does not match expected ${expectedBytes}`);
   }
 
   // A group of this many whole source blocks has a 4-byte size, hence leaves the next range aligned.
-  const alignmentBlocks = 4 / gcd(geometry.bytesPerSourceBlock, 4);
-  const blocksWithinCap = Math.floor(cap / geometry.bytesPerSourceBlock);
+  const alignmentBlocks = 4 / gcd(blockBytes, 4);
+  const blocksWithinCap = Math.floor(cap / blockBytes);
   const alignedBlocksWithinCap = blocksWithinCap - (blocksWithinCap % alignmentBlocks);
   if (alignedBlocksWithinCap <= 0 && sourceBlocks > blocksWithinCap) {
     throw new Error(
@@ -96,13 +69,13 @@ export function planBlockQuantSourceChunks(
   while (sourceBlockBegin < sourceBlocks) {
     const remaining = sourceBlocks - sourceBlockBegin;
     const sourceBlockCount = remaining <= blocksWithinCap ? remaining : alignedBlocksWithinCap;
-    const relBegin = sourceBlockBegin * geometry.bytesPerSourceBlock;
-    const relEnd = relBegin + sourceBlockCount * geometry.bytesPerSourceBlock;
+    const relBegin = sourceBlockBegin * blockBytes;
+    const relEnd = relBegin + sourceBlockCount * blockBytes;
     chunks.push({
       relBegin,
       relEnd,
-      outputBlockBegin: sourceBlockBegin * geometry.outputBlocksPerSourceBlock,
-      outputBlockCount: sourceBlockCount * geometry.outputBlocksPerSourceBlock,
+      outputBlockBegin: sourceBlockBegin * outputBlocksPerSource,
+      outputBlockCount: sourceBlockCount * outputBlocksPerSource,
       directMappable: relBegin % 4 === 0 && relEnd % 4 === 0,
     });
     sourceBlockBegin += sourceBlockCount;

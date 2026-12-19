@@ -1,23 +1,24 @@
-interface Flux2QuantizationConfig {
+export interface Flux2QuantizationConfig {
   bits: number | string;
   group_size: number | string;
   solver?: unknown;
-}
-
-interface Flux2RawTransformerConfig {
-  quantization_config?: Flux2QuantizationConfig;
 }
 
 interface TensorInfoReader {
   info(name: string): { shape: readonly number[] };
 }
 
+export interface Flux2Quantization {
+  bits: number;
+  groupSize: number;
+  quantSolver?: string;
+}
+
 export function resolveTransformerQuantization(
-  rawConfig: Flux2RawTransformerConfig,
+  q: Flux2QuantizationConfig | undefined,
   safeTensors: TensorInfoReader,
   inner: number,
-): { bits: number; groupSize: number; quantSolver: string | undefined } {
-  const q = rawConfig.quantization_config;
+): Flux2Quantization {
   if (!q) throw new Error("Flux2 transformer config is missing quantization_config");
   const inferredBits = inferQuantBitsFromWeight(safeTensors, "transformer_blocks.0.attn.to_q.weight", inner);
   const bits = Number(q.bits);
@@ -35,54 +36,19 @@ export function resolveTransformerQuantization(
 }
 
 export function bf16BiasIsNegHalfScale(scalesBytes: Uint8Array, biasesBytes: Uint8Array): boolean {
-  if (scalesBytes.byteLength !== biasesBytes.byteLength) return false;
-  // Scan BF16 pairs as 16-bit words on aligned views. Slices of a shared buffer can
-  // start at an odd byte offset, so keep the byte-wise fallback below.
-  if (scalesBytes.byteOffset % 2 === 0 && biasesBytes.byteOffset % 2 === 0 && scalesBytes.byteLength % 2 === 0) {
-    const scales = new Uint16Array(scalesBytes.buffer, scalesBytes.byteOffset, scalesBytes.byteLength / 2);
-    const biases = new Uint16Array(biasesBytes.buffer, biasesBytes.byteOffset, biasesBytes.byteLength / 2);
-    for (let i = 0; i < scales.length; ++i) {
-      const scale = scales[i];
-      const exponent = scale & 0x7f80;
-      if (exponent === 0 || exponent === 0x7f80) return false;
-      if (biases[i] !== ((((scale & 0x7fff) - 0x0080) | 0x8000) & 0xffff)) return false;
-    }
-    return true;
-  }
-  for (let i = 0; i < scalesBytes.byteLength; i += 2) {
-    const scale = scalesBytes[i] | (scalesBytes[i + 1] << 8);
+  const length = scalesBytes.byteLength;
+  if (length !== biasesBytes.byteLength || length % 2 !== 0) return false;
+  // A tensor slice can start on an odd byte boundary.
+  const scales = new DataView(scalesBytes.buffer, scalesBytes.byteOffset, length);
+  const biases = new DataView(biasesBytes.buffer, biasesBytes.byteOffset, length);
+  for (let i = 0; i < length; i += 2) {
+    const scale = scales.getUint16(i, true);
     const exponent = scale & 0x7f80;
-    if (exponent === 0 || exponent === 0x7f80) return false;
-    const expected = (((scale & 0x7fff) - 0x0080) | 0x8000) & 0xffff;
-    const bias = biasesBytes[i] | (biasesBytes[i + 1] << 8);
-    if (bias !== expected) return false;
+    // Decrement the exponent and flip the sign only when both values are normal.
+    if (exponent <= 0x0080 || exponent === 0x7f80) return false;
+    if (biases.getUint16(i, true) !== ((scale - 0x0080) ^ 0x8000)) return false;
   }
   return true;
-}
-
-export function sinusoidalTimestepEmbedding(timestep: number, dim: number, maxPeriod = 10000): Float32Array {
-  const half = dim / 2;
-  const out = new Float32Array(dim);
-  for (let k = 0; k < half; ++k) {
-    const freq = Math.exp(-Math.log(maxPeriod) * k / half);
-    const ang = timestep * freq;
-    out[k] = Math.cos(ang);
-    out[half + k] = Math.sin(ang);
-  }
-  return out;
-}
-
-// Key the RoPE tables by length and two rolling hashes with different multipliers.
-// A collision would reuse another sequence's angles.
-export function hashIds(ids: ArrayLike<number>): string {
-  let h1 = 2166136261 >>> 0;
-  let h2 = 0x811c9dc5 >>> 0;
-  for (let i = 0; i < ids.length; ++i) {
-    const v = (Math.trunc(ids[i]) + 0x9e3779b9 + (i << 6) + (i >>> 2)) >>> 0;
-    h1 = (Math.imul(h1 ^ v, 16777619) >>> 0);
-    h2 = (Math.imul(h2 ^ v, 2246822519) >>> 0);
-  }
-  return `${ids.length.toString(16)}_${h1.toString(16)}_${h2.toString(16)}`;
 }
 
 function inferQuantBitsFromWeight(safeTensors: TensorInfoReader, name: string, inFeatures: number): number {

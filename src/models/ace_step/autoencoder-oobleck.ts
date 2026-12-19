@@ -5,7 +5,7 @@
 // unsplit decode Diffusers runs.
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { sourceBytesToFloat32 } from "../../utils/dtypes/float.ts";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { checkedWeightDtype, readComponentWeights, requireWeight, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 
 /** `vae/config.json`. */
@@ -18,7 +18,9 @@ export interface AutoencoderOobleckConfig {
   readonly sampling_rate: number;
 }
 
-const oobleckOps = kernelGroup({ conv: "ai.onnx.Conv", convTranspose: "ai.onnx.ConvTranspose", add: "ai.onnx.Add", snake: "com.xenova.Snake" });
+const oobleckOps = {
+  conv: "ai.onnx.Conv", convTranspose: "ai.onnx.ConvTranspose", add: "ai.onnx.Add", snake: "com.xenova.Snake",
+} satisfies KernelGroup;
 
 /** Latent frames per decode window. The widest activation, `decoder_channels x WINDOW x hop` f32, stays
  *  within a 128 MiB binding. */
@@ -119,7 +121,7 @@ export async function decodeOobleck(context: KernelContext, c: AutoencoderOoblec
   weights: Readonly<Record<string, KernelGpuTensor>>, latents: Float32Array): Promise<Float32Array[]> {
   const { strides, hop, overlap } = decoderPlan(c), dim = c.decoder_input_channels, frames = latents.length / dim;
   if (!Number.isInteger(frames) || frames <= 0) throw new Error("AutoencoderOobleck latents shape mismatch");
-  const window = Math.min(frames, WINDOW), k = await oobleckOps();
+  const window = Math.min(frames, WINDOW), k = await loadKernels(oobleckOps);
   const graph = await compileGraph({
     context, precomputeConstants: false, inputs: { latents: { dtype: "float32", shape: [1, dim, window] } },
   }, (g, inputs) => {

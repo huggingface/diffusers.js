@@ -1,42 +1,17 @@
-import { ComponentCheckpoints, pipelineReads, type DeviceMap } from "../../loaders/checkpoints.ts";
+import { ComponentCheckpoints, pipelineReads } from "../../loaders/checkpoints.ts";
 import { ResidentWeights } from "../../loaders/resident-weights.ts";
 import { plannedWeightNames, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
-import type { Flux2Component } from "../../pipelines/flux2/flux2-klein-pipeline.ts";
+import type { Flux2Component } from "./flux2-klein-pipeline.ts";
 import type { ResourceReadOptions, ResourceRoot, ResourceRootIo } from "../../utils/model-io/resource-root-io.ts";
 import type { SafeTensorsOpenOptions } from "../../utils/safetensors/lazy-open.ts";
-import type { Flux2Components } from "./flux2-components.ts";
-import type { LoadProgressEvent } from "../../pipelines/progress.ts";
+import type { LoadProgressEvent } from "../progress.ts";
 
 /** The browser cache the checkpoints' files are kept in. */
 export const FLUX2_CACHE_NAME = "bonsai-image-v1";
 
-// The safetensors open options, since all three components load from safetensors; `onProgress`
-// reports pipeline-shaped progress rather than per-file bytes.
-export interface PipelineLoadGpuOptions extends Omit<SafeTensorsOpenOptions, "onProgress" | "fetch" | "cacheStorage" | "cacheName" | "signal"> {
-  device_map?: DeviceMap;
-  onProgress?: ((event: LoadProgressEvent) => void) | null;
-  fetch?: ResourceReadOptions["fetch"] | null;
-  cacheStorage?: CacheStorage | null;
-  cacheName?: string | null;
-  signal?: AbortSignal | null;
-  /** Supplied components replace the snapshot defaults. Set a component to null to skip it.
-   *  Load the text encoder separately to release its buffers before loading the denoiser. */
-  components?: Flux2Components | null;
-}
-
-/** The read options every resource of one pipeline load is fetched with. */
-export function pipelineIoOptions(options: Pick<PipelineLoadGpuOptions,
-  "fetch" | "cacheStorage" | "cacheName" | "cache" | "force" | "signal" | "requireRangeRequests">): SafeTensorsOpenOptions {
-  const ioOptions: SafeTensorsOpenOptions = {
-    force: options.force ?? false,
-    requireRangeRequests: options.requireRangeRequests ?? true,
-  };
-  if (options.fetch) ioOptions.fetch = options.fetch;
-  if (options.cacheStorage) ioOptions.cacheStorage = options.cacheStorage;
-  if (options.cacheName) ioOptions.cacheName = options.cacheName;
-  if (options.cache !== undefined) ioOptions.cache = options.cache;
-  if (options.signal) ioOptions.signal = options.signal;
-  return ioOptions;
+/** Configs, tokenizers and weights share the same cache and cancellation signal. */
+export function pipelineIoOptions(fetch?: ResourceReadOptions["fetch"], signal?: AbortSignal): SafeTensorsOpenOptions {
+  return { fetch, signal, cacheName: FLUX2_CACHE_NAME, requireRangeRequests: true };
 }
 
 type StageOptions = {
@@ -48,22 +23,18 @@ type StageOptions = {
   checkPlan: NonNullable<WeightOptions["checkPlan"]>;
 };
 
-export type Flux2Stage<T extends { destroy(): void }> = ReturnType<typeof flux2Stage<T>>;
+export type Flux2Stage = ReturnType<typeof flux2Stage>;
 
 /** Each Bonsai component owns its GPU context. Only the pipeline owns the checkpoint,
  * so offloading leaves the header, local weights and prompt states available. */
-export function flux2Stage<T extends { destroy(): void }>(
+export function flux2Stage<T extends { destroy(): Promise<void> }>(
   { io, ioOptions, cpu, signal, report, checkPlan }: StageOptions,
   component: Flux2Component, root: ResourceRoot, rel: string,
   plan: (header: WeightOptions["safeTensors"]) => { weightSpecs: Weight[]; release(): void },
   load: (options: WeightOptions) => Promise<T>,
 ) {
   const files = new ComponentCheckpoints(cpu);
-  let current: T | null = null;
-  const weights = new ResidentWeights<T>(value => {
-    current = null;
-    value.destroy();
-  });
+  const weights = new ResidentWeights<T>(value => value.destroy());
 
   function open(stop: AbortSignal) {
     stop.throwIfAborted();
@@ -77,14 +48,22 @@ export function flux2Stage<T extends { destroy(): void }>(
     return weights.use(async () => {
       const stop = callSignal ? AbortSignal.any([signal, callSignal]) : signal;
       const safeTensors = await open(stop);
+      let loaded: T | undefined;
+      let timings: Pick<LoadProgressEvent, "wallMs" | "hostMs"> | undefined;
       try {
-        current = await load({ safeTensors, signal: stop, checkPlan: files.sealed ? undefined : checkPlan,
+        loaded = await load({ safeTensors, signal: stop, checkPlan: files.sealed ? undefined : checkPlan,
           onProgress(event) {
-            if (event.phase === "loaded") report({ phase: "loaded", component, wallMs: event.wallMs, hostMs: event.hostMs });
+            if (event.phase === "loaded") timings = { wallMs: event.wallMs, hostMs: event.hostMs };
             else if (event.phase === "tensor") report({ phase: "download", component, processed: event.processed, total: event.total, name: event.name });
           },
         });
-        return current;
+        // The weight stream can finish before kernel resolution and GPU setup.
+        stop.throwIfAborted();
+        report({ component, phase: "loaded", ...timings });
+        return loaded;
+      } catch (error) {
+        try { await loaded?.destroy(); } catch { /* Preserve the load error. */ }
+        throw error;
       } finally {
         await safeTensors.close();
       }
@@ -93,7 +72,7 @@ export function flux2Stage<T extends { destroy(): void }>(
 
   return {
     name: component, use,
-    get current() { return current; },
+    get loaded() { return weights.loaded; },
     async preload() {
       if (cpu) {
         const header = await open(signal);

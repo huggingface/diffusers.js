@@ -6,10 +6,13 @@
 // WanPipeline runs the steps.
 import type { DenoisingOptions } from "../../pipelines/callable.ts";
 import { ClassifierFreeGuidance, guidanceScale } from "../../guiders/guiders.ts";
+import { LoraAdapters } from "../../loaders/lora-adapters.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
 import type { ComputeDtype } from "../../quantizers/quantization.ts";
 import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
-import { WanPipeline, type WanComponents as Components, type WanPipelineCallOptions } from "../../pipelines/wan/wan-pipeline.ts";
+import { wanDtype } from "../../models/wan/wan-components.ts";
+import type { WanLoraAdapter } from "../../pipelines/wan/wan-lora.ts";
+import { WanPipeline, wanAdapters, type WanComponents as Components, type WanPipelineCallOptions } from "../../pipelines/wan/wan-pipeline.ts";
 
 type LoadOptions = NonNullable<Parameters<typeof WanPipeline.from_pretrained>[1]>;
 
@@ -25,9 +28,14 @@ export class WanModularPipeline extends StandardModularPipeline<
   Components, LoadOptions, WanPipeline, [WanModularCallOptions], Promise<RawImage[][]>, "text_encoder" | "transformer" | "vae"
 > {
   #guider = new ClassifierFreeGuidance({ guidance_scale: 5 });
+  readonly #adapters;
 
-  private constructor(path: string, options: LoadOptions) {
-    super(WanPipeline, path, options, ["scheduler"]);
+  private constructor(path: string, { transformer, ...options }: LoadOptions) {
+    const adapters = new LoraAdapters<WanLoraAdapter>();
+    const load = { ...options, [wanAdapters]: adapters };
+    super(WanPipeline, path, load, ["scheduler"]);
+    this.#adapters = adapters;
+    if (transformer) super.update_components({ transformer });
   }
 
   static checkAvailability(...args: Parameters<typeof WanPipeline.checkAvailability>) {
@@ -40,19 +48,23 @@ export class WanModularPipeline extends StandardModularPipeline<
     return new WanModularPipeline(pretrained_model_name_or_path, options).initialize();
   }
 
-  /** Reuse the loaded pipeline unless the caller changes the denoiser precision. */
+  /** Changing the denoiser precision reloads the pipeline while keeping its LoRAs. */
   override async load_components({ dtype }: { dtype?: ComputeDtype } = {}): Promise<void> {
-    if (dtype && this.loaded && this.loaded.transformer.dtype !== (dtype === "bfloat16" ? "float16" : dtype)) {
-      await this.dispose();
-    }
-    await this.load(dtype === undefined ? undefined : { dtype });
+    const precision = dtype && wanDtype(dtype, this.supplied("transformer"));
+    if (precision && this.loaded && this.loaded.transformer.dtype !== precision) await super.dispose();
+    await this.load(dtype && { dtype });
+  }
+
+  override dispose() {
+    this.#adapters.unload();
+    return super.dispose();
   }
 
   /** Diffusers' `update_components`. Once loaded, only the scheduler and guider can be replaced. */
   override update_components(components: Partial<Components> & { guider?: ClassifierFreeGuidance }): void {
     const { guider, ...rest } = components;
-    if (guider) this.#guider = guider;
     super.update_components(rest);
+    if (guider) this.#guider = guider;
   }
 
   get transformer() { return this.component("transformer"); }
@@ -68,7 +80,7 @@ export class WanModularPipeline extends StandardModularPipeline<
   set_adapters(...args: Parameters<WanPipeline["set_adapters"]>): void { this.pipe.set_adapters(...args); }
   unload_lora_weights(): void { this.pipe.unload_lora_weights(); }
 
-  _call(options: WanModularCallOptions): Promise<RawImage[][]> {
-    return this.run(options, { guidance_scale: guidanceScale(this.#guider) }, "frames");
+  async _call(options: WanModularCallOptions): Promise<RawImage[][]> {
+    return (await this.pipe({ ...this.callOptions(options), guidance_scale: guidanceScale(this.#guider) })).frames;
   }
 }

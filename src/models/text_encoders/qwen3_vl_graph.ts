@@ -1,22 +1,22 @@
 /** The Qwen3-VL decoder block, with causal attention over the full logical sequence. */
 import type { KernelGpuTensor, KernelGraphBuilder, KernelSymbolicTensor } from "@huggingface/kernels";
-import { kernelGroup, pinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import type { MatMulBnb4 } from "../../quantizers/bnb/nf4.ts";
 import { ggufProjections, projectionOps, type QuantizedProjections } from "../projections.ts";
 import type { Qwen3Config } from "./qwen3.ts";
 
-const textLayers = kernelGroup({
+const textLayers = {
   add: "ai.onnx.Add", mul: "ai.onnx.Mul", rms: "co.huggingface.RMSNorm", rope: "co.huggingface.RopeApply",
   attention: "com.xenova.Attention", silu: "ai.onnx.Swish",
-});
+} satisfies KernelGroup;
 
-export const nf4Ops = kernelGroup({ text: textLayers, bnb4: "com.microsoft.MatMulBnb4" });
+export const nf4Ops = { text: textLayers, bnb4: "com.microsoft.MatMulBnb4" } satisfies KernelGroup;
 
 /** Only a prefix or a caller-owned GPU destination needs row copies. */
 export async function textOps(dense: Readonly<Record<string, KernelGpuTensor>>, quant: QuantizedProjections,
   { bnb4, copy, prefix }: { bnb4?: MatMulBnb4; copy?: boolean; prefix?: boolean } = {}) {
   const [layers, projections, copyRows, concat] = await Promise.all([
-    textLayers(),
+    loadKernels(textLayers),
     bnb4 ? undefined : projectionOps(dense, quant, { packedBf16: true }),
     copy || prefix ? pinnedKernel("com.xenova.StridedCopy") : undefined,
     prefix ? pinnedKernel("ai.onnx.Concat") : undefined,

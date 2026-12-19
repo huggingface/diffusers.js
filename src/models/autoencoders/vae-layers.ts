@@ -2,14 +2,15 @@
 import { type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
 import type { ShardedSafeTensors } from "../../utils/safetensors/sharded-reader.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
+import { loadWithKernels, withComponentContext } from "../../loaders/weight-plan.ts";
 import { requireWeight } from "../../loaders/component-weights.ts";
-import { kernelGroup, pinnedKernel, type PinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel, type KernelGroup, type PinnedKernel } from "../../kernels/pinned-kernel.ts";
 
-const sharedOps = kernelGroup({
+const sharedOps = {
   add: "ai.onnx.Add", attention: "ai.onnx.Attention", conv: "ai.onnx.Conv",
   reduceL2: "ai.onnx.ReduceL2", resize: "ai.onnx.Resize",
   transpose: "ai.onnx.Transpose", norm: "com.xenova.ChannelL2NormScale",
-});
+} satisfies KernelGroup;
 
 /** Each QKV plane starts one channel-major feature map after the previous one. */
 export function alignedPlane(context: KernelContext, elements: number) {
@@ -17,7 +18,7 @@ export function alignedPlane(context: KernelContext, elements: number) {
 }
 
 export async function vaeOps(dtype: "F32" | "BF16") {
-  const [ops, widen] = await Promise.all([sharedOps(), dtype === "BF16" ? pinnedKernel("com.xenova.FloatWiden") : undefined]);
+  const [ops, widen] = await Promise.all([loadKernels(sharedOps), dtype === "BF16" ? pinnedKernel("com.xenova.FloatWiden") : undefined]);
   return { ...ops, widen };
 }
 
@@ -27,10 +28,9 @@ export interface VaeKernels {
   readonly ops: Awaited<ReturnType<typeof vaeOps>>;
 }
 
-/** Load the weights into `context`, which the result then owns: a failed load destroys it. */
-export async function loadVaeKernels(context: KernelContext, source: ShardedSafeTensors,
+export function loadVaeKernels(context: KernelContext, source: ShardedSafeTensors,
   shapes: Readonly<Record<string, readonly number[]>>): Promise<VaeKernels> {
-  try {
+  return withComponentContext(context, async () => {
     const dtype = source.info(Object.keys(shapes)[0]!).dtype;
     if (dtype !== "BF16" && dtype !== "F32") throw new Error(`Unsupported VAE dtype ${dtype}`);
     // Bias and normalization vectors are small. Widening them once avoids a
@@ -39,15 +39,9 @@ export async function loadVaeKernels(context: KernelContext, source: ShardedSafe
       dtypes: [dtype],
       convert: (name) => dtype === "F32" || !name.endsWith(".weight") ? "float32" : undefined,
     });
-    // Both operations must settle before a failed load closes the source and the context.
-    const [ops, uploaded] = await Promise.allSettled([vaeOps(dtype), upload]);
-    if (uploaded.status === "rejected") throw uploaded.reason;
-    if (ops.status === "rejected") throw ops.reason;
-    return { context, weights: uploaded.value, ops: ops.value };
-  } catch (error) {
-    await context.destroy();
-    throw error;
-  }
+    const [weights, ops] = await loadWithKernels(upload, () => vaeOps(dtype));
+    return { context, weights, ops };
+  });
 }
 
 type Tensor = KernelSymbolicTensor;

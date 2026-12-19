@@ -17,21 +17,7 @@ export class CountedRanges {
   /** Disjoint, sorted, non-adjacent covered intervals. */
   readonly #spans: Array<{ begin: number; end: number }> = [];
 
-  /** True when [begin, end) has already been counted in full. */
-  covered(begin: number, end: number): boolean {
-    for (const span of this.#spans) {
-      if (span.begin > begin) break;
-      if (end <= span.end) return true;
-    }
-    return false;
-  }
-
-  /**
-   * Record [begin, end) and return how many bytes were not covered before this call.
-   *
-   * The update and count are one synchronous operation. Concurrent async readers can
-   * therefore commit overlapping completed reads without a separate covered/add race.
-   */
+  /** Record [begin, end) and return the number of newly counted bytes in one synchronous step. */
   add(begin: number, end: number): number {
     if (end <= begin) return 0;
     let low = 0;

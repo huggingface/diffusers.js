@@ -1,7 +1,8 @@
 import { dequantizeOrWidenGGUF } from "../utils/gguf/reader.ts";
-import { openGguf, type GgufSelection, type PipelineReads } from "./checkpoints.ts";
+import { openGguf, type PipelineReads } from "./checkpoints.ts";
 import { bf16BytesToFloat32Into } from "../utils/dtypes/float.ts";
 import { checkedWeightDtype, readComponentWeights, type ComponentWeightFiles } from "./component-weights.ts";
+import { checkGgufEntry, GGUF_EMBEDDING, type GgufWeightMapper } from "./gguf-weights.ts";
 
 /** Tables can exceed a single ArrayBuffer. Retain whole rows in their checkpoint format,
  *  widening only the tokens in each prompt. */
@@ -61,16 +62,13 @@ export function loadBf16Embeddings(files: ComponentWeightFiles, name: string, co
   });
 }
 
-export async function loadGgufEmbeddings(path: string, vocab: number, dim: number, reads: PipelineReads,
-  select: GgufSelection) {
-  const source = await openGguf(path, reads, select);
+/** Prepare the host table alongside the encoder weights for later GPU uploads. */
+export async function loadGgufEmbeddings(path: string, vocab: number, dim: number, reads: PipelineReads, mapWeights: GgufWeightMapper) {
+  const source = await openGguf(path, reads, reader => [GGUF_EMBEDDING, ...mapWeights(reader).keys()]);
   try {
-    const name = "token_embd.weight", info = source.info(name);
-    if (info.shape.length !== 2 || info.shape[0] !== vocab || info.shape[1] !== dim) {
-      throw new Error(`GGUF ${name}: expected [${vocab},${dim}], got [${info.shape}]`);
-    }
+    const info = checkGgufEntry(source, GGUF_EMBEDDING, [vocab, dim], "Text encoder", "embedding");
     return await loadEmbeddingRows(vocab, dim, info.byteLength / vocab,
-      (begin, end, signal) => source.tensorByteRange(name, begin, end, { signal: signal ?? reads.signal }),
+      (begin, end, signal) => source.tensorByteRange(GGUF_EMBEDDING, begin, end, { signal: signal ?? reads.signal }),
       (row, out, offset) => out.set(dequantizeOrWidenGGUF(info.type, row), offset), !!reads.checkpoints?.cpu);
   } finally {
     await source.close();

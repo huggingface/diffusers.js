@@ -15,11 +15,13 @@ const qwenImage21Quants = (prefix: string): [string, ...string[]] =>
   ["Q4_K_M", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_XL", "Q4_K_S", "Q5_K_S", "Q5_K_M", "Q6_K", "Q6_K_XL", "Q8_0"]
     .map((quant) => `${prefix}-${quant}.gguf`) as [string, ...string[]];
 
+const TURBO = "Qwen/Qwen-Image-2.1-Turbo";
+
 export const checkpoints = {
-  "Qwen/Qwen-Image-2.1-Turbo": { kind: "pipeline", pipeline: "QwenImage21Pipeline" },
+  [TURBO]: { kind: "pipeline", pipeline: "QwenImage21Pipeline" },
   "Qwen/Qwen-Image-2.1": { kind: "pipeline", pipeline: "QwenImage21Pipeline" },
   "unsloth/Qwen-Image-2.1-Turbo-GGUF": {
-    kind: "pipeline", pipeline: "QwenImage21Pipeline", base: "Qwen/Qwen-Image-2.1-Turbo",
+    kind: "pipeline", pipeline: "QwenImage21Pipeline", base: TURBO,
     gguf: qwenImage21Quants("qwen-image-2.1-turbo"), text_encoder_gguf: QWEN3_VL_8B_GGUF,
   },
   "unsloth/Qwen-Image-2.1-GGUF": {
@@ -27,7 +29,7 @@ export const checkpoints = {
     gguf: qwenImage21Quants("qwen-image-2.1"), text_encoder_gguf: QWEN3_VL_8B_GGUF,
     // Turbo ships the same text encoder and processor, and the base VAE cast to BF16, so one
     // download serves both checkpoints. The scheduler and denoiser config stay the base's.
-    components: { text_encoder: "Qwen/Qwen-Image-2.1-Turbo", vae: "Qwen/Qwen-Image-2.1-Turbo", processor: "Qwen/Qwen-Image-2.1-Turbo" },
+    components: { text_encoder: TURBO, vae: TURBO, processor: TURBO },
   },
   "linoyts/Qwen-Image-2.1-DMD2-2steps": {
     kind: "lora", pipeline: "QwenImage21Pipeline",

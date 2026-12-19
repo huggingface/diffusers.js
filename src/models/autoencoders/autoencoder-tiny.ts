@@ -7,10 +7,11 @@
  *  loaded weights say which. */
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { openPipelineSafe } from "../../loaders/component-weights.ts";
+import { loadWithKernels, withComponentContext } from "../../loaders/weight-plan.ts";
 import { getPipelineIo } from "../../pipelines/pipeline-runtime.ts";
 import { assertSourceDtype, sourceBytesToFloat32 } from "../../utils/dtypes/float.ts";
-import { ComponentBase, readJson, resolvePretrained, resolveSnapshot } from "../../loaders/hub.ts";
-import { kernelGroup, pinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { ComponentBase, componentReads, readJson, resolvePretrained, resolveSnapshot } from "../../loaders/hub.ts";
+import { loadKernels, pinnedKernel, type KernelGroup, type LoadedKernels } from "../../kernels/pinned-kernel.ts";
 import { allowedFile } from "../../loaders/registry.ts";
 import { SessionPool } from "../../utils/session-cache.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
@@ -75,12 +76,13 @@ export class AutoencoderTiny extends ComponentBase<AutoencoderTinyConfig, { read
   /** Diffusers' `from_pretrained(path, subfolder=...)`, for the decoder layout this port runs: ReLU,
    *  nearest 2x upsampling, three stages of three blocks and a final block. */
   static async #fromDiffusers(pretrained_model_name_or_path: string, subfolder: string,
-    { weight_name, revision }: { weight_name?: string; revision?: string }): Promise<AutoencoderTiny> {
+    options: { weight_name?: string; revision?: string }): Promise<AutoencoderTiny> {
+    const { weight_name, revision } = options;
     if (weight_name !== undefined) throw new Error("weight_name applies to the 16x tiny autoencoders, not a Diffusers subfolder");
     if (!/^[A-Za-z0-9._-]+$/.test(subfolder)) throw new Error(`Invalid subfolder ${subfolder}`);
     const file = `${subfolder}/diffusion_pytorch_model.safetensors`;
     const root = await resolveSnapshot(pretrained_model_name_or_path, { revision, files: [`${subfolder}/config.json`, file] });
-    const c = await readJson<DiffusersTinyConfig>(root, `${subfolder}/config.json`);
+    const c = await readJson<DiffusersTinyConfig>(root, `${subfolder}/config.json`, componentReads(options));
     if (c._class_name !== "AutoencoderTiny" || c.act_fn !== "relu" || c.upsample_fn !== "nearest" || c.upsampling_scaling_factor !== 2
       || c.num_decoder_blocks.join() !== "3,3,3,1" || c.decoder_block_out_channels.length !== 4) {
       throw new Error(`${subfolder}/config.json is not an AutoencoderTiny this release runs`);
@@ -126,20 +128,20 @@ async function loadWeights(context: KernelContext, tiny: AutoencoderTiny, reads:
   }
 }
 
-const loadOps = kernelGroup({ conv: "ai.onnx.Conv", relu: "ai.onnx.Relu", add: "ai.onnx.Add" });
-const decoderOps = kernelGroup({
+const tinyOps = { conv: "ai.onnx.Conv", relu: "ai.onnx.Relu", add: "ai.onnx.Add" } satisfies KernelGroup;
+const decoderOps = {
   div: "ai.onnx.Div", mul: "ai.onnx.Mul", tanh: "ai.onnx.Tanh",
   resize: "ai.onnx.Resize",
-});
+} satisfies KernelGroup;
 
-type Ops = Awaited<ReturnType<typeof loadOps>>;
+type Ops = LoadedKernels<typeof tinyOps>;
 type Part = "encode" | "decode" | "decodeRgb8" | "decodeRgba8";
 type TinyGraph = Awaited<ReturnType<typeof compile>>;
 
 async function compile(config: AutoencoderTinyConfig, ops: Ops, weights: Record<string, KernelGpuTensor>,
   context: KernelContext, part: Part, height: number, width: number) {
   const [layers, shuffle, pack] = await Promise.all([
-    part === "encode" ? pinnedKernel("ai.onnx.SpaceToDepth") : decoderOps(),
+    part === "encode" ? pinnedKernel("ai.onnx.SpaceToDepth") : loadKernels(decoderOps),
     part !== "encode" && config.scale_factor_spatial === 16 ? pinnedKernel("ai.onnx.DepthToSpace") : undefined,
     part === "decodeRgb8" || part === "decodeRgba8" ? pinnedKernel("com.xenova.PackImagePixels") : undefined,
   ]);
@@ -217,18 +219,11 @@ export class AutoencoderTinyCoder {
     this.#ops = ops;
   }
 
-  /** Load the coder into `context`, which it then owns: a failed load destroys it. */
-  static async load(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter, decodeOnly = false): Promise<AutoencoderTinyCoder> {
-    try {
-      // Drain uploads before destroying the context if either load fails.
-      const [ops, weights] = await Promise.allSettled([loadOps(), loadWeights(context, tiny, reads, decodeOnly)]);
-      if (weights.status === "rejected") throw weights.reason;
-      if (ops.status === "rejected") throw ops.reason;
-      return new AutoencoderTinyCoder(context, tiny.config, weights.value, ops.value);
-    } catch (error) {
-      await context.destroy();
-      throw error;
-    }
+  static load(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter, decodeOnly = false): Promise<AutoencoderTinyCoder> {
+    return withComponentContext(context, async () => {
+      const [weights, ops] = await loadWithKernels(loadWeights(context, tiny, reads, decodeOnly), () => loadKernels(tinyOps));
+      return new AutoencoderTinyCoder(context, tiny.config, weights, ops);
+    });
   }
 
   async dispose(): Promise<void> {
@@ -263,38 +258,18 @@ export class AutoencoderTinyCoder {
     });
   }
 
-  /** Encode planar pixels in [-1, 1] to channel-first latents at 1/16 resolution.
+  /** Host pixels are in [-1, 1]. The GPU resampler already produces the checkpoint's [0, 1] range.
    *  Submit GPU work before `consume` returns. The next encode can reuse the output buffer. */
-  async withEncodedLatents<T>(pixels: Float32Array, height: number, width: number,
+  async withEncodedLatents<T>(pixels: Float32Array | KernelGpuTensor, height: number, width: number,
     consume: (mode: KernelGpuTensor) => T): Promise<T> {
-    this.#checkEncodeShape(pixels.length, height, width);
-    // The checkpoint consumes [0, 1] pixels. Diffusers callers supply [-1, 1].
-    const normalized = new Float32Array(pixels.length);
-    for (let i = 0; i < pixels.length; ++i) normalized[i] = pixels[i] * 0.5 + 0.5;
-    return this.#encodeInput(normalized, height, width, consume);
-  }
-
-  /** Consume preprocessed GPU pixels in the checkpoint's [0, 1] range. */
-  async withEncodedUnitPixels<T>(pixels: KernelGpuTensor, height: number, width: number,
-    consume: (mode: KernelGpuTensor) => T): Promise<T> {
-    this.#checkEncodeShape(pixels.size, height, width);
-    const input = this.#context.fromGpuBuffer(pixels.buffer, {
-      dtype: "float32", byteOffset: pixels.byteOffset, shape: [1, this.#config.out_channels, height, width],
-    });
-    return this.#encodeInput(input, height, width, consume);
-  }
-
-  #checkEncodeShape(size: number, height: number, width: number): void {
-    if (this.#config.scale_factor_spatial !== 16) throw new Error("This release encodes with the 16x tiny autoencoders only");
-    if (size !== this.#config.out_channels * height * width || height % 16 || width % 16) {
-      throw new Error("Tiny autoencoder image shape mismatch");
-    }
-  }
-
-  #encodeInput<T>(pixels: Float32Array | KernelGpuTensor, height: number, width: number,
-    consume: (mode: KernelGpuTensor) => T): Promise<T> {
+    const { scale_factor_spatial: scale, out_channels: channels } = this.#config;
+    const size = pixels instanceof Float32Array ? pixels.length : pixels.size;
+    if (scale !== 16) throw new Error("This release encodes with the 16x tiny autoencoders only");
+    if (size !== channels * height * width || height % scale || width % scale) throw new Error("Tiny autoencoder image shape mismatch");
+    const x = pixels instanceof Float32Array ? pixels.map(v => v * 0.5 + 0.5)
+      : this.#context.fromGpuBuffer(pixels.buffer, { dtype: "float32", byteOffset: pixels.byteOffset, shape: [1, channels, height, width] });
     return this.#withGraph("encode", height, width, graph => {
-      graph.run({ x: pixels });
+      graph.run({ x });
       return consume(graph.outputs.y);
     });
   }

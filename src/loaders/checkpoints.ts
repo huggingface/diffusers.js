@@ -87,8 +87,9 @@ export class ComponentCheckpoints {
         // the download byte budget, even for models with many shards.
         const names = select ? select(reader) : reader.names();
         if (!names.length) throw new Error("Checkpoint contains no selected weights");
-        this.#preparing = this.#preparing.then(() => reader.prepareLocal(names, reads));
-        await this.#preparing;
+        const ready = this.#preparing.then(() => reader.prepareLocal(names, reads));
+        this.#preparing = ready.catch(() => {}); // Only this caller should see the failure.
+        await ready;
       }
       const spans = new CachedSpans();
       this.#spans.push(spans);

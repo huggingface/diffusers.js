@@ -7,32 +7,36 @@ import type { AutoencoderOobleckConfig } from "./autoencoder-oobleck.ts";
 
 /** `AceStepTransformer1DModel`: the denoiser. */
 export class AceStepTransformer1DModel extends ComponentBase<AceStepTransformerConfig, ComponentWeightFiles> {
-  static async from_pretrained(pretrained_model_name_or_path: string, { subfolder = "transformer", revision }: FromPretrainedOptions = {}): Promise<AceStepTransformer1DModel> {
-    const { config, source } = await readComponentFiles<AceStepTransformerConfig>("AceStepPipeline", "AceStepTransformer1DModel", pretrained_model_name_or_path, subfolder, "transformer", revision);
+  static async from_pretrained(pretrained_model_name_or_path: string, options: FromPretrainedOptions = {}): Promise<AceStepTransformer1DModel> {
+    const { config, source } = await readComponentFiles<AceStepTransformerConfig>(
+      "AceStepTransformer1DModel", pretrained_model_name_or_path, "transformer", options, "AceStepPipeline");
     return new AceStepTransformer1DModel(config, source);
   }
 }
 
 /** `AceStepConditionEncoder`: what the denoiser cross-attends to, from the prompt, lyrics and timbre. */
 export class AceStepConditionEncoder extends ComponentBase<AceStepConditionEncoderConfig, ComponentWeightFiles> {
-  static async from_pretrained(pretrained_model_name_or_path: string, { subfolder = "condition_encoder", revision }: FromPretrainedOptions = {}): Promise<AceStepConditionEncoder> {
-    const { config, source } = await readComponentFiles<AceStepConditionEncoderConfig>("AceStepPipeline", "AceStepConditionEncoder", pretrained_model_name_or_path, subfolder, "condition_encoder", revision);
+  static async from_pretrained(pretrained_model_name_or_path: string, options: FromPretrainedOptions = {}): Promise<AceStepConditionEncoder> {
+    const { config, source } = await readComponentFiles<AceStepConditionEncoderConfig>(
+      "AceStepConditionEncoder", pretrained_model_name_or_path, "condition_encoder", options, "AceStepPipeline");
     return new AceStepConditionEncoder(config, source);
   }
 }
 
 /** transformers' `Qwen3Model`: the text encoder. */
 export class Qwen3Model extends ComponentBase<Qwen3TextConfig, ComponentWeightFiles> {
-  static async from_pretrained(pretrained_model_name_or_path: string, { subfolder = "text_encoder", revision }: FromPretrainedOptions = {}): Promise<Qwen3Model> {
-    const { config, source } = await readComponentFiles<Qwen3TextConfig>("AceStepPipeline", "Qwen3Model", pretrained_model_name_or_path, subfolder, "text_encoder", revision);
+  static async from_pretrained(pretrained_model_name_or_path: string, options: FromPretrainedOptions = {}): Promise<Qwen3Model> {
+    const { config, source } = await readComponentFiles<Qwen3TextConfig>(
+      "Qwen3Model", pretrained_model_name_or_path, "text_encoder", options, "AceStepPipeline");
     return new Qwen3Model(qwen3TextConfig(config), source);
   }
 }
 
 /** `AutoencoderOobleck`: the audio autoencoder; this release decodes only. */
 export class AutoencoderOobleck extends ComponentBase<AutoencoderOobleckConfig, ComponentWeightFiles> {
-  static async from_pretrained(pretrained_model_name_or_path: string, { subfolder = "vae", revision }: FromPretrainedOptions = {}): Promise<AutoencoderOobleck> {
-    const { config, source } = await readComponentFiles<AutoencoderOobleckConfig>("AceStepPipeline", "AutoencoderOobleck", pretrained_model_name_or_path, subfolder, "vae", revision);
+  static async from_pretrained(pretrained_model_name_or_path: string, options: FromPretrainedOptions = {}): Promise<AutoencoderOobleck> {
+    const { config, source } = await readComponentFiles<AutoencoderOobleckConfig>(
+      "AutoencoderOobleck", pretrained_model_name_or_path, "vae", options, "AceStepPipeline");
     return new AutoencoderOobleck(config, source);
   }
 }
