@@ -166,8 +166,7 @@ export class DreamLiteMobilePipeline extends StreamedPipeline<[DreamLiteMobilePi
   }
 
   async _call(options: DreamLiteMobilePipelineCallOptions): Promise<DreamLitePipelineOutput<RawImage[] | Float32Array>> {
-    const { prompt, num_inference_steps: steps = 4, sigmas, output_type = "pil", max_sequence_length = 200, signal } = options;
-    signal?.throwIfAborted();
+    const { prompt, num_inference_steps: steps = 4, sigmas, output_type = "pil", max_sequence_length = 200 } = options;
     checkDenoisingOptions(options);
     if ((options as { image?: unknown }).image != null) throw new Error("image is not supported yet: this release generates from text only");
     if (!Number.isInteger(max_sequence_length) || max_sequence_length <= 0) throw new Error("max_sequence_length must be a positive integer");

@@ -279,10 +279,11 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
     const reads = pipelineReads(files, signal, progress => report?.({ phase: "download", component, ...progress }));
     const loaded = await load(reads);
     try {
+      signal?.throwIfAborted();
       report?.({ phase: "loaded", component });
+      signal?.throwIfAborted();
       return loaded;
     } catch (error) {
-      // A throwing callback prevents the caller from taking ownership.
       await dispose?.(loaded);
       throw error;
     }

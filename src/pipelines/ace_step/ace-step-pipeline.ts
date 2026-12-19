@@ -178,29 +178,29 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
   async _call(options: AceStepPipelineCallOptions): Promise<AudioPipelineOutput<RawAudio[] | Float32Array>> {
     const { prompt, lyrics = "", vocal_language = "en", num_inference_steps = 8, guidance_scale = 7, shift = 3, latents: inputLatents,
       output_type = "pt", instruction = TEXT2MUSIC_INSTRUCTION, max_text_length = 256, max_lyric_length = 2048, bpm, keyscale, timesignature,
-      task_type = "text2music", timesteps, signal } = options;
-    signal?.throwIfAborted();
-    checkDenoisingOptions(options, "pt");
+      task_type = "text2music", timesteps } = options;
+    checkDenoisingOptions(options, { format: "pt" });
     for (const name of ["src_audio", "reference_audio", "audio_codes"]) {
       if ((options as unknown as Record<string, unknown>)[name] != null) throw new Error(`${name} is not supported yet: this release generates from text only`);
     }
     if (task_type !== "text2music") throw new Error(`task_type ${JSON.stringify(task_type)} is not supported yet: this release supports "text2music"`);
-    if (!Number.isInteger(num_inference_steps) || num_inference_steps < 1) throw new Error(`num_inference_steps must be >= 1, got ${num_inference_steps}`);
-    if (!(guidance_scale >= 0) || !Number.isFinite(guidance_scale)) throw new Error(`guidance_scale must be >= 0, got ${guidance_scale}`);
-    if (!(shift > 0) || !Number.isFinite(shift)) throw new Error(`shift must be > 0, got ${shift}`);
-    for (const [name, value] of Object.entries({ max_text_length, max_lyric_length })) {
+    if (!Number.isFinite(guidance_scale) || guidance_scale < 0) throw new Error("guidance_scale must be finite and non-negative");
+    if (!Number.isFinite(shift) || shift <= 0) throw new Error("shift must be positive and finite");
+    for (const [name, value] of Object.entries({ num_inference_steps, max_text_length, max_lyric_length })) {
       if (!Number.isInteger(value) || value <= 0) throw new Error(`${name} must be a positive integer`);
     }
     if (bpm !== undefined && !Number.isInteger(bpm)) throw new Error("bpm must be an integer");
-    if (timesteps !== undefined && (timesteps.length === 0 || timesteps.some((t) => !Number.isFinite(t)))) throw new Error("timesteps must be a non-empty list of numbers");
+    if (timesteps !== undefined && (!timesteps.length || timesteps.some(t => !Number.isFinite(t) || t < 0 || t > 1))) {
+      throw new Error("timesteps must be a non-empty list of numbers in [0, 1]");
+    }
     const given = options.audio_duration ?? 0;
     if (!Number.isFinite(given)) throw new Error("audio_duration must be a finite number");
     const duration = given > 0 ? given : 60;
     const t = this.transformer.config, latent = t.audio_acoustic_hidden_dim;
     const frames = Math.ceil(duration * this.latents_per_second), count = frames * latent;
-    if (inputLatents && inputLatents.length !== count) {
-      throw new Error(`latents must hold ${frames} x ${latent} values`);
-    }
+    if (inputLatents && inputLatents.length !== count) throw new Error(`latents must hold ${frames} x ${latent} values`);
+    const schedule = this.scheduler;
+    schedule.setTimesteps({ sigmas: timesteps ?? timestepSchedule(num_inference_steps, shift) });
 
     this.stage(options, "text_encoder");
     const metas = `- bpm: ${bpm !== undefined && bpm > 0 ? bpm : "N/A"}\n- timesignature: ${timesignature?.trim() ? timesignature : "N/A"}\n`
@@ -229,12 +229,8 @@ export class AceStepPipeline extends StreamedPipeline<[AceStepPipelineCallOption
       contextLatents.set(silence.subarray(from, from + latent), frame * 2 * latent);
       contextLatents.fill(1, (frame * 2 + 1) * latent, (frame + 1) * 2 * latent);
     }
-    // As in Diffusers, the call sets its schedule on `pipe.scheduler`, where a step callback reads it.
-    const schedule = this.scheduler;
-    schedule.setTimesteps({ sigmas: timesteps ?? timestepSchedule(num_inference_steps, shift) });
-    const noise = inputLatents ? Float32Array.from(inputLatents) : resolveGenerator(options.generator).randn(count);
-
     this.stage(options, "transformer");
+    const noise = inputLatents ? Float32Array.from(inputLatents) : resolveGenerator(options.generator).randn(count);
     const latents = await this.#transformer.run(async (weights, context) => {
       const model = await createAceStepDenoiser(context, t, weights, frames, contextLatents, encoderStates);
       try {

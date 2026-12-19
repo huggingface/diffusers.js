@@ -234,6 +234,25 @@ export type PipelineProgressCallback = (stage: PipelineStage, step?: number, tot
 type StepEndCallback<Pipe> = (pipe: Pipe, step: number, timestep: number,
   callback_kwargs: { latents?: Float32Array }) => { latents?: Float32Array } | void | Promise<{ latents?: Float32Array } | void>;
 
+interface DenoisingOptions<Pipe> {
+  generator?: Generator;
+  /** Runs after each denoising step. Return `{ latents }` to replace the current latents. */
+  callback_on_step_end?: StepEndCallback<Pipe>;
+  /** Defaults to `[]` to avoid a GPU readback on every step. Pass `["latents"]` for Diffusers' default. */
+  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
+  /** Called as each stage starts and after each denoising step. */
+  progress_callback?: PipelineProgressCallback;
+  /** Stops the call between stages and denoising steps, rejecting with the signal's reason. */
+  signal?: AbortSignal;
+}
+
+/** Modular pipelines return the selected field and pass themselves to step callbacks. */
+type ModularCall<Pipe, Options, Output extends string = "images"> =
+  Omit<Options, "output_type" | "callback_on_step_end"> & {
+    callback_on_step_end?: StepEndCallback<Pipe>;
+    output?: Output;
+  };
+
 /**
  * Not in Diffusers, and rarely needed: a `GPUDevice` for a pipeline to run on, as `from_pretrained`'s
  * `device`. Without one, each pipeline creates a device of its own and `dispose()` releases it.
@@ -272,7 +291,7 @@ interface PipelineLoadOptions {
   signal?: AbortSignal;
 }
 
-/** Standard and modular pipelines share the same offload policy. */
+/** GPU residency and cleanup for standard and modular pipelines. */
 interface PipelineOffload<Component extends string = "text_encoder" | "transformer" | "vae"> {
   /** Release each component after its stage and upload it from local storage on next use.
    *  Set `device_map` to `"cpu"` in `from_pretrained` to avoid the initial GPU peak.
@@ -281,6 +300,9 @@ interface PipelineOffload<Component extends string = "text_encoder" | "transform
   /** Components to keep on the GPU between stages. Set this before enabling offload.
    *  For example, `["transformer"]` keeps the denoiser resident on a transformer pipeline. */
   _exclude_from_cpu_offload: readonly Component[];
+  /** Release resident weights and any device the pipeline created.
+   *  Modular pipelines can reload their components with `load_components()`. */
+  dispose(): Promise<void>;
 }
 
 /** A tensor that stays on a pipeline's GPU device, such as `encode_prompt`'s hidden states. It
@@ -431,7 +453,7 @@ export declare class AutoencoderTiny {
 }
 
 /** The arguments of Diffusers' `QwenImage21Pipeline.__call__` this pipeline takes. */
-export interface QwenImage21PipelineCallOptions {
+export interface QwenImage21PipelineCallOptions extends DenoisingOptions<QwenImage21Pipeline> {
   prompt: string;
   /** Condition image(s) to edit or compose from, referred to as "Picture 1", "Picture 2", ... in the
    *  prompt. */
@@ -446,7 +468,6 @@ export interface QwenImage21PipelineCallOptions {
   num_inference_steps?: number;
   sigmas?: readonly number[];
   num_images_per_prompt?: 1;
-  generator?: Generator;
   /** Packed token-major, `[(height / 16) * (width / 16), 64]` for Qwen-Image 2.1 (the VAE's
    *  downsampling and latent channels), matching Diffusers. */
   latents?: Float32Array;
@@ -454,17 +475,9 @@ export interface QwenImage21PipelineCallOptions {
   output_type?: "pil" | "latent";
   /** `scale` multiplies every active LoRA adapter for this call. */
   attention_kwargs?: { scale?: number };
-  /** Runs after every denoising step; returning `{ latents }` replaces them. */
-  callback_on_step_end?: StepEndCallback<QwenImage21Pipeline>;
-  /** Unlike Diffusers, whose default is `["latents"]`, the default is `[]`: the latents reach
-   *  `callback_on_step_end` only when this names them. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
   /** Side length of the square whose area condition images are resized to, and the output
    *  size when `height`/`width` are omitted (default 1024). */
   output_resolution?: number;
-  progress_callback?: PipelineProgressCallback;
-  /** Not in Diffusers: stops the call between stages and denoising steps, rejecting with the signal's reason. */
-  signal?: AbortSignal;
 }
 
 /** Diffusers' `QwenImagePipelineOutput`. */
@@ -526,8 +539,6 @@ export declare class QwenImage21Pipeline {
   unload_lora_weights(): void;
   disable_lora(): void;
   enable_lora(): void;
-  /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
-  dispose(): Promise<void>;
 }
 
 // ── Flux2 Klein (Bonsai) ──────────────────────────────────────────────────────
@@ -573,7 +584,7 @@ export declare class AutoencoderKLFlux2 {
 }
 
 /** The arguments of Diffusers' `Flux2KleinPipeline.__call__` this pipeline takes. */
-export interface Flux2KleinPipelineCallOptions {
+export interface Flux2KleinPipelineCallOptions extends DenoisingOptions<Flux2KleinPipeline> {
   /** A non-empty string. Required unless `prompt_embeds` is given; cannot pass both. */
   prompt?: string;
   /** Default 1024; rounded down to a multiple of 16 (minimum 16). */
@@ -586,7 +597,6 @@ export interface Flux2KleinPipelineCallOptions {
   /** Ignored, as in Diffusers: the distilled checkpoints are guidance-free. */
   guidance_scale?: number;
   num_images_per_prompt?: 1;
-  generator?: Generator;
   /** `[128, height / 16, width / 16]` channel-major, as Diffusers takes them and the generator draws them;
    *  overrides the generator's noise. */
   latents?: Float32Array;
@@ -598,15 +608,10 @@ export interface Flux2KleinPipelineCallOptions {
    *  packed `[(height / 16) * (width / 16), 128]` latents. Returning `{ latents }` replaces them.
    *  Use the "denoise" events from progress_callback to count completed GPU steps (one-based). */
   callback_on_step_end?: StepEndCallback<Flux2KleinPipeline>;
-  /** Defaults to `[]` to avoid a GPU readback on each step. Diffusers defaults to `["latents"]`. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
   max_sequence_length?: 512;
-  progress_callback?: PipelineProgressCallback;
   /** Not in Diffusers: free the transformer before the VAE decode, lowering the peak; the
    *  pipeline cannot generate again afterwards. Not with `output_type: "latent"`. */
   release_transformer_before_decode?: boolean;
-  /** Not in Diffusers: stops the call between stages and denoising steps, rejecting with the signal's reason. */
-  signal?: AbortSignal;
 }
 
 /** Diffusers' `Flux2PipelineOutput`. */
@@ -661,8 +666,6 @@ export declare class Flux2KleinPipeline {
    *  additional arguments), to pass back as `prompt_embeds`; does not take a `signal`. On a pipeline
    *  that created its own device, the returned tensor is destroyed by `dispose()`. */
   encode_prompt(prompt: string, options?: { progress_callback?: PipelineProgressCallback }): Promise<{ prompt_embeds: DeviceTensor }>;
-  /** Not in Diffusers: release the GPU resources (and the device, when this pipeline created it). */
-  dispose(): Promise<void>;
 }
 
 // ── FLUX.3 Klein (modular) ────────────────────────────────────────────────────
@@ -684,7 +687,7 @@ export declare class Flux3Transformer2DModel {
 }
 
 /** The arguments of the distilled FLUX.3 modular pipeline's text-to-image workflow. */
-export interface Flux3DistilledCallOptions {
+export interface Flux3DistilledCallOptions extends DenoisingOptions<Flux3DistilledModularPipeline> {
   prompt: string;
   /** Default 1024; rounded down to a multiple of 16 (minimum 16). */
   height?: number;
@@ -694,20 +697,11 @@ export interface Flux3DistilledCallOptions {
   /** Explicit sigmas, overriding `num_inference_steps`. */
   sigmas?: readonly number[];
   num_images_per_prompt?: 1;
-  generator?: Generator;
   /** Packed token-major, `[(height / 16) * (width / 16), 128]`, overriding the generator's noise. */
   latents?: Float32Array;
   /** Default 8192: prompts longer than this many tokens are truncated. */
   max_sequence_length?: number;
   output?: "images";
-  /** Runs after each denoising step; returning `{ latents }` replaces them. */
-  callback_on_step_end?: StepEndCallback<Flux3DistilledModularPipeline>;
-  /** Not in Diffusers' modular pipelines (which insert step callbacks separately): the latents reach
-   *  `callback_on_step_end` only when this names them; default `[]`. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
-  progress_callback?: PipelineProgressCallback;
-  /** Not in Diffusers: stops the call between stages and denoising steps, rejecting with the signal's reason. */
-  signal?: AbortSignal;
 }
 
 export interface Flux3DistilledModularPipeline extends PipelineOffload {
@@ -742,8 +736,6 @@ export declare class Flux3DistilledModularPipeline {
   readonly tokenizer: Qwen3VLProcessor | null;
   readonly vae: AutoencoderKLFlux2 | null;
   readonly scheduler: FlowMatchEulerDiscreteScheduler;
-  /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
-  dispose(): Promise<void>;
 }
 
 // ── Kandinsky ImageSR (super-resolution) ──────────────────────────────────────
@@ -829,8 +821,6 @@ export declare class KandinskyImageSRModularPipeline {
   readonly vae_scale_factor: number;
   /** The output tile side in pixels. */
   readonly tile_size: number;
-  /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
-  dispose(): Promise<void>;
 }
 
 // ── Wan (video) ───────────────────────────────────────────────────────────────
@@ -873,7 +863,7 @@ export declare class AutoencoderKLWan {
 }
 
 /** The arguments of Diffusers' `WanPipeline.__call__` this pipeline takes. */
-export interface WanPipelineCallOptions {
+export interface WanPipelineCallOptions extends DenoisingOptions<WanPipeline> {
   /** Whitespace runs are collapsed and the ends trimmed, as Diffusers' `prompt_clean` does; its
    *  HTML-entity and `ftfy` repairs are left to the caller. */
   prompt: string;
@@ -889,7 +879,6 @@ export interface WanPipelineCallOptions {
   /** Default 5; above 1, each step also runs the unconditional pass. */
   guidance_scale?: number;
   num_videos_per_prompt?: 1;
-  generator?: Generator;
   /** `[16, (num_frames - 1) / 4 + 1, height / 8, width / 8]` for Wan 2.1, matching Diffusers. */
   latents?: Float32Array;
   /** `"pil"` (default; Diffusers' default is `"np"`) returns each video's frames as images; `"latent"` returns the denoised latents in the layout of `latents`. */
@@ -898,14 +887,6 @@ export interface WanPipelineCallOptions {
   max_sequence_length?: number;
   /** `scale` multiplies every active LoRA adapter for this call. */
   attention_kwargs?: { scale?: number };
-  /** Runs after every denoising step; returning `{ latents }` replaces them. */
-  callback_on_step_end?: StepEndCallback<WanPipeline>;
-  /** Unlike Diffusers, whose default is `["latents"]`, the default is `[]`: the latents reach
-   *  `callback_on_step_end` only when this names them. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
-  progress_callback?: PipelineProgressCallback;
-  /** Not in Diffusers: stops the call between stages and denoising steps, rejecting with the signal's reason. */
-  signal?: AbortSignal;
 }
 
 /** Diffusers' `WanPipelineOutput`: `frames[0]` is the video's frames in order. */
@@ -963,8 +944,6 @@ export declare class WanPipeline {
   load_lora_weights(path: string, options?: { weight_name?: string; adapter_name?: string; revision?: string }): Promise<void>;
   set_adapters(adapter_names: string | readonly string[], adapter_weights?: number | readonly number[]): void;
   unload_lora_weights(): void;
-  /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
-  dispose(): Promise<void>;
 }
 
 // ── ACE-Step (music) ──────────────────────────────────────────────────────────
@@ -1003,7 +982,7 @@ export declare class AutoencoderOobleck {
 }
 
 /** The arguments of Diffusers' `AceStepPipeline.__call__` this pipeline takes: text-to-music. */
-export interface AceStepPipelineCallOptions {
+export interface AceStepPipelineCallOptions extends DenoisingOptions<AceStepPipeline> {
   /** What the music sounds like: style, genre, instruments. */
   prompt: string;
   /** Default `""`; section tags such as `[Verse]` and `[Chorus]` structure it. */
@@ -1018,7 +997,6 @@ export interface AceStepPipelineCallOptions {
   guidance_scale?: number;
   /** The schedule's shift; default 3. */
   shift?: number;
-  generator?: Generator;
   /** `[latent frames, 64]` noise, 25 latent frames a second, overriding the generator's. */
   latents?: Float32Array;
   /** `"pt"` (default) returns audio; `"latent"` the denoised latents in the layout of `latents`. */
@@ -1036,14 +1014,6 @@ export interface AceStepPipelineCallOptions {
   task_type?: "text2music";
   /** A schedule in [0, 1] to use instead of the one `num_inference_steps` and `shift` make. */
   timesteps?: readonly number[];
-  /** Runs after every denoising step; returning `{ latents }` replaces them. */
-  callback_on_step_end?: StepEndCallback<AceStepPipeline>;
-  /** Unlike Diffusers, whose default is `["latents"]`, the default is `[]`: the latents reach
-   *  `callback_on_step_end` only when this names them. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
-  progress_callback?: PipelineProgressCallback;
-  /** Not in Diffusers: stops the call between stages and denoising steps, rejecting with the signal's reason. */
-  signal?: AbortSignal;
 }
 
 /** Diffusers' `AudioPipelineOutput`: `audios[0]` is the generated audio. */
@@ -1085,8 +1055,6 @@ export declare class AceStepPipeline {
     vae?: AutoencoderOobleck;
     scheduler?: FlowMatchEulerDiscreteScheduler;
   }): Promise<AceStepPipeline>;
-  /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
-  dispose(): Promise<void>;
 }
 
 // ── DreamLite ─────────────────────────────────────────────────────────────────
@@ -1100,7 +1068,7 @@ export declare class DreamLiteUNetModel {
 }
 
 /** The arguments of Diffusers' `DreamLiteMobilePipeline.__call__` this pipeline takes, for text-to-image. */
-export interface DreamLiteMobilePipelineCallOptions {
+export interface DreamLiteMobilePipelineCallOptions extends DenoisingOptions<DreamLiteMobilePipeline> {
   prompt: string;
   /** Default 1024 each; a size that is not a multiple of 8 is rounded down to one. */
   height?: number;
@@ -1113,18 +1081,10 @@ export interface DreamLiteMobilePipelineCallOptions {
   /** The schedule before its shift; default `linspace(1, 1 / num_inference_steps, num_inference_steps)`. */
   sigmas?: readonly number[];
   num_images_per_prompt?: 1;
-  generator?: Generator;
   /** `"latent"` returns the final latents, `[4, height / 8, width / 8]`. */
   output_type?: "pil" | "latent";
   /** Default 200: the prompt tokens kept, the rest truncated. */
   max_sequence_length?: number;
-  /** Not in Diffusers' DreamLite call: runs after every denoising step; returning `{ latents }` replaces them. */
-  callback_on_step_end?: StepEndCallback<DreamLiteMobilePipeline>;
-  /** The latents reach `callback_on_step_end` only when this names them. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
-  progress_callback?: PipelineProgressCallback;
-  /** Not in Diffusers: stops the call between stages and denoising steps, rejecting with the signal's reason. */
-  signal?: AbortSignal;
 }
 
 /** Diffusers' `DreamLitePipelineOutput`. */
@@ -1164,8 +1124,6 @@ export declare class DreamLiteMobilePipeline {
     vae?: AutoencoderTiny;
     scheduler?: FlowMatchEulerDiscreteScheduler;
   }): Promise<DreamLiteMobilePipeline>;
-  /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
-  dispose(): Promise<void>;
 }
 
 // ── Ideogram 4.6 ──────────────────────────────────────────────────────────────
@@ -1189,7 +1147,7 @@ export declare class Qwen3VLModel {
 }
 
 /** The arguments of Diffusers' `Ideogram46Pipeline.__call__` this pipeline takes, for text-to-image. */
-export interface Ideogram46PipelineCallOptions {
+export interface Ideogram46PipelineCallOptions extends DenoisingOptions<Ideogram46Pipeline> {
   prompt: string;
   /** Default 2048 each; pass both or neither. Multiples of 16, each side 256 to 8192, at most 4096x4096
    *  pixels, and an aspect ratio of at most 6:1. */
@@ -1198,7 +1156,6 @@ export interface Ideogram46PipelineCallOptions {
   /** Default 12. */
   num_inference_steps?: number;
   num_images_per_prompt?: 1;
-  generator?: Generator;
   /** `[height / 16 * width / 16, 128]` noise, overriding the generator's. */
   latents?: Float32Array;
   /** Default 1: one pass per step. Only 1 in this release. */
@@ -1213,14 +1170,6 @@ export interface Ideogram46PipelineCallOptions {
   reference_images?: undefined;
   /** `scale` multiplies every active LoRA adapter for this call. */
   attention_kwargs?: { scale?: number };
-  /** Runs after every denoising step; returning `{ latents }` replaces them. */
-  callback_on_step_end?: StepEndCallback<Ideogram46Pipeline>;
-  /** Unlike Diffusers, whose default is `["latents"]`, the default is `[]`: the latents reach
-   *  `callback_on_step_end` only when this names them. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
-  progress_callback?: PipelineProgressCallback;
-  /** Not in Diffusers: stops the call between stages and denoising steps, rejecting with the signal's reason. */
-  signal?: AbortSignal;
 }
 
 /** Diffusers' `Ideogram46PipelineOutput`. */
@@ -1282,8 +1231,6 @@ export declare class Ideogram46Pipeline {
   unload_lora_weights(): void;
   disable_lora(): void;
   enable_lora(): void;
-  /** Not in Diffusers: free the resident weights and release the GPU device this pipeline created. */
-  dispose(): Promise<void>;
 }
 
 // ── modular pipelines of the standard checkpoints ────────────────────────────
@@ -1298,15 +1245,8 @@ export declare class ClassifierFreeGuidance {
 }
 
 /** The inputs of QwenImage21AutoBlocks: text to image, or editing `image`. */
-export interface QwenImage21ModularCallOptions extends Omit<QwenImage21PipelineCallOptions,
-  "true_cfg_scale" | "output_type" | "callback_on_step_end" | "callback_on_step_end_tensor_inputs"> {
-  callback_on_step_end?: StepEndCallback<QwenImage21ModularPipeline>;
-  /** Not in Diffusers' modular pipelines (which insert step callbacks separately): the latents reach
-   *  `callback_on_step_end` only when this names them; default `[]`. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
-  /** What to return; this release returns the images. */
-  output?: "images";
-}
+export interface QwenImage21ModularCallOptions extends ModularCall<QwenImage21ModularPipeline,
+  Omit<QwenImage21PipelineCallOptions, "true_cfg_scale">> {}
 
 export interface QwenImage21ModularPipeline extends PipelineOffload {
   (options: QwenImage21ModularCallOptions): Promise<RawImage[]>;
@@ -1343,8 +1283,6 @@ export declare class QwenImage21ModularPipeline {
   unload_lora_weights: QwenImage21Pipeline["unload_lora_weights"];
   disable_lora: QwenImage21Pipeline["disable_lora"];
   enable_lora: QwenImage21Pipeline["enable_lora"];
-  /** Not in Diffusers: free the resident weights and release the GPU device; `load_components` loads again. */
-  dispose(): Promise<void>;
 }
 
 /** Diffusers' `QwenImage21TurboModularPipeline`: it samples the `sample_sigmas` the checkpoint saves
@@ -1352,16 +1290,10 @@ export declare class QwenImage21ModularPipeline {
 export declare class QwenImage21TurboModularPipeline extends QwenImage21ModularPipeline {}
 
 /** The inputs of Flux2KleinAutoBlocks' text-to-image workflow. */
-export interface Flux2KleinModularCallOptions extends Omit<Flux2KleinPipelineCallOptions,
-  "prompt" | "guidance_scale" | "output_type" | "prompt_embeds" | "release_transformer_before_decode" | "callback_on_step_end" | "callback_on_step_end_tensor_inputs"> {
+export interface Flux2KleinModularCallOptions extends ModularCall<Flux2KleinModularPipeline,
+  Omit<Flux2KleinPipelineCallOptions, "prompt" | "guidance_scale" | "prompt_embeds" | "release_transformer_before_decode">> {
   /** A non-empty string. */
   prompt: string;
-  callback_on_step_end?: StepEndCallback<Flux2KleinModularPipeline>;
-  /** Not in Diffusers' modular pipelines (which insert step callbacks separately): the latents reach
-   *  `callback_on_step_end` only when this names them; default `[]`. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
-  /** What to return; this release returns the images. */
-  output?: "images";
 }
 
 export interface Flux2KleinModularPipeline extends PipelineOffload {
@@ -1387,20 +1319,11 @@ export declare class Flux2KleinModularPipeline {
   readonly tokenizer: Qwen2Tokenizer | null;
   readonly vae: AutoencoderKLFlux2 | null;
   readonly scheduler: FlowMatchEulerDiscreteScheduler | null;
-  /** Not in Diffusers: release the GPU resources; `load_components` loads again. */
-  dispose(): Promise<void>;
 }
 
 /** The inputs of WanBlocks. */
-export interface WanModularCallOptions extends Omit<WanPipelineCallOptions,
-  "guidance_scale" | "output_type" | "callback_on_step_end" | "callback_on_step_end_tensor_inputs"> {
-  callback_on_step_end?: StepEndCallback<WanModularPipeline>;
-  /** Not in Diffusers' modular pipelines (which insert step callbacks separately): the latents reach
-   *  `callback_on_step_end` only when this names them; default `[]`. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
-  /** What to return; this release returns the videos, each as its frames. */
-  output?: "videos";
-}
+export interface WanModularCallOptions extends ModularCall<WanModularPipeline,
+  Omit<WanPipelineCallOptions, "guidance_scale">, "videos"> {}
 
 export interface WanModularPipeline extends PipelineOffload {
   (options: WanModularCallOptions): Promise<RawImage[][]>;
@@ -1430,20 +1353,11 @@ export declare class WanModularPipeline {
   load_lora_weights: WanPipeline["load_lora_weights"];
   set_adapters: WanPipeline["set_adapters"];
   unload_lora_weights: WanPipeline["unload_lora_weights"];
-  /** Not in Diffusers: free the resident weights and release the GPU device; `load_components` loads again. */
-  dispose(): Promise<void>;
 }
 
 /** The inputs of DreamLite's blocks. The checkpoint is guidance-distilled, so there is no guider. */
-export interface DreamLiteMobileModularCallOptions extends Omit<DreamLiteMobilePipelineCallOptions,
-  "guidance_scale" | "image_guidance_scale" | "output_type" | "callback_on_step_end" | "callback_on_step_end_tensor_inputs"> {
-  callback_on_step_end?: StepEndCallback<DreamLiteMobileModularPipeline>;
-  /** Not in Diffusers' modular pipelines (which insert step callbacks separately): the latents reach
-   *  `callback_on_step_end` only when this names them; default `[]`. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
-  /** What to return; this release returns the images. */
-  output?: "images";
-}
+export interface DreamLiteMobileModularCallOptions extends ModularCall<DreamLiteMobileModularPipeline,
+  Omit<DreamLiteMobilePipelineCallOptions, "guidance_scale" | "image_guidance_scale">> {}
 
 export interface DreamLiteMobileModularPipeline extends PipelineOffload<"text_encoder" | "unet" | "vae"> {
   (options: DreamLiteMobileModularCallOptions): Promise<RawImage[]>;
@@ -1468,20 +1382,11 @@ export declare class DreamLiteMobileModularPipeline {
   readonly tokenizer: object | null;
   readonly vae: AutoencoderTiny | null;
   readonly scheduler: FlowMatchEulerDiscreteScheduler | null;
-  /** Not in Diffusers: free the resident weights and release the GPU device; `load_components` loads again. */
-  dispose(): Promise<void>;
 }
 
 /** The inputs of Ideogram46AutoBlocks for text to image. The blocks run one pass per step: there is no guider. */
-export interface Ideogram46ModularCallOptions extends Omit<Ideogram46PipelineCallOptions,
-  "guidance_scale" | "negative_prompt" | "snapback" | "output_type" | "callback_on_step_end" | "callback_on_step_end_tensor_inputs"> {
-  callback_on_step_end?: StepEndCallback<Ideogram46ModularPipeline>;
-  /** Not in Diffusers' modular pipelines (which insert step callbacks separately): the latents reach
-   *  `callback_on_step_end` only when this names them; default `[]`. */
-  callback_on_step_end_tensor_inputs?: readonly ["latents"] | readonly [];
-  /** What to return; this release returns the images. */
-  output?: "images";
-}
+export interface Ideogram46ModularCallOptions extends ModularCall<Ideogram46ModularPipeline,
+  Omit<Ideogram46PipelineCallOptions, "guidance_scale" | "negative_prompt" | "snapback">> {}
 
 export interface Ideogram46ModularPipeline extends PipelineOffload {
   (options: Ideogram46ModularCallOptions): Promise<RawImage[]>;
@@ -1520,8 +1425,6 @@ export declare class Ideogram46ModularPipeline {
   unload_lora_weights: Ideogram46Pipeline["unload_lora_weights"];
   disable_lora: Ideogram46Pipeline["disable_lora"];
   enable_lora: Ideogram46Pipeline["enable_lora"];
-  /** Not in Diffusers: free the resident weights and release the GPU device; `load_components` loads again. */
-  dispose(): Promise<void>;
 }
 
 // ── any pipeline ──────────────────────────────────────────────────────────────

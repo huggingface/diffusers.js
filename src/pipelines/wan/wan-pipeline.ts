@@ -87,12 +87,13 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
   scheduler: UniPCMultistepScheduler;
   readonly #text;
   readonly #transformerPlan;
+  readonly #vaeShapes;
   readonly #residentTransformer = this.component("transformer", (context, reads) => {
     const { source, dtype } = this.transformer;
     return readComponentWeights({ ...source, reads }, "transformer", files => loadWanTransformerWeights(context, files, this.#transformerPlan, dtype));
   });
   readonly #residentVae = this.component("vae", (context, reads) =>
-    readComponentWeights({ ...this.vae.source, reads }, "vae", files => loadVaeKernels(context, files, wanVaeDecoderWeightShapes(this.vae.config))));
+    readComponentWeights({ ...this.vae.source, reads }, "vae", files => loadVaeKernels(context, files, this.#vaeShapes)));
   readonly #lora;
 
   private constructor(components: WanComponents & { tokenizer: Tokenizer },
@@ -103,6 +104,7 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
     this.#transformerPlan = wanTransformerWeightPlan(this.transformer.config);
     this.text_encoder = components.text_encoder;
     this.vae = components.vae;
+    this.#vaeShapes = wanVaeDecoderWeightShapes(this.vae.config);
     this.tokenizer = components.tokenizer;
     this.scheduler = components.scheduler;
 
@@ -160,7 +162,7 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
       }
       await pipe.#text.preload();
       await pipe.#residentTransformer.preload(weightsFromShapes(pipe.transformer, () => pipe.#transformerPlan.shapes));
-      await pipe.#residentVae.preload(weightsFromShapes(pipe.vae, wanVaeDecoderWeightShapes));
+      await pipe.#residentVae.preload(weightsFromShapes(pipe.vae, () => pipe.#vaeShapes));
     });
   }
 
@@ -237,7 +239,6 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
   async _call(options: WanPipelineCallOptions): Promise<WanPipelineOutput<RawImage[][] | Float32Array>> {
     const { prompt, negative_prompt, height = 480, width = 832, num_inference_steps = 50, guidance_scale = 5, latents: inputLatents,
       output_type = "pil", max_sequence_length = 512, attention_kwargs, signal } = options;
-    signal?.throwIfAborted();
     checkDenoisingOptions(options);
     const c = this.transformer.config, vae = this.vae.config;
     const spatial = 2 ** vae.temperal_downsample.length;
@@ -257,19 +258,15 @@ export class WanPipeline extends StreamedPipeline<[WanPipelineCallOptions], Prom
     const latentH = height / spatial, latentW = width / spatial;
     const count = c.in_channels * latentFrames * latentH * latentW;
     if (inputLatents && inputLatents.length !== count) throw new Error(`latents must hold ${c.in_channels} x ${latentFrames} x ${latentH} x ${latentW} values`);
-    const guided = guidance_scale > 1;
-
-    this.stage(options, "text_encoder");
-    const { prompt_embeds, negative_prompt_embeds } = await this.encode_prompt(prompt, negative_prompt,
-      { do_classifier_free_guidance: guided, max_sequence_length });
-
-    // As in Diffusers, the call sets its schedule on `pipe.scheduler`, where a step callback reads it.
     const schedule = this.scheduler;
     schedule.setTimesteps({ numInferenceSteps: num_inference_steps });
     const timesteps = schedule.timesteps!;
-    const noise = inputLatents ? Float32Array.from(inputLatents) : resolveGenerator(options.generator).randn(count);
 
+    this.stage(options, "text_encoder");
+    const { prompt_embeds, negative_prompt_embeds } = await this.encode_prompt(prompt, negative_prompt,
+      { do_classifier_free_guidance: guidance_scale > 1, max_sequence_length });
     this.stage(options, "transformer");
+    const noise = inputLatents ? Float32Array.from(inputLatents) : resolveGenerator(options.generator).randn(count);
     const latents = await this.#residentTransformer.run(async (weights, context) => {
       const tensors: KernelGpuTensor[] = [];
       try {

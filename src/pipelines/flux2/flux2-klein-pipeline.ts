@@ -143,14 +143,18 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
 
   async _call(options: Flux2KleinPipelineCallOptions): Promise<Flux2PipelineOutput<RawImage[] | Float32Array>> {
     const gpu = this.#gpu;
-    checkDenoisingOptions(options);
-    if (options.max_sequence_length !== undefined && options.max_sequence_length !== FLUX2_TEXT_SEQUENCE_LENGTH) {
+    checkDenoisingOptions(options, { promptRequired: false });
+    const { prompt, prompt_embeds, output_type, max_sequence_length = FLUX2_TEXT_SEQUENCE_LENGTH } = options;
+    if (prompt_embeds !== undefined) {
+      if (prompt !== undefined) throw new Error("Cannot forward both `prompt` and `prompt_embeds`");
+      const device = promptStates.get(prompt_embeds);
+      if (!device) throw new Error("prompt_embeds must be a GPU tensor from encode_prompt");
+      if (device !== gpu.rt.device) throw new Error("prompt_embeds belong to a different device");
+      if (prompt_embeds.shape.length !== 2) throw new Error("prompt_embeds must have shape [sequence, joint_attention_dim]");
+    } else if (!prompt) throw new Error("Provide a non-empty `prompt` or `prompt_embeds`");
+    if (max_sequence_length !== FLUX2_TEXT_SEQUENCE_LENGTH) {
       throw new Error(`max_sequence_length must be ${FLUX2_TEXT_SEQUENCE_LENGTH}`);
     }
-    const { prompt, prompt_embeds, output_type } = options;
-    if (prompt !== undefined && prompt_embeds !== undefined) throw new Error("Cannot forward both `prompt` and `prompt_embeds`: pass one or the other");
-    if (prompt === undefined && prompt_embeds === undefined) throw new Error("Provide either `prompt` or `prompt_embeds`");
-    if (prompt === "") throw new Error("prompt must be a non-empty string");
     if (output_type === "latent" && options.release_transformer_before_decode) {
       throw new Error('release_transformer_before_decode applies when decoding: output_type must be "pil"');
     }
@@ -177,25 +181,10 @@ export class Flux2KleinPipeline extends Callable<[Flux2KleinPipelineCallOptions]
     const { rt, scheduler } = gpu;
     setFlux2Timesteps(scheduler, grid.imageSeq, num_inference_steps, sigmas);
     // As in Diffusers, draw noise directly in the patched shape and pack it into tokens.
-    const latents = makeFlux2PackedLatents({
-      generator: resolveGenerator(generator),
-      grid,
-      latentChannels: vaeConfig.latent_channels,
-      latents: inputLatents,
-    });
-    signal?.throwIfAborted();
-
+    const latents = makeFlux2PackedLatents({ generator: resolveGenerator(generator), grid, latentChannels: vaeConfig.latent_channels, latents: inputLatents });
     const log = phaseLog(rt.context, progress);
-    let encoderHiddenStatesT = prompt_embeds;
-    if (encoderHiddenStatesT) {
-      const device = promptStates.get(encoderHiddenStatesT);
-      if (!device) throw new Error("prompt_embeds must be a GPU tensor from encode_prompt");
-      if (device !== rt.device) throw new Error("prompt_embeds belong to a different device");
-      if (encoderHiddenStatesT.shape.length !== 2) throw new Error("prompt_embeds must have shape [sequence, joint_attention_dim]");
-      log?.("text_encoder", "text encode cache");
-    } else {
-      encoderHiddenStatesT = await this.#encodePrompt(gpu, prompt!, log, scope, signal);
-    }
+    if (prompt_embeds) log?.("text_encoder", "text encode cache");
+    const encoderHiddenStatesT = prompt_embeds ?? await this.#encodePrompt(gpu, prompt!, log, scope, signal);
 
     signal?.throwIfAborted();
     if (this.#disposal) throw new Error("Flux2KleinPipeline has been disposed");

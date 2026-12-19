@@ -42,6 +42,8 @@ export function flux3TransformerWeightShapes(c: Flux3TransformerConfig): Record<
   const shapes: Record<string, readonly number[]> = {
     "time_in.in_layer.weight": [inner, c.timestep_channels],
     "time_in.out_layer.weight": [inner, inner],
+    "ref_time_in.in_layer.weight": [inner, c.timestep_channels],
+    "ref_time_in.out_layer.weight": [inner, inner],
     "early_stream_modulations.image.lin.weight": [3 * inner, inner],
     "early_stream_modulations.txt.lin.weight": [3 * inner, inner],
     "single_stream_modulations.image.lin.weight": [3 * inner, inner],
@@ -51,10 +53,6 @@ export function flux3TransformerWeightShapes(c: Flux3TransformerConfig): Record<
     "final_layer.image.adaLN_modulation.1.weight": [2 * inner, inner],
     "final_layer.image.linear.weight": [c.in_channels, inner],
   };
-  if (c.flow_map) {
-    shapes["ref_time_in.in_layer.weight"] = [inner, c.timestep_channels];
-    shapes["ref_time_in.out_layer.weight"] = [inner, inner];
-  }
   const block = (prefix: string) => {
     for (const name of ["q_proj", "k_proj", "v_proj", "attn_out"]) shapes[`${prefix}.${name}.weight`] = [inner, inner];
     shapes[`${prefix}.mlp_in.weight`] = [2 * mlp, inner];
@@ -84,7 +82,6 @@ type Tensor = KernelGpuTensor | KernelSymbolicTensor | { data: Float32Array; sha
 /** Compile one generation's denoiser for its prompt and image geometry. */
 export async function createFlux3Transformer(context: KernelContext, c: Flux3TransformerConfig, weights: GgufWeights,
   promptEmbeds: KernelGpuTensor, latentH: number, latentW: number, sample: KernelGpuTensor) {
-  if (!c.flow_map) throw new Error("This FLUX.3 denoiser runs the step-distilled (flow_map) checkpoint");
   const [textSeq, width] = promptEmbeds.shape;
   if (promptEmbeds.dtype !== "float32" || promptEmbeds.shape.length !== 2 || width !== c.joint_attention_dim) {
     throw new Error("FLUX.3 prompt embedding shape or dtype mismatch");

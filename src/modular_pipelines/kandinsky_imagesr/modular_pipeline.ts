@@ -178,6 +178,7 @@ export class KandinskyImageSRModularPipeline extends StreamedPipeline<[Kandinsky
   get tile_size(): number { return this.#transformer!.config.baked_latent_size * this.vae_scale_factor; }
 
   async _call(options: KandinskyImageSRCallOptions): Promise<RawImage[]> {
+    options.signal?.throwIfAborted();
     checkModularOutput(options);
     const transformer = this.#transformer, vae = this.#vae, scheduler = this.#scheduler;
     if (!transformer || !vae || !scheduler) throw new Error("Call load_components() before upscaling");
@@ -202,6 +203,7 @@ export class KandinskyImageSRModularPipeline extends StreamedPipeline<[Kandinsky
     const step = { row: kandinskyImageSRTimestepRow(transformer.config, timestep), timestep, scale: vae.config.scaling_factor };
 
     await this.attachContext();
+    signal?.throwIfAborted();
     const own = this.context, inputs = Array.isArray(options.image) ? options.image as readonly ImageLike[] : [options.image as ImageLike];
     const latentShape = [vae.config.latent_channels, latent, latent];
     const images: ImageTiles[] = [];

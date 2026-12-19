@@ -1,8 +1,8 @@
 /** Denoiser LoRAs stay unfused. PEFT scales come from adapter metadata and Kohya scales from each layer's alpha. */
 import { assertSourceDtype, convertBytes, type SourceDtype } from "../utils/dtypes/float.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
-import { getPipelineIo } from "../pipelines/pipeline-runtime.ts";
 import type { ReadCounter } from "../utils/io/counted-reads.ts";
+import { openPipelineSafe } from "./component-weights.ts";
 
 /** One adapted linear: `y += scale * up(down(x))`. */
 interface LoraLayer {
@@ -140,7 +140,7 @@ export function loraFromStateDict(
 /** A LoRA safetensors file's tensors, widened to f32, and its metadata. */
 export async function readLoraStateDict(location: { root: string; file: string }, reads?: ReadCounter):
 Promise<{ tensors: Map<string, LoraTensor>; metadata: Readonly<Record<string, string>> | null }> {
-  const source = await getPipelineIo().openSafeTensorsResource(location.root, location.file, { reads });
+  const source = await openPipelineSafe(location.root, location.file, reads);
   try {
     const names = source.names();
     for (const name of names) assertSourceDtype(source.info(name).dtype);
@@ -153,7 +153,7 @@ Promise<{ tensors: Map<string, LoraTensor>; metadata: Readonly<Record<string, st
         const data = convertBytes(dtype as SourceDtype, "float32", bytes.subarray(offset, offset + length)) as Float32Array;
         read.set(name, { shape, data });
       }
-    });
+    }, { signal: reads?.signal });
     return { tensors: new Map(names.map((name) => [name, read.get(name)!])), metadata: source.metadata };
   } finally {
     await source.close();

@@ -42,6 +42,8 @@ export interface OpenLazyGGUFOptions {
   fetch?: (input: string, init?: RequestInit) => Promise<Response>;
   /** Abort the header read. */
   signal?: AbortSignal;
+  /** Reject full-file HTTP responses when the server cannot serve byte ranges. */
+  requireRangeRequests?: boolean;
   /** Read from an existing byte source without opening `url` or caching the result. */
   source?: ByteSource;
   /** Exact GGUF header from an explicitly supplied source that already has it in memory. */
@@ -61,13 +63,14 @@ export interface OpenLazyGGUFOptions {
 
 /** Open the header and its byte source together so subsequent reads share the same cache. */
 export async function openGGUFSource(url: string | URL, options: OpenLazyGGUFOptions): Promise<{ header: GGUFHeader; source: ByteSource }> {
-  const { source, fetch, signal, reads } = options;
+  const { source, signal, reads, requireRangeRequests } = options;
   const { cache, cacheKey, meta } = await openWeightCache(url, options, GGUF_LAZY_DB_NAME, validateGGUFHeaderMeta);
-  const base = await openByteSource(url, { source, fetch, signal }, meta ? {
-    knownSize: meta.size,
-    knownAcceptsRanges: meta.acceptsRanges ?? true,
-    knownResourceIdentity: meta.resourceIdentity,
-  } : {});
+  const base = await openByteSource(url, options, {
+    requireRangeRequests,
+    knownSize: meta?.size,
+    knownAcceptsRanges: meta?.acceptsRanges,
+    knownResourceIdentity: meta?.resourceIdentity,
+  });
   try {
     const supplied = source && options.sourceHeader;
     if (supplied) signal?.throwIfAborted();

@@ -52,10 +52,12 @@ export function kandinskyImageSRTransformerWeightPlan(c: KandinskyImageSRTransfo
   if (c.in_visual_dim !== c.out_visual_dim) throw new Error("The one-step correction needs out_visual_dim equal to in_visual_dim");
   const dense: Record<string, readonly number[]> = { "time_embed_table": [rows, c.time_dim] };
   const projections: Record<string, readonly [number, number]> = {};
-  const gelu = new Set<string>();
-  function linear(name: string, out: number, input: number) {
+  type Epilogue = "bias" | "GELU" | "none";
+  const epilogue: Record<string, Epilogue | undefined> = {};
+  function linear(name: string, out: number, input: number, op: Epilogue = "bias") {
     projections[`${name}.weight`] = [out, input];
-    dense[`${name}.bias`] = [out];
+    epilogue[`${name}.weight`] = op;
+    if (op === "bias") dense[`${name}.bias`] = [out];
   }
   linear("visual_embeddings.in_layer", D, patch * c.in_visual_dim);
   linear("out_layer.modulation.out_layer", 2 * D, c.time_dim);
@@ -65,16 +67,14 @@ export function kandinskyImageSRTransformerWeightPlan(c: KandinskyImageSRTransfo
     for (const name of ["to_query", "to_key", "to_value", "out_layer"]) linear(`${p}.self_attention.${name}`, D, D);
     dense[`${p}.self_attention.query_norm.weight`] = [headDim];
     dense[`${p}.self_attention.key_norm.weight`] = [headDim];
-    const input = `${p}.feed_forward.in_layer.weight`;
-    gelu.add(input);
-    projections[input] = [c.ff_dim, D];
-    projections[`${p}.feed_forward.out_layer.weight`] = [D, c.ff_dim];
+    linear(`${p}.feed_forward.in_layer`, c.ff_dim, D, "GELU");
+    linear(`${p}.feed_forward.out_layer`, D, c.ff_dim, "none");
     dense[`${p}.visual_modulation_table`] = [rows, 6 * D];
     dense[`${p}.xattn_bias_table`] = [rows, D];
   }
   const { shapes, convert: targetDtype } = bf16ProjectionPlan(projections, dense);
   function convert(name: string, dtype: SourceDtype) {
-    if (gelu.has(name) && dtype !== "BF16") throw new Error(`${name}: GELU requires BF16 weights`);
+    if (epilogue[name] === "GELU" && dtype !== "BF16") throw new Error(`${name}: GELU requires BF16 weights`);
     return targetDtype(name, dtype);
   }
   function mapGguf(source: GGUFTensorIndex) {
@@ -86,13 +86,19 @@ export function kandinskyImageSRTransformerWeightPlan(c: KandinskyImageSRTransfo
       }
     }
     const mapped = identityGgufMap(source, shapes, "Kandinsky ImageSR");
-    for (const name of gelu) {
-      const { type } = source.info(name);
-      if (type !== GGML_TYPE.BF16 && !packLayout(type)) throw new Error(`${name}: GELU requires a packed projection`);
+    // GgufLinear fuses bias or GELU only for BF16 and Q8_0. Dense Gemm can add bias.
+    for (const name of mapped.keys()) {
+      const { type, typeName } = source.info(name);
+      const layout = packLayout(type), op = epilogue[name];
+      if (op === undefined && (layout || type === GGML_TYPE.BF16)) throw new Error(`${name} must load as float32`);
+      if (op === "GELU" && type !== GGML_TYPE.BF16 && layout?.format !== "q8_0") throw new Error(`${name}: GELU requires BF16 or Q8_0`);
+      if (layout && (layout.lut !== undefined || (op === "bias" && layout.format !== "q8_0"))) {
+        throw new Error(`${name}: unsupported ${typeName} projection`);
+      }
     }
     return mapped;
   }
-  return { shapes, mapGguf, convert, headDim, ph, pw };
+  return { shapes, mapGguf, convert, epilogue, headDim, ph, pw };
 }
 
 /** The table row the model reads for a flow time in (0, 1): the nearest baked timestep, as Diffusers' forward picks it. */
@@ -149,7 +155,7 @@ export interface KandinskyImageSRStep {
 export async function createKandinskyImageSRTransformer(context: KernelContext, c: KandinskyImageSRTransformerConfig,
   weights: GgufWeights) {
   const k = await loadKernels(ops);
-  const { shapes, headDim, ph, pw } = kandinskyImageSRTransformerWeightPlan(c);
+  const { shapes, epilogue, headDim, ph, pw } = kandinskyImageSRTransformerWeightPlan(c);
   const latentH = c.baked_latent_size, latentW = c.baked_latent_size;
   const D = c.model_dim, heads = D / headDim, blocks = c.num_visual_blocks;
   const channels = c.in_visual_dim, gridH = latentH / ph, gridW = latentW / pw, tokens = gridH * gridW, patchValues = ph * pw * channels;
@@ -175,17 +181,17 @@ export async function createKandinskyImageSRTransformer(context: KernelContext, 
 
   const graph = await compileGraph({ context, precomputeConstants: false, inputs }, (g, inputs) => {
     /** `x W^T + b`, with an optional exact GELU: Q8_0 and BF16 matrices in one pass, f32 ones by Gemm. */
-    const linear = (name: string, x: Tensor, { bias = true, gelu = false } = {}): KernelSymbolicTensor => {
-      const [out, inFeatures] = shapes[`${name}.weight`] as [number, number], rows = x.shape[0]!;
+    const linear = (name: string, x: Tensor): KernelSymbolicTensor => {
+      const key = `${name}.weight`, op = epilogue[key], bias = op === "bias" && dense(`${name}.bias`);
+      const [out, inFeatures] = shapes[key] as [number, number], rows = x.shape[0]!;
       if (x.shape[1] !== inFeatures) throw new Error(`${name} expected ${inFeatures} features, got ${x.shape[1]}`);
-      const q = weights.quant[`${name}.weight`], w = q ? undefined : dense(`${name}.weight`);
+      const q = weights.quant[key], w = q ? undefined : dense(key);
       if (w && w.dtype !== "uint32") {
-        if (gelu) throw new Error(`${name}: a dense GELU projection is not supported`);
-        return g.op(k.gemm, { a: x, b: w.view({ shape: [out, inFeatures] }), ...(bias && { c: dense(`${name}.bias`) }) }, { attrs: { transB: 1 } }).y;
+        return g.op(k.gemm, { a: x, b: w.view({ shape: [out, inFeatures] }), ...(bias && { c: bias }) }, { attrs: { transB: 1 } }).y;
       }
       const args = q ? { format: q.format, blockOffset: q.blockOffset, exact: 1 } : { format: "bf16" as const };
-      return g.op(k.matmul, { aT: x, bitsT: q?.bits ?? w!, ...(q && { scalesT: q.scales }), ...(bias && { bT: dense(`${name}.bias`) }) }, {
-        args: { M: rows, inFeatures, outFeatures: out, ...args, ...(gelu && { activation: "erf" as const }) },
+      return g.op(k.matmul, { aT: x, bitsT: q?.bits ?? w!, ...(q && { scalesT: q.scales }), ...(bias && { bT: bias }) }, {
+        args: { M: rows, inFeatures, outFeatures: out, ...args, ...(op === "GELU" && { activation: "erf" as const }) },
         outputs: { yT: { dtype: "float32", shape: [rows, out] } },
       }).yT;
     };
@@ -223,7 +229,7 @@ export async function createKandinskyImageSRTransformer(context: KernelContext, 
       hidden = gatedAdd(hidden, linear(`${a}.out_layer`, attn), table, 2 * D);
       hidden = g.op(k.add, { a: hidden, b: inputs[`bias${i}`]! }).c;
       const ff = `${p}.feed_forward`;
-      const mlp = linear(`${ff}.out_layer`, linear(`${ff}.in_layer`, modulate(hidden, table, 3 * D), { bias: false, gelu: true }), { bias: false });
+      const mlp = linear(`${ff}.out_layer`, linear(`${ff}.in_layer`, modulate(hidden, table, 3 * D)));
       hidden = gatedAdd(hidden, mlp, table, 5 * D);
     }
     const head = linear("out_layer.modulation.out_layer", g.op(k.swish, { x: inputs.time! }, { attrs: { alpha: 1 } }).y);

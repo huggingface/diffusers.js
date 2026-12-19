@@ -28,6 +28,7 @@ export interface WanVaeConfig {
 
 /** Channels of the mid block, then of each up block's output. */
 function wanVaeDecoderChannels(c: WanVaeConfig): number[] {
+  if (c.out_channels !== undefined && c.out_channels !== 3) throw new Error("AutoencoderKLWan requires RGB output (out_channels = 3)");
   if (c.is_residual || c.patch_size || c.attn_scales.length || c.temperal_downsample.length !== c.dim_mult.length - 1) {
     throw new Error("AutoencoderKLWan: only Wan 2.1's VAE configuration is supported (not residual, unpatched, no attention scales)");
   }
@@ -52,7 +53,7 @@ export function wanVaeDecoderWeightShapes(c: WanVaeConfig): Record<string, reado
     if (temporal[block]) conv(`${prefix}.upsamplers.0.time_conv`, to, 2 * to, [3, 1, 1]);
   }
   norm("decoder.norm_out", dims.at(-1)!);
-  conv("decoder.conv_out", dims.at(-1)!, c.out_channels ?? 3);
+  conv("decoder.conv_out", dims.at(-1)!, 3);
   return shapes;
 }
 
@@ -85,7 +86,7 @@ export class WanVaeDecoder {
   }
 
   /** The video frames of the next latent frame (`[z_dim, height, width]`, denormalized), in order:
-   *  `[out_channels, frames, height * 8, width * 8]` with one frame for the first latent frame. */
+   *  `[3, frames, height * 8, width * 8]` with one frame for the first latent frame. */
   async decodeNext(latent: Float32Array): Promise<Float32Array> {
     const first = this.#first, c = this.#config;
     if (this.#graph?.first !== first) {
@@ -158,6 +159,6 @@ export class WanVaeDecoder {
         outputs: { y: { shape: [1, to, T * H * 2, W * 2] } } }).y;
       hidden = convolve(`${p}.upsamplers.0.resample.1`, like(up, [1, to, T, H * 2, W * 2]), to / 2, [1, 3, 3], [0, 1, 1]);
     }
-    return causal("decoder.conv_out", norm("decoder.norm_out", hidden, true), c.out_channels ?? 3, [3, 3, 3], [0, 1, 1]);
+    return causal("decoder.conv_out", norm("decoder.norm_out", hidden, true), 3, [3, 3, 3], [0, 1, 1]);
   }
 }

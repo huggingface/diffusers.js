@@ -386,7 +386,6 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
 
   #prepareInputs(options: QwenImage21PipelineCallOptions) {
     const { image = [], true_cfg_scale = 1, output_resolution = 1024, num_inference_steps = 40, sigmas, latents: inputLatents } = options;
-    options.signal?.throwIfAborted();
     checkDenoisingOptions(options);
     const c = this.transformer.config, vae = this.vae.config;
     const divisor = vae.scale_factor_spatial * 2;

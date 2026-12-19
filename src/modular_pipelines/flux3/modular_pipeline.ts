@@ -155,6 +155,7 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
 
   #applyComponents(components: Components): void {
     const { transformer, text_encoder, tokenizer, vae, scheduler } = components;
+    if (transformer && transformer.config.flow_map !== true) throw new Error("FLUX.3 requires a step-distilled (flow_map) checkpoint");
     if (text_encoder?.source.gguf_file !== undefined) throw new Error("FLUX.3 streams its text encoder from a snapshot; a gguf_file text encoder is not supported");
     this.#scheduler = scheduler ?? this.#scheduler;
     if (transformer && transformer !== this.#transformer) {
