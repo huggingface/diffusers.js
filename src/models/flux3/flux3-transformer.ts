@@ -107,7 +107,7 @@ export async function createFlux3Transformer(context: KernelContext, c: Flux3Tra
   const graph = await compileGraph({ context, precomputeConstants: false, inputs: {
     sigmas: { dtype: "float32", shape: [2] }, time: timeShape, target: timeShape,
   } }, (g, inputs) => {
-    const { project } = ggufProjections(g, projections, weights.dense, weights.quant, { model: "FLUX.3", cacheWeights: true });
+    const { weight, project } = ggufProjections(g, projections, weights.dense, weights.quant, { model: "FLUX.3", cacheWeights: true });
     const linear = (name: string, x: Tensor) => project(name, x, shapes[name]!, { bf16: x.shape[0]! >= 64 });
     const silu = (x: Tensor) => g.op(ops.swish, { x }, { attrs: { alpha: 1 } }).y;
     const add = (a: Tensor, b: Tensor) => g.op(ops.add, { a, b }).c;
@@ -119,12 +119,12 @@ export async function createFlux3Transformer(context: KernelContext, c: Flux3Tra
     }).xT;
     const block = (p: string, x: Tensor, [cosT, sinT]: ReturnType<typeof table>) => {
       const rows = x.shape[0]!;
-      const rmsRope = (srcT: Tensor, wT: KernelGpuTensor) => g.op(ops.rope, { srcT, wT, cosT, sinT }, {
+      const rmsRope = (srcT: Tensor, scale: string) => g.op(ops.rope, { srcT, wT: weight(scale, shapes[scale]!), cosT, sinT }, {
         args: { seq: rows, heads, headDim, srcStride: inner, srcStart: 0, dstRowOffset: 0, eps },
         outputs: { yT: { dtype: "float32", shape: [rows, inner] } },
       }).yT;
-      const qT = rmsRope(linear(`${p}.q_proj.weight`, x), weights.dense[`${p}.norm.query_norm.scale`]!);
-      const kT = rmsRope(linear(`${p}.k_proj.weight`, x), weights.dense[`${p}.norm.key_norm.scale`]!);
+      const qT = rmsRope(linear(`${p}.q_proj.weight`, x), `${p}.norm.query_norm.scale`);
+      const kT = rmsRope(linear(`${p}.k_proj.weight`, x), `${p}.norm.key_norm.scale`);
       const vT = linear(`${p}.v_proj.weight`, x);
       const attn = g.op(ops.attention, { qT, kT, vT }, {
         args: { seq: rows, qHeads: heads, kvHeads: heads, headDim, scale: attentionScale(headDim), causal: false },

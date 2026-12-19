@@ -6,9 +6,8 @@
  * second on, each temporal upsampler doubles the frames, so a latent frame gives
  * `scale_factor_temporal` of them. Activations are `[1, channels, frames, height, width]`. */
 import { compileGraph, type KernelGpuTensor, type KernelGraph, type KernelGraphBuilder, type KernelSymbolicTensor as Tensor } from "@huggingface/kernels";
-import { vaeWeightInventory } from "../qwenimage21/qwen-image21-vae-config.ts";
 import { loadKernels, type KernelGroup, type LoadedKernels } from "../../kernels/pinned-kernel.ts";
-import { readVaeOutput, vaeLayers, type VaeKernels } from "../autoencoders/vae-layers.ts";
+import { readVaeOutput, vaeLayers, vaeWeightInventory, type VaeKernels } from "../autoencoders/vae-layers.ts";
 
 /** `vae/config.json`; the entries after `latents_std` are absent from configs saved before Diffusers had them. */
 export interface WanVaeConfig {
@@ -108,7 +107,7 @@ export class WanVaeDecoder {
   /** The decoder over one latent frame; the temporal upsamplers start at the second. */
   #emit(g: KernelGraphBuilder, latents: Tensor, first: boolean, { concat, slice }: LoadedKernels<typeof temporalOps>): Tensor {
     const c = this.#config, { context, ops } = this.#kernels;
-    const { weight, add, norm: norm4, attention } = vaeLayers(g, this.#kernels, wanVaeDecoderWeightShapes(c));
+    const { weight, add, norm: norm4, attention, upsample } = vaeLayers(g, this.#kernels, wanVaeDecoderWeightShapes(c));
     const like = (x: Tensor, shape: readonly number[]): Tensor => x.view({ shape });
     /** `[1, C, T, H, W]` with frames and rows as one axis: what an op that treats every position alike takes. */
     const flat = (x: Tensor): Tensor => like(x, [1, x.shape[1]!, x.shape[2]! * x.shape[3]!, x.shape[4]!]);
@@ -155,8 +154,7 @@ export class WanVaeDecoder {
         hidden = like(g.op(ops.transpose, { data: like(pair, [2, to, T, H * W]) }, { attrs: { perm: [1, 2, 0, 3] } }).transposed, [1, to, T *= 2, H, W]);
       }
       // Nearest upsampling of every frame: frames and rows scale as one axis.
-      const up = g.op(ops.resize, { x: flat(hidden) }, { attrs: { mode: "nearest", coordinate_transformation_mode: "asymmetric", nearest_mode: "floor" },
-        outputs: { y: { shape: [1, to, T * H * 2, W * 2] } } }).y;
+      const up = upsample(flat(hidden));
       hidden = convolve(`${p}.upsamplers.0.resample.1`, like(up, [1, to, T, H * 2, W * 2]), to / 2, [1, 3, 3], [0, 1, 1]);
     }
     return causal("decoder.conv_out", norm("decoder.norm_out", hidden, true), 3, [3, 3, 3], [0, 1, 1]);

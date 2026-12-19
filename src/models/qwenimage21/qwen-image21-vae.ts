@@ -177,18 +177,13 @@ export class QwenImage21VaeDecoder {
   /** `whole` decodes the image; `head` writes the feature map the windows read;
    *  `window` decodes one window of it. */
   #emit(g: KernelGraphBuilder, decoder: DecoderOps, input: KernelSymbolicTensor, part: "whole" | "head" | "window", features?: KernelGpuTensor) {
-    const c = this.#config, plan = this.bandPlan, { ops } = this.#kernels;
-    const { conv, norm, resnet, attention } = vaeLayers(g, this.#kernels, qwenImage21VaeDecoderWeightShapes(c));
+    const c = this.#config, plan = this.bandPlan;
+    const { conv, norm, resnet, attention, upsample } = vaeLayers(g, this.#kernels, qwenImage21VaeDecoderWeightShapes(c));
     const dims = qwenImage21VaeDecoderChannels(c);
     const upsTemporal = c.temperal_downsample.toReversed();
     const blocks = c.dim_mult.length;
     const firstBlock = part === "window" ? plan!.split : 0;
     const endBlock = part === "head" ? plan!.split : blocks;
-    const upsample = (x: KernelSymbolicTensor) => {
-      const [n, channels, height, width] = x.shape;
-      return g.op(ops.resize, { x }, { attrs: { mode: "nearest", coordinate_transformation_mode: "asymmetric", nearest_mode: "floor" },
-        outputs: { y: { shape: [n, channels, height * 2, width * 2] } } }).y;
-    };
     let hidden = input;
     if (part !== "window") {
       hidden = conv("post_quant_conv", input, 1);
@@ -203,9 +198,8 @@ export class QwenImage21VaeDecoder {
         hidden = resnet(`decoder.up_blocks.${block}.resnets.${i}`, hidden, to);
       }
       if (block < blocks - 1) {
-        const up = upsample(hidden);
         const last = part === "head" && block === endBlock - 1;
-        hidden = conv(`decoder.up_blocks.${block}.upsampler.resample.1`, up, 3, { y: last ? features : undefined });
+        hidden = conv(`decoder.up_blocks.${block}.upsampler.resample.1`, upsample(hidden), 3, { y: last ? features : undefined });
         // Add DupUp3D's selected image frame directly into the convolution result.
         hidden = g.op(decoder.dupUp, { xT: original, residualT: hidden }, { args: { temporalFactor: upsTemporal[block] ? 2 : 1 } }).residualT;
       }

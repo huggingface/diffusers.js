@@ -7,7 +7,7 @@ import { uint32Words } from "../../utils/io/bytes.ts";
 import { pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import { bf16ToF16Lookup, packedBf16 } from "../../loaders/bf16.ts";
 import { fp32AffineSpec, packedWordSpec } from "./bf16-gpu-upload.ts";
-import { interleaveScalesBiases, valuesPerWord, writeInterleavedScalesBiases } from "./mlx-quant.ts";
+import { interleaveScalesBiases, valuesPerWord } from "./mlx-quant.ts";
 import { loadComponent, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
 import { buildRopeTables, fluxPositionIds, timestepEmbedding } from "../embeddings.ts";
 import type { ComputeOptions } from "../../utils/device.ts";
@@ -259,7 +259,7 @@ export class Flux2Transformer2DModelGpu {
               binary.biasesBytes.set(biasesBytes, offset);
             } else {
               host ??= new Float32Array(outFeatures * groups * 2);
-              writeInterleavedScalesBiases({ scalesBytes, biasesBytes, outFeatures: rows, inFeatures, groupSize,
+              interleaveScalesBiases({ scalesBytes, biasesBytes, outFeatures: rows, inFeatures, groupSize,
                 out: host, dstElementOffset: offset });
             }
             if (--remaining) return;

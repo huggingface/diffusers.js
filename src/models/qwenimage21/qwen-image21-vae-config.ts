@@ -1,3 +1,5 @@
+import { vaeWeightInventory } from "../autoencoders/vae-layers.ts";
+
 /** The single-frame Qwen-Image 2.1 VAE's exact safetensors inventory. */
 export interface QwenImage21VaeConfig {
   /** Encoder width and input channels; only the encoder reads them. */
@@ -20,36 +22,6 @@ export function qwenImage21VaeDecoderChannels(c: QwenImage21VaeConfig): number[]
     throw new Error("Unsupported Qwen-Image VAE decoder configuration");
   }
   return [c.decoder_base_dim * c.dim_mult.at(-1)!, ...c.dim_mult.toReversed().map((m) => m * c.decoder_base_dim)];
-}
-
-/** Record weight shapes for one VAE encoder or decoder in traversal order. */
-export function vaeWeightInventory(convolutionRank: 2 | 3) {
-  const shapes: Record<string, readonly number[]> = {};
-  const defaultKernel = convolutionRank === 2 ? [3, 3] : [3, 3, 3];
-  const pointwiseKernel = convolutionRank === 2 ? [1, 1] : [1, 1, 1];
-  const conv = (name: string, from: number, to: number, kernel: readonly number[] = defaultKernel): void => {
-    shapes[`${name}.weight`] = [to, from, ...kernel];
-    shapes[`${name}.bias`] = [to];
-  };
-  const pointwise = (name: string, from: number, to: number) => conv(name, from, to, pointwiseKernel);
-  const norm = (name: string, channels: number): void => { shapes[`${name}.gamma`] = [channels, 1, 1, 1]; };
-  const resnet = (name: string, from: number, to: number): void => {
-    norm(`${name}.norm1`, from);
-    conv(`${name}.conv1`, from, to);
-    norm(`${name}.norm2`, to);
-    conv(`${name}.conv2`, to, to);
-    if (from !== to) pointwise(`${name}.conv_shortcut`, from, to);
-  };
-  const midBlock = (name: string, channels: number): void => {
-    resnet(`${name}.resnets.0`, channels, channels);
-    // Mid-block attention is spatial even when the surrounding convolutions span time.
-    const attention = `${name}.attentions.0`;
-    shapes[`${attention}.norm.gamma`] = [channels, 1, 1];
-    conv(`${attention}.to_qkv`, channels, 3 * channels, [1, 1]);
-    conv(`${attention}.proj`, channels, channels, [1, 1]);
-    resnet(`${name}.resnets.1`, channels, channels);
-  };
-  return { shapes, conv, pointwise, norm, resnet, midBlock };
 }
 
 export function qwenImage21VaeDecoderWeightShapes(c: QwenImage21VaeConfig): Record<string, readonly number[]> {

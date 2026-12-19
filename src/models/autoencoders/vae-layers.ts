@@ -6,6 +6,36 @@ import { loadWithKernels, withComponentContext } from "../../loaders/weight-plan
 import { requireWeight } from "../../loaders/component-weights.ts";
 import { loadKernels, pinnedKernel, type KernelGroup, type PinnedKernel } from "../../kernels/pinned-kernel.ts";
 
+/** Record weight shapes for one VAE encoder or decoder in traversal order. */
+export function vaeWeightInventory(convolutionRank: 2 | 3) {
+  const shapes: Record<string, readonly number[]> = {};
+  const defaultKernel = new Array<number>(convolutionRank).fill(3);
+  const pointwiseKernel = new Array<number>(convolutionRank).fill(1);
+  const conv = (name: string, from: number, to: number, kernel: readonly number[] = defaultKernel): void => {
+    shapes[`${name}.weight`] = [to, from, ...kernel];
+    shapes[`${name}.bias`] = [to];
+  };
+  const pointwise = (name: string, from: number, to: number) => conv(name, from, to, pointwiseKernel);
+  const norm = (name: string, channels: number): void => { shapes[`${name}.gamma`] = [channels, 1, 1, 1]; };
+  const resnet = (name: string, from: number, to: number): void => {
+    norm(`${name}.norm1`, from);
+    conv(`${name}.conv1`, from, to);
+    norm(`${name}.norm2`, to);
+    conv(`${name}.conv2`, to, to);
+    if (from !== to) pointwise(`${name}.conv_shortcut`, from, to);
+  };
+  const midBlock = (name: string, channels: number): void => {
+    resnet(`${name}.resnets.0`, channels, channels);
+    // Mid-block attention is spatial even when the surrounding convolutions span time.
+    const attention = `${name}.attentions.0`;
+    shapes[`${attention}.norm.gamma`] = [channels, 1, 1];
+    conv(`${attention}.to_qkv`, channels, 3 * channels, [1, 1]);
+    conv(`${attention}.proj`, channels, channels, [1, 1]);
+    resnet(`${name}.resnets.1`, channels, channels);
+  };
+  return { shapes, conv, pointwise, norm, resnet, midBlock };
+}
+
 const sharedOps = {
   add: "ai.onnx.Add", attention: "ai.onnx.Attention", conv: "ai.onnx.Conv",
   reduceL2: "ai.onnx.ReduceL2", resize: "ai.onnx.Resize",
@@ -94,7 +124,12 @@ export function vaeLayers(g: KernelGraphBuilder, { ops, weights, context }: VaeK
     const channels = g.op(ops.transpose, { data: attended.view({ shape: [N, C] }) }, { attrs: { perm: [1, 0] } }).transposed;
     return add(conv(`${name}.proj`, channels.view({ shape: x.shape }), 1), x);
   };
-  return { weight, add, conv, norm, resnet, attention };
+  const upsample = (x: Tensor) => {
+    const [n, channels, height, width] = x.shape;
+    return g.op(ops.resize, { x }, { attrs: { mode: "nearest", coordinate_transformation_mode: "asymmetric", nearest_mode: "floor" },
+      outputs: { y: { shape: [n, channels, height * 2, width * 2] } } }).y;
+  };
+  return { weight, add, conv, norm, resnet, attention, upsample };
 }
 
 export async function readVaeOutput(tensor: KernelGpuTensor): Promise<Float32Array> {

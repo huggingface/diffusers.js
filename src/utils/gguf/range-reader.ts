@@ -97,8 +97,7 @@ export class GGUFRangeReader implements GGUFTensorIndex {
   protected source: ByteSource;
   /** Set by the loader to receive per-read byte deltas (download progress) across all reads. */
   onByteProgress: ((delta: number) => void) | null = null;
-  /** The read plan (see planReads), in file order. */
-  protected plan: readonly RangeEntry[] | null = null;
+  protected plan: readonly RangeEntry[] = [];
   /** Ranges counted toward download progress for the current plan. */
   protected countedChunks = new CountedRanges();
 
@@ -140,7 +139,7 @@ export class GGUFRangeReader implements GGUFTensorIndex {
     return this.header.info(name);
   }
 
-  #entries(names: readonly string[]): RangeEntry[] {
+  protected entries(names: readonly string[]): RangeEntry[] {
     return names.map(name => {
       const info = this.header.info(name);
       const begin = this.header.dataStart + info.offset;
@@ -150,7 +149,7 @@ export class GGUFRangeReader implements GGUFTensorIndex {
 
   /** Prepare all required tensors before any passes over this reader. */
   async prepareLocal(names: readonly string[], reads: ReadCounter): Promise<void> {
-    this.source = await prepareLocalWeights(this.source, this.header.dataStart, this.#entries(names), reads);
+    this.source = await prepareLocalWeights(this.source, this.header.dataStart, this.entries(names), reads);
   }
 
   /**
@@ -161,8 +160,7 @@ export class GGUFRangeReader implements GGUFTensorIndex {
    * Pass no names to clear it. The plan has no effect without a retaining cache.
    */
   planReads(names: readonly string[] = []): void {
-    const entries = this.#entries(names.filter(name => this.header.has(name)));
-    this.plan = entries.length > 0 ? entries.sort((a, b) => a.begin - b.begin) : null;
+    this.plan = this.entries(names.filter(name => this.header.has(name)));
     this.countedChunks = new CountedRanges();
   }
 
@@ -177,12 +175,12 @@ export class GGUFRangeReader implements GGUFTensorIndex {
   planSequentialReads(names: readonly string[]): void {
     this.planReads(names);
     const source = this.source, plan = this.plan;
-    if (!plan || !source.retainsWrittenTensors) return;
+    if (!plan.length || !source.retainsWrittenTensors) return;
     let streamed: Promise<void> | undefined;
     const served = new Set<string>(); // ranges handed out from the cache, which need no write back
     const fromCache = async (begin: number, end: number, signal?: AbortSignal): Promise<Uint8Array | null> => {
       streamed ??= streamRangeChunks(source, plan, () => {}, {
-        signal, onByteProgress: this.onByteProgress ?? undefined, coalesceAgainst: plan, countedChunks: this.countedChunks,
+        signal, onByteProgress: this.onByteProgress ?? undefined, countedChunks: this.countedChunks,
       });
       await streamed;
       const bytes = await source.readTensor(begin, end);
