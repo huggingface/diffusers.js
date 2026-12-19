@@ -20,7 +20,7 @@ import { checkStreamedPipelineAvailability, type PipelineAvailability } from "..
 import { AutoencoderKLFlux2, vaeScaleFactor } from "../../models/autoencoders/autoencoder_kl_flux2.ts";
 import { fluxImageGrid } from "../../models/flux2/latent-utils.ts";
 import { loadQwen3VLEmbeddings, loadQwen3VLLayers, Qwen3VLForConditionalGeneration, Qwen3VLProcessor } from "../../models/text_encoders/qwen3_vl.ts";
-import { encodeFlux3Prompt, tokenizeFlux3Prompt, FLUX3_MAX_SEQUENCE_LENGTH, FLUX3_TEXT_LAYERS_PER_GROUP, FLUX3_TEXT_OUT_LAYERS } from "../../models/flux3/flux3-text-encoder.ts";
+import { encodeFlux3Prompt, tokenizeFlux3Prompt, FLUX3_TEXT_LAYERS_PER_GROUP, FLUX3_TEXT_OUT_LAYERS } from "../../models/flux3/flux3-text-encoder.ts";
 import { createFlux3Transformer, flux3TransformerWeightShapes, loadFlux3TransformerGguf } from "../../models/flux3/flux3-transformer.ts";
 import { AutoencoderKLFlux2Gpu } from "../../models/autoencoders/autoencoder_kl_flux2_gpu.ts";
 import { Flux3Transformer2DModel } from "../../models/flux3/flux3-components.ts";
@@ -185,10 +185,10 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
     checkDenoisingOptions(options);
     const transformerComponent = this.#transformer, text_encoder = this.#text_encoder, tokenizer = this.#tokenizer, vae = this.#vae;
     if (!transformerComponent || !text_encoder || !tokenizer || !vae) throw new Error("Call load_components() before generating");
-    const { prompt, height = FLUX3_DEFAULT_SIZE, width = FLUX3_DEFAULT_SIZE,
-      max_sequence_length = FLUX3_MAX_SEQUENCE_LENGTH } = options;
+    const { prompt, height = FLUX3_DEFAULT_SIZE, width = FLUX3_DEFAULT_SIZE } = options;
     const { patchH: latentH, patchW: latentW, imageSeq: tokens } = fluxImageGrid(height, width, vaeScaleFactor(vae.config));
     const channels = transformerComponent.config.in_channels;
+    const tokenized = tokenizeFlux3Prompt(tokenizer, prompt, options.max_sequence_length);
     const schedule = this.#scheduler;
     schedule.setTimesteps({ sigmas: options.sigmas ?? linearSigmas(options.num_inference_steps ?? FLUX3_DISTILLED_STEPS) });
     const timesteps = schedule.timesteps!;
@@ -203,7 +203,6 @@ export class Flux3DistilledModularPipeline extends StreamedPipeline<[Flux3Distil
 
     this.stage(options, "text_encoder");
     await this.#loadText(text_encoder);
-    const tokenized = await tokenizeFlux3Prompt(tokenizer.tokenizer, prompt, max_sequence_length);
     const latents = own.zeros({ dtype: "float32", shape: [tokens, channels] });
     try {
       // Both contexts borrow the prompt buffer until denoising finishes. Only the latents go to the VAE.

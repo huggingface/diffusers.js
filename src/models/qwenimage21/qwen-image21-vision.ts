@@ -10,7 +10,10 @@
 
 import { bf16BytesToFloat32 } from "../../utils/dtypes/float.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
-import { uint32Words } from "../../utils/io/bytes.ts";
+import { WeightStream } from "../../utils/weights/stream.ts";
+import { packedBf16 } from "../../loaders/bf16.ts";
+import { checkedWeightDtype } from "../../loaders/component-weights.ts";
+import { loadWithKernels, withComponentContext } from "../../loaders/weight-plan.ts";
 import { validateQwen35VisionConfig, type Qwen35VisionConfig } from "../qwen35-vision/qwen35-vision-geometry.ts";
 import { foldPatchEmbedding, type Qwen35VisionParameters } from "../qwen35-vision/qwen35-vision-parameters.ts";
 import type { Qwen3VLVisionJson } from "../text_encoders/qwen3_vl.ts";
@@ -28,29 +31,21 @@ interface VisionLinear {
 
 export type VisionParameters = Qwen35VisionParameters<KernelGpuTensor, VisionLinear>;
 
-/** Load the tower into `context`, which it then owns: a failed load destroys it. */
-export async function loadQwenImage21VisionEncoder(context: KernelContext, source: ShardedSafeTensors, config: QwenImage21VisionConfig) {
-  try {
-    const [ops, parameters] = await Promise.allSettled([visionOps(), readVisionParameters(context, source, config)]);
-    if (parameters.status === "rejected") throw parameters.reason;
-    if (ops.status === "rejected") throw ops.reason;
-    return new QwenImage21VisionEncoder(context, config, parameters.value, ops.value);
-  } catch (error) {
-    await context.destroy();
-    throw error;
-  }
+export function loadQwenImage21VisionEncoder(context: KernelContext, source: ShardedSafeTensors, config: QwenImage21VisionConfig) {
+  return withComponentContext(context, async () => {
+    const [parameters, ops] = await loadWithKernels(readVisionParameters(context, source, config), visionOps);
+    return new QwenImage21VisionEncoder(context, config, parameters, ops);
+  });
 }
 
 export interface QwenImage21VisionConfig extends Qwen35VisionConfig {
   readonly deepstackLayers: readonly number[];
 }
 
-const PREFIX = "model.visual";
-
 /** The tower's config; mean and std come from the processor (both 0.5 for Qwen-Image). */
 export function qwenImage21VisionConfig(vision: Qwen3VLVisionJson, imageMean: readonly number[], imageStd: readonly number[]): QwenImage21VisionConfig {
   if (vision.hidden_act !== "gelu_pytorch_tanh") throw new Error(`Unsupported Qwen3-VL vision activation ${vision.hidden_act}`);
-  if (imageMean.length !== 3 || imageStd.length !== 3) throw new Error("Qwen3-VL image mean and std must have three channels");
+  if (vision.in_channels !== 3 || imageMean.length !== 3 || imageStd.length !== 3) throw new Error("Qwen3-VL vision expects RGB inputs");
   const config: QwenImage21VisionConfig = {
     depth: vision.depth,
     hiddenSize: vision.hidden_size,
@@ -75,97 +70,85 @@ export function qwenImage21VisionConfig(vision: Qwen3VLVisionJson, imageMean: re
   return config;
 }
 
-/** Upload the tower from the text encoder's safetensors. Every `model.visual` tensor streams in one
- *  plan, as the other components' weights do (coalesced, concurrent reads), and is uploaded as it
- *  arrives: the source's 2-D BF16 words as they are (`attn.qkv` as its q, k and v rows), each vector
- *  widened to f32, the patch embedding folded, and the position table kept on the host to resample. */
-export async function readVisionParameters(context: Pick<KernelContext, "constant">, source: ShardedSafeTensors,
-  config: QwenImage21VisionConfig): Promise<VisionParameters> {
+type VisionContext = Pick<KernelContext, "constant">;
+
+/** The snapshot selection and the streamed uploads use the same tensor declarations. */
+function visionPlan(config: QwenImage21VisionConfig, source?: ShardedSafeTensors) {
   const { hiddenSize: hidden, intermediateSize: inter, patchSize: p, inChannels: C, temporalPatchSize: T } = config;
   const merged = hidden * config.spatialMergeSize ** 2;
-  const loaded = new Map<string, KernelGpuTensor[] | Float32Array>();
-  const partsOf = (name: string): number => (name.includes(".attn.qkv.") ? 3 : 1);
-  const upload = (name: string, bytes: Uint8Array): KernelGpuTensor[] | Float32Array => {
-    const shape = source.info(name).shape, parts = partsOf(name);
-    if (name === `${PREFIX}.pos_embed.weight`) return bf16BytesToFloat32(bytes);
-    if (name === `${PREFIX}.patch_embed.proj.weight`) {
-      const patch = bf16BytesToFloat32(bytes);
-      // Conv3d [out, c, t, y, x]: one [out, c*y*x] slice per frame, summed for a still image.
-      const slices = Array.from({ length: T }, (_, t) => {
-        const slice = new Float32Array(hidden * C * p * p);
-        for (let o = 0; o < hidden; ++o) for (let c = 0; c < C; ++c) {
-          slice.set(patch.subarray(((o * C + c) * T + t) * p * p, ((o * C + c) * T + t + 1) * p * p), (o * C + c) * p * p);
-        }
-        return slice;
-      });
-      return [context.constant({ shape: [hidden, C * p * p], data: foldPatchEmbedding(slices[0], slices[1]) })];
-    }
-    const partBytes = bytes.byteLength / parts, rows = shape[0] / parts;
-    return Array.from({ length: parts }, (_, part) => {
-      const slice = bytes.subarray(part * partBytes, (part + 1) * partBytes);
-      if (shape.length === 1) return context.constant({ shape: [rows], data: bf16BytesToFloat32(slice) });
-      const words = uint32Words(slice);
-      return context.constant({ shape: [words.length], data: words });
-    });
-  };
-  /** A streamed tensor, checked against the `shape` the config gives it. */
-  const take = (name: string, shape: readonly number[]): KernelGpuTensor[] | Float32Array => {
-    const value = loaded.get(name);
-    if (!value) throw new Error(`Missing Qwen-Image weight ${name}`);
-    const actual = source.info(name).shape;
-    if (actual.join() !== shape.join()) throw new Error(`Qwen-Image weight ${name}: expected [${shape}], got [${actual}]`);
-    return value;
-  };
-  const vector = (name: string, length: number): KernelGpuTensor => (take(name, [length]) as KernelGpuTensor[])[0];
-  /** `name.weight` `[rows * parts, cols]` and its bias, as `parts` equal row ranges. */
-  const linears = (name: string, rows: number, cols: number, parts = 1): VisionLinear[] => {
-    const weights = take(`${name}.weight`, [rows * parts, cols]) as KernelGpuTensor[];
-    const biases = take(`${name}.bias`, [rows * parts]) as KernelGpuTensor[];
-    return weights.map((weight, part) => ({
-      inFeatures: cols, outFeatures: rows,
-      weight, bias: biases[part],
-    }));
-  };
-  const names = source.names().filter((name) => name.startsWith(`${PREFIX}.`));
-  for (const name of names) {
-    const info = source.info(name);
-    if (info.dtype !== "BF16" || info.shape[0] % partsOf(name)) {
-      throw new Error(`Qwen-Image weight ${name}: unexpected ${info.dtype} [${info.shape}]`);
-    }
+  const stream = new WeightStream<VisionContext>();
+  function tensor<T>(path: string, shape: number[], upload: (bytes: Uint8Array, ctx: VisionContext) => T) {
+    const name = `model.visual.${path}`;
+    if (source) checkedWeightDtype(source, name, shape, ["BF16"]);
+    let value: T;
+    stream.register(name, (bytes, ctx) => { value = upload(bytes, ctx); });
+    return () => value;
   }
-  await source.streamAll(({ bytes, tensors }) => {
-    for (const { name, offset, length } of tensors) loaded.set(name, upload(name, bytes.subarray(offset, offset + length)));
-  }, { names });
+  const vector = (name: string, size: number) => tensor(name, [size], (bytes, ctx) =>
+    ctx.constant({ shape: [size], data: bf16BytesToFloat32(bytes) }));
+  // Fused QKV stores three equal row ranges in both the matrix and its bias.
+  function linear(name: string, outFeatures: number, inFeatures: number, parts = 1) {
+    const rows = outFeatures * parts;
+    const weight = tensor(`${name}.weight`, [rows, inFeatures], (bytes, ctx) =>
+      split(bytes, parts, slice => ctx.constant(packedBf16(slice))));
+    const bias = tensor(`${name}.bias`, [rows], (bytes, ctx) =>
+      split(bytes, parts, slice => ctx.constant({ shape: [outFeatures], data: bf16BytesToFloat32(slice) })));
+    return (part = 0): VisionLinear => ({ inFeatures, outFeatures, weight: weight()[part], bias: bias()[part] });
+  }
+  const patchWeight = tensor("patch_embed.proj.weight", [hidden, C, T, p, p], (bytes, ctx) => {
+    // Fold the two temporal slices of [out, channel, time, y, x] for a still image.
+    const patch = bf16BytesToFloat32(bytes), area = p * p;
+    const slices = Array.from({ length: T }, (_, t) => {
+      const slice = new Float32Array(hidden * C * area);
+      for (let i = 0; i < slice.length; i += area) {
+        const start = i * T + t * area;
+        slice.set(patch.subarray(start, start + area), i);
+      }
+      return slice;
+    });
+    return ctx.constant({ shape: [hidden, C * area], data: foldPatchEmbedding(slices[0], slices[1]) });
+  });
+  const patchBias = vector("patch_embed.proj.bias", hidden);
+  const positionTable = tensor("pos_embed.weight", [config.numPositionEmbeddings, hidden], bf16BytesToFloat32);
   const blocks = Array.from({ length: config.depth }, (_, i) => {
-    const b = `${PREFIX}.blocks.${i}`;
-    const [q, k, v] = linears(`${b}.attn.qkv`, hidden, hidden, 3);
-    return {
-      norm1Weight: vector(`${b}.norm1.weight`, hidden), norm1Bias: vector(`${b}.norm1.bias`, hidden),
-      qkv: [q, k, v] as const,
-      proj: linears(`${b}.attn.proj`, hidden, hidden)[0],
-      norm2Weight: vector(`${b}.norm2.weight`, hidden), norm2Bias: vector(`${b}.norm2.bias`, hidden),
-      fc1: linears(`${b}.mlp.linear_fc1`, inter, hidden)[0],
-      fc2: linears(`${b}.mlp.linear_fc2`, hidden, inter)[0],
-    };
+    const b = `blocks.${i}`;
+    const norm1Weight = vector(`${b}.norm1.weight`, hidden), norm1Bias = vector(`${b}.norm1.bias`, hidden);
+    const norm2Weight = vector(`${b}.norm2.weight`, hidden), norm2Bias = vector(`${b}.norm2.bias`, hidden);
+    const qkv = linear(`${b}.attn.qkv`, hidden, hidden, 3), proj = linear(`${b}.attn.proj`, hidden, hidden);
+    const fc1 = linear(`${b}.mlp.linear_fc1`, inter, hidden), fc2 = linear(`${b}.mlp.linear_fc2`, hidden, inter);
+    return () => ({
+      norm1Weight: norm1Weight(), norm1Bias: norm1Bias(), norm2Weight: norm2Weight(), norm2Bias: norm2Bias(),
+      qkv: [qkv(0), qkv(1), qkv(2)] as const, proj: proj(), fc1: fc1(), fc2: fc2(),
+    });
   });
+  function merger(name: string, normWidth: number) {
+    const scale = vector(`${name}.norm.weight`, normWidth), bias = vector(`${name}.norm.bias`, normWidth);
+    const fc1 = linear(`${name}.linear_fc1`, merged, merged), fc2 = linear(`${name}.linear_fc2`, config.outHiddenSize, merged);
+    return { scale, bias, fc1, fc2 };
+  }
+  const post = merger("merger", hidden);
   const deepstack = config.deepstackLayers.map((layer, index) => {
-    const d = `${PREFIX}.deepstack_merger_list.${index}`;
-    return {
-      layer,
-      normWeight: vector(`${d}.norm.weight`, merged), normBias: vector(`${d}.norm.bias`, merged),
-      fc1: linears(`${d}.linear_fc1`, merged, merged)[0],
-      fc2: linears(`${d}.linear_fc2`, config.outHiddenSize, merged)[0],
-    };
+    const { scale, bias, fc1, fc2 } = merger(`deepstack_merger_list.${index}`, merged);
+    return () => ({ layer, normWeight: scale(), normBias: bias(), fc1: fc1(), fc2: fc2() });
   });
-  return {
-    patchWeight: (take(`${PREFIX}.patch_embed.proj.weight`, [hidden, C, T, p, p]) as KernelGpuTensor[])[0],
-    patchBias: vector(`${PREFIX}.patch_embed.proj.bias`, hidden),
-    positionTable: take(`${PREFIX}.pos_embed.weight`, [config.numPositionEmbeddings, hidden]) as Float32Array,
-    blocks,
-    postNormWeight: vector(`${PREFIX}.merger.norm.weight`, hidden),
-    postNormBias: vector(`${PREFIX}.merger.norm.bias`, hidden),
-    mergerFc1: linears(`${PREFIX}.merger.linear_fc1`, merged, merged)[0],
-    mergerFc2: linears(`${PREFIX}.merger.linear_fc2`, config.outHiddenSize, merged)[0],
-    deepstack,
-  };
+  return { stream, parameters: (): VisionParameters => ({
+    patchWeight: patchWeight(), patchBias: patchBias(), positionTable: positionTable(),
+    blocks: blocks.map(block => block()), deepstack: deepstack.map(merge => merge()),
+    postNormWeight: post.scale(), postNormBias: post.bias(), mergerFc1: post.fc1(), mergerFc2: post.fc2(),
+  }) };
+}
+
+function split(bytes: Uint8Array, parts: number, upload: (slice: Uint8Array) => KernelGpuTensor) {
+  const size = bytes.length / parts;
+  return Array.from({ length: parts }, (_, i) => upload(bytes.subarray(i * size, (i + 1) * size)));
+}
+
+export function visionWeightNames(config: QwenImage21VisionConfig) {
+  return visionPlan(config).stream.names();
+}
+
+export async function readVisionParameters(context: VisionContext, source: ShardedSafeTensors, config: QwenImage21VisionConfig) {
+  const { stream, parameters } = visionPlan(config, source);
+  await stream.load(source, context, {});
+  return parameters();
 }

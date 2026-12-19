@@ -2,6 +2,7 @@
 import { createPipelineDevice } from "./pipeline-runtime.ts";
 import { ComponentCheckpoints, pipelineReads, placement, type DeviceMap } from "../loaders/checkpoints.ts";
 import { prepareComponent, type ComponentSource } from "../loaders/component-weights.ts";
+import { withComponentContext } from "../loaders/weight-plan.ts";
 import { Callable } from "./callable.ts";
 import { createContext, type KernelContext } from "@huggingface/kernels";
 import type { ReadCounter } from "../utils/io/counted-reads.ts";
@@ -182,12 +183,15 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
   /** Keep prompt lookup independent of the encoder's GPU lifetime. */
   protected textEncoder<T>(readRows: ReadEmbeddings, load: (context: KernelContext, reads: ReadCounter) => Promise<T>,
     dispose?: (value: T) => void | Promise<void>) {
-    const prepare = async (reads: ReadCounter) => { this.embeddings ??= await readRows(reads); };
+    const prepare = async (reads: ReadCounter, companion?: ComponentSource) => {
+      this.embeddings ??= await readRows(reads);
+      if (companion) await prepareComponent("text_encoder", companion, reads);
+    };
     const encoder = this.component("text_encoder", async (context, reads) => {
       await prepare(reads);
       return load(context, reads);
     }, dispose);
-    return { preload: () => encoder.preload(prepare), run: encoder.run };
+    return { preload: (companion?: ComponentSource) => encoder.preload(reads => prepare(reads, companion)), run: encoder.run };
   }
 
   /** Text encoders that load a group of layers at a time can keep each group between calls.
@@ -299,12 +303,7 @@ export abstract class StreamedPipeline<Args extends unknown[], Result, Component
     const resident = this.residentWeights(name, release);
     const open = () => this.stream(name, async reads => {
       const context = await this.newContext();
-      try {
-        return { context, value: await load(context, reads) };
-      } catch (error) {
-        await context.destroy();
-        throw error;
-      }
+      return withComponentContext(context, async () => ({ context, value: await load(context, reads) }));
     }, release);
     return {
       preload: async (source: LocalWeights) => {

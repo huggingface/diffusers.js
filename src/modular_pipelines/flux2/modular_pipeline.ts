@@ -46,7 +46,7 @@ export class Flux2KleinModularPipeline extends StandardModularPipeline<Component
   get vae() { return this.component("vae"); }
   get scheduler() { return this.component("scheduler"); }
 
-  _call(options: Flux2KleinModularCallOptions): Promise<RawImage[]> {
-    return this.run(options);
+  async _call(options: Flux2KleinModularCallOptions): Promise<RawImage[]> {
+    return (await this.pipe(this.callOptions(options))).images;
   }
 }

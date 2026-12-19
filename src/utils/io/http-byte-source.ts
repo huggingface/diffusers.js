@@ -78,15 +78,21 @@ export interface HttpRangeSourceOptions {
   knownResourceIdentity?: string;
 }
 
-interface HttpResourceProbe {
-  size: number | null;
-  acceptsRanges: boolean;
-  resourceIdentity?: string;
-}
-
 export interface RemoteResourceIdentityProbe {
   readonly size: number | null;
   readonly resourceIdentity?: string;
+}
+
+/** A 206 body can have the right length but belong to a different window. CORS can hide the header. */
+function checkedRangeSize(response: Response, begin: number, end: number, size: number | null): number | null {
+  const range = response.headers.get("content-range");
+  if (range === null) return size;
+  const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(range);
+  if (match && Number(match[1]) === begin && Number(match[2]) === end - 1) {
+    const total = match[3] === "*" ? size : Number(match[3]);
+    if (total === null || (Number.isSafeInteger(total) && total >= end && (size === null || size === total))) return total;
+  }
+  throw new Error(`Invalid Content-Range: ${range}; expected bytes ${begin}-${end - 1}/${size ?? "*"}`);
 }
 
 function canonicalResponseUrl(response: Response, fallback: string): string {
@@ -130,10 +136,8 @@ export async function openHttpByteSourceForUrl(
   options: HttpByteSourceOptions = {},
   sourceOptions: HttpRangeSourceOptions = {},
 ): Promise<ByteSource> {
-  const href = url instanceof URL ? url.toString() : String(url);
-  if (!/^https?:/i.test(href)) {
-    throw new Error(`Expected http(s) safetensors URL, got: ${href}`);
-  }
+  const href = String(url);
+  if (!/^https?:/i.test(href)) throw new Error(`Expected http(s) safetensors URL, got: ${href}`);
   return openHttpByteSource(href, options, sourceOptions);
 }
 
@@ -141,10 +145,10 @@ export async function openHttpByteSourceForUrl(
 // In either case a one-byte GET can establish range support without downloading the file.
 async function probeSizeAndRanges(
   url: string,
-  fetchImpl: NonNullable<HttpByteSourceOptions["fetch"]>,
+  fetchImpl: FetchLike,
   signal: AbortSignal | undefined,
   checkRanges = true,
-): Promise<HttpResourceProbe> {
+): Promise<RemoteResourceIdentityProbe & { acceptsRanges: boolean }> {
   let head: Response | null = null;
   try {
     head = await fetchImpl(url, { method: "HEAD", signal });
@@ -172,20 +176,15 @@ async function probeSizeAndRanges(
     throw new Error(`Range probe for ${url} failed (${probe.status}) after HEAD ${head?.status ?? "failed"}`);
   }
   const acceptsRanges = probe.status === 206;
-  const length = acceptsRanges ? probe.headers.get("content-range")?.split("/")[1] : probe.headers.get("content-length");
-  const total = Number(length ?? NaN);
-  return {
-    size: Number.isSafeInteger(total) && total >= 0 ? total : size,
-    acceptsRanges,
-    resourceIdentity: responseResourceIdentity(probe, url) ?? resourceIdentity,
-  };
+  if (acceptsRanges) size = checkedRangeSize(probe, 0, 1, size);
+  else {
+    const total = Number(probe.headers.get("content-length") ?? NaN);
+    if (Number.isSafeInteger(total) && total >= 0) size = total;
+  }
+  return { size, acceptsRanges, resourceIdentity: responseResourceIdentity(probe, url) ?? resourceIdentity };
 }
 
-/**
- * Best-effort probe of a remote file's CURRENT size (HEAD, falling back to a 1-byte ranged GET
- * for hosts that reject HEAD). Returns null when the size can't be learned — unreachable host,
- * offline, timeout — so a caller validating a cache can distinguish "changed" from "unknown".
- */
+/** A null size means unknown (e.g. offline). Callers validating a cache must distinguish this from a change. */
 export async function probeRemoteSize(
   url: string,
   options: { fetch?: FetchLike; signal?: AbortSignal; timeoutMs?: number } = {},
@@ -198,7 +197,7 @@ export async function probeRemoteResource(
   url: string,
   options: { fetch?: FetchLike; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<RemoteResourceIdentityProbe | null> {
-  const fetchImpl = options.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
+  const fetchImpl = options.fetch ?? globalThis.fetch;
   const timeout = AbortSignal.timeout(options.timeoutMs ?? 4000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   try {
@@ -212,39 +211,22 @@ export async function probeRemoteResource(
 export async function openHttpByteSource(
   url: string,
   options: HttpByteSourceOptions,
-  {
-    requireRangeRequests = false,
-    knownSize = undefined,
-    knownAcceptsRanges = undefined,
-    knownResourceIdentity = undefined,
-  }: HttpRangeSourceOptions = {},
+  { requireRangeRequests, knownSize, knownAcceptsRanges, knownResourceIdentity }: HttpRangeSourceOptions = {},
 ): Promise<ByteSource> {
   const fetchImpl = options.fetch ?? globalThis.fetch;
-  if (typeof fetchImpl !== "function") {
-    throw new Error("No fetch implementation available; pass options.fetch");
-  }
+  if (typeof fetchImpl !== "function") throw new Error("No fetch implementation available; pass options.fetch");
 
-  let size: number | null | undefined = knownSize;
-  let acceptsRanges: boolean | undefined = knownAcceptsRanges;
-  let resourceIdentity = knownResourceIdentity;
-  if (size === undefined) {
-    const probe = await probeSizeAndRanges(url, fetchImpl, options.signal);
-    size = probe.size;
-    acceptsRanges = probe.acceptsRanges;
-    resourceIdentity = probe.resourceIdentity;
-  } else {
-    acceptsRanges = acceptsRanges !== false;
-  }
+  const { size, acceptsRanges, resourceIdentity } = knownSize === undefined
+    ? await probeSizeAndRanges(url, fetchImpl, options.signal)
+    : { size: knownSize, acceptsRanges: knownAcceptsRanges ?? true, resourceIdentity: knownResourceIdentity };
 
   if (requireRangeRequests && !acceptsRanges) {
     throw new Error(`Range requests are required for ${url}, but the server does not support byte ranges`);
   }
 
   const activity = { lastByte: 0, stallTimeoutMs: options.stallTimeoutMs };
-  // Where ranged reads go. A Hub file answers each request with a redirect to a signed CDN location;
-  // once one range has followed it, the rest go there directly instead of paying the redirect (and,
-  // with a token, a CORS preflight) on every chunk. A refused signed location (expired) is dropped and
-  // the original URL resolves a fresh one.
+  // Reuse the signed CDN URL to skip the Hub redirect and CORS preflight on each chunk.
+  // If it expires, resolve a fresh one from the original URL.
   let rangeUrl = url;
   const fetchRange = async (begin: number, end: number, signal: AbortSignal): Promise<Response> => {
     const init = { headers: { Range: `bytes=${begin}-${end - 1}` }, signal };
@@ -254,9 +236,7 @@ export async function openHttpByteSource(
       await cancelResponseBody(response);
       rangeUrl = url;
     }
-    const response = await fetchImpl(url, init);
-    if (response.status === 206 && response.redirected && response.url && response.url !== url) rangeUrl = response.url;
-    return response;
+    return fetchImpl(url, init);
   };
   async function readRange(begin: number, end: number, opts: ByteRangeOptions = {}, destination?: Uint8Array) {
     validateRange(begin, end);
@@ -274,20 +254,22 @@ export async function openHttpByteSource(
     const label = `Range ${begin}-${end - 1} of ${url}`;
     return withStallRetry(outer, opts.onByteProgress ?? null, activity, label, async (signal, progress, alive) => {
       const response = acceptsRanges ? await fetchRange(begin, end, signal) : await fetchImpl(url, { signal });
-      if (acceptsRanges ? response.status !== 206 && response.status !== 200 : !response.ok) {
-        await cancelResponseBody(response);
-        throw new Error(`${acceptsRanges ? label : `GET ${url}`} failed: ${response.status}`);
-      }
       const partial = acceptsRanges && response.status === 206;
-      if (!partial && requireRangeRequests) {
+      try {
+        if (!partial && response.status !== 200) throw new Error(`${acceptsRanges ? label : `GET ${url}`} failed: ${response.status}`);
+        if (!partial && requireRangeRequests) throw new Error(`${label} returned 200 instead of 206; refusing full-response fallback`);
+        if (destination && !response.body?.getReader) {
+          // Future chunks should skip mapped allocation and use the buffered path.
+          delete source.readRangeInto;
+          throw new DirectByteReadUnavailableError("Direct response-body reads require a streaming response body");
+        }
+        if (partial) {
+          checkedRangeSize(response, begin, end, size);
+          if (response.redirected && response.url) rangeUrl = response.url;
+        }
+      } catch (error) {
         await cancelResponseBody(response);
-        throw new Error(`${label} returned 200 instead of 206; refusing full-response fallback`);
-      }
-      if (destination && !response.body?.getReader) {
-        // Future chunks should skip mapped allocation and use the buffered path.
-        delete source.readRangeInto;
-        await cancelResponseBody(response);
-        throw new DirectByteReadUnavailableError("Direct response-body reads require a streaming response body");
+        throw error;
       }
 
       // A full response can stop after the requested window. A 206 must be
@@ -321,7 +303,7 @@ export async function openHttpByteSource(
 
   const source: ByteSource = {
     url,
-    size: size ?? null,
+    size,
     acceptsRanges,
     resourceIdentity,
     writeTensorAcceptsEphemeralBytes: true,
@@ -334,7 +316,7 @@ export async function openHttpByteSource(
       const onProgress = rangeOptions.onProgress ?? options.onProgress;
       const response = await fetchImpl(url, { signal });
       if (!response.ok) throw new Error(`GET ${url} failed: ${response.status}`);
-      const total = Number.isFinite(size) ? size ?? null : null;
+      const total = Number.isFinite(size) ? size : null;
       const out = new Uint8Array(total ?? 0);
       const parts: Uint8Array[] = [];
       const loaded = await consumeBody(response, signal, (chunk, offset) => {

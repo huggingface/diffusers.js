@@ -80,7 +80,7 @@ export class WanModularPipeline extends StandardModularPipeline<
   set_adapters(...args: Parameters<WanPipeline["set_adapters"]>): void { this.pipe.set_adapters(...args); }
   unload_lora_weights(): void { this.pipe.unload_lora_weights(); }
 
-  _call(options: WanModularCallOptions): Promise<RawImage[][]> {
-    return this.run(options, { guidance_scale: guidanceScale(this.#guider) }, "frames");
+  async _call(options: WanModularCallOptions): Promise<RawImage[][]> {
+    return (await this.pipe({ ...this.callOptions(options), guidance_scale: guidanceScale(this.#guider) })).frames;
   }
 }

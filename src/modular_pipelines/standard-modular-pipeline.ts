@@ -81,15 +81,11 @@ export abstract class StandardModularPipeline<
     return (this.#pipe ? this.#pipe[name] : this.#pending[name]) as Components[Name] | undefined ?? null;
   }
 
-  /** A call: the standard pipeline's, with `extra` options, returning its `field` (`"images"` or `"frames"`). */
-  protected async run(options: ModularCall<this>,
-    extra: Record<string, unknown> = {}, field: "images" | "frames" = "images"): Promise<Awaited<Result>> {
-    const { output: _output, callback_on_step_end: callback, ...call } = options;
-    const invoke = this.pipe as unknown as (args: object) => Promise<Record<string, Awaited<Result>>>;
-    const stepEnd: StepEndCallback<unknown> | undefined = callback &&
+  /** Give step callbacks the modular pipeline the caller invoked. */
+  protected callOptions<T extends ModularCall<this>>({ output: _output, callback_on_step_end: callback, ...options }: T) {
+    const stepEnd: StepEndCallback<Pipe> | undefined = callback &&
       ((_pipe, step, timestep, kwargs) => callback(this, step, timestep, kwargs));
-    const result = await invoke({ ...call, ...extra, output_type: "pil", callback_on_step_end: stepEnd });
-    return result[field]!;
+    return { ...options, output_type: "pil" as const, callback_on_step_end: stepEnd };
   }
 
   /** Check the entire update before changing any live component or saving it for reload. */

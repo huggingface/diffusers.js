@@ -95,12 +95,22 @@ export class Qwen3VLForConditionalGeneration extends ComponentBase<
 /** transformers' `Qwen3VLProcessor`: the tokenizer, and the image processor's normalization. */
 export class Qwen3VLProcessor {
   readonly tokenizer: Tokenizer;
+  readonly #padToken: string;
   readonly image_processor: { readonly image_mean: readonly number[]; readonly image_std: readonly number[];
     readonly patch_size: number; readonly merge_size: number } | undefined;
 
-  private constructor(tokenizer: Tokenizer, imageProcessor: Qwen3VLProcessor["image_processor"]) {
+  private constructor(tokenizer: Tokenizer, padToken: string, imageProcessor: Qwen3VLProcessor["image_processor"]) {
     this.tokenizer = tokenizer;
+    this.#padToken = padToken;
     this.image_processor = imageProcessor;
+  }
+
+  /** Qwen3-VL's single user turn with the assistant prefix for generation. */
+  encodeUserMessage(prompt: string, maxLength: number) {
+    const padId = this.tokenizer.token_to_id(this.#padToken);
+    if (padId === undefined) throw new Error("The tokenizer must define a single padding token");
+    const { ids } = this.tokenizer.encode(`<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n`);
+    return { ids: ids.slice(0, maxLength), padId };
   }
 
   /** `subfolder` is `"processor"` in Qwen-Image snapshots and `"text_encoder"` in FLUX.3's; `token` reads a gated repo. */
@@ -112,10 +122,10 @@ export class Qwen3VLProcessor {
     });
     const reads = componentReads(options);
     const [tokenizerJson, tokenizerConfig, processor] = await Promise.all([
-      readJson<object>(root, `${subfolder}/tokenizer.json`, reads), readJson<object>(root, `${subfolder}/tokenizer_config.json`, reads),
+      readJson<object>(root, `${subfolder}/tokenizer.json`, reads), readJson<{ pad_token: string }>(root, `${subfolder}/tokenizer_config.json`, reads),
       readOptionalJson<{ image_processor?: Qwen3VLProcessor["image_processor"] }>(root, `${subfolder}/processor_config.json`, reads),
     ]);
-    return new Qwen3VLProcessor(new Tokenizer(tokenizerJson, tokenizerConfig), processor?.image_processor);
+    return new Qwen3VLProcessor(new Tokenizer(tokenizerJson, tokenizerConfig), tokenizerConfig.pad_token, processor?.image_processor);
   }
 }
 
@@ -228,17 +238,10 @@ export function encodeQwen3VLTextStreamed<D extends HiddenStateDestinations | un
   return new Qwen3VLTextEncoder(context, c, {}).encodeStreamed(prompts, loadLayers, layersPerGroup, destinations, releaseLayers);
 }
 
-export function qwen3VLVisionWeights(names: readonly string[]) {
-  return names.filter(name => name.startsWith("model.visual."));
-}
-
 /** Opening the embedding table also selects the layers needed for later local uploads. */
 export function loadQwen3VLEmbeddings(files: ComponentWeightFiles, c: Qwen3VLTextConfig,
-  { depth = c.num_hidden_layers, vision = false }: { depth?: number; vision?: boolean } = {}) {
-  const select = (names: readonly string[]) => [
-    QWEN3_VL_TEXT_EMBEDDING, ...Object.keys(qwen3VLDecoderShapes(c, 0, depth)),
-    ...(vision ? qwen3VLVisionWeights(names) : []),
-  ];
+  { depth = c.num_hidden_layers, vision }: { depth?: number; vision?: () => readonly string[] } = {}) {
+  const select = () => [QWEN3_VL_TEXT_EMBEDDING, ...Object.keys(qwen3VLDecoderShapes(c, 0, depth)), ...(vision?.() ?? [])];
   return loadBf16Embeddings({ ...files, select }, QWEN3_VL_TEXT_EMBEDDING, c);
 }
 

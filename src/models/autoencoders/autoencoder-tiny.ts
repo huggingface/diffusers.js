@@ -7,6 +7,7 @@
  *  loaded weights say which. */
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { openPipelineSafe } from "../../loaders/component-weights.ts";
+import { loadWithKernels, withComponentContext } from "../../loaders/weight-plan.ts";
 import { getPipelineIo } from "../../pipelines/pipeline-runtime.ts";
 import { assertSourceDtype, sourceBytesToFloat32 } from "../../utils/dtypes/float.ts";
 import { ComponentBase, componentReads, readJson, resolvePretrained, resolveSnapshot } from "../../loaders/hub.ts";
@@ -218,18 +219,11 @@ export class AutoencoderTinyCoder {
     this.#ops = ops;
   }
 
-  /** Load the coder into `context`, which it then owns: a failed load destroys it. */
-  static async load(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter, decodeOnly = false): Promise<AutoencoderTinyCoder> {
-    try {
-      // Drain uploads before destroying the context if either load fails.
-      const [ops, weights] = await Promise.allSettled([loadOps(), loadWeights(context, tiny, reads, decodeOnly)]);
-      if (weights.status === "rejected") throw weights.reason;
-      if (ops.status === "rejected") throw ops.reason;
-      return new AutoencoderTinyCoder(context, tiny.config, weights.value, ops.value);
-    } catch (error) {
-      await context.destroy();
-      throw error;
-    }
+  static load(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter, decodeOnly = false): Promise<AutoencoderTinyCoder> {
+    return withComponentContext(context, async () => {
+      const [weights, ops] = await loadWithKernels(loadWeights(context, tiny, reads, decodeOnly), loadOps);
+      return new AutoencoderTinyCoder(context, tiny.config, weights, ops);
+    });
   }
 
   async dispose(): Promise<void> {

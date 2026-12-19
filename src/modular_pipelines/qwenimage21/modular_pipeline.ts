@@ -68,8 +68,11 @@ export class QwenImage21ModularPipeline extends StandardModularPipeline<
   disable_lora(): void { this.pipe.disable_lora(); }
   enable_lora(): void { this.pipe.enable_lora(); }
 
-  _call(options: QwenImage21ModularCallOptions): Promise<RawImage[]> {
-    return this.run(options, { negative_prompt: options.negative_prompt ?? "", true_cfg_scale: guidanceScale(this.#guider) });
+  async _call(options: QwenImage21ModularCallOptions): Promise<RawImage[]> {
+    const { images } = await this.pipe({
+      ...this.callOptions(options), negative_prompt: options.negative_prompt ?? "", true_cfg_scale: guidanceScale(this.#guider),
+    });
+    return images;
   }
 }
 

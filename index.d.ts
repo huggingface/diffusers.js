@@ -1526,8 +1526,9 @@ export declare class Ideogram46ModularPipeline {
 
 // ── any pipeline ──────────────────────────────────────────────────────────────
 
-/** Any pipeline `DiffusionPipeline.from_pretrained` loads; tell them apart with `instanceof`. */
-export type AnyDiffusionPipeline = PipelineClasses[keyof PipelineClasses];
+type ForCheckpoint<Id extends string, ByClass> = Id extends keyof SupportedPipelineOf
+  ? SupportedPipelineOf[Id] extends keyof ByClass ? ByClass[SupportedPipelineOf[Id]] : never
+  : ByClass[keyof ByClass];
 
 interface PipelineConstructors {
   QwenImage21Pipeline: typeof QwenImage21Pipeline;
@@ -1540,19 +1541,18 @@ interface PipelineConstructors {
 type PipelineClasses = { [K in keyof PipelineConstructors]: PipelineConstructors[K]["prototype"] };
 type PipelineOptions = { [K in keyof PipelineConstructors]: NonNullable<Parameters<PipelineConstructors[K]["from_pretrained"]>[1]> };
 
+/** Any pipeline `DiffusionPipeline.from_pretrained` loads; tell them apart with `instanceof`. */
+export type AnyDiffusionPipeline = PipelineClasses[keyof PipelineClasses];
+
 /** What `DiffusionPipeline.from_pretrained` resolves to: for a supported repo id written as a
  *  literal, that checkpoint's pipeline (never, for a modular one); for any other string, a
  *  pipeline to tell apart with `instanceof`. */
-export type PipelineOf<Id extends string> = Id extends keyof SupportedPipelineOf
-  ? SupportedPipelineOf[Id] extends keyof PipelineClasses ? PipelineClasses[SupportedPipelineOf[Id]] : never
-  : AnyDiffusionPipeline;
+export type PipelineOf<Id extends string> = ForCheckpoint<Id, PipelineClasses>;
 
 /** `DiffusionPipeline.from_pretrained`'s options, components to replace the checkpoint's among
  *  them: for a supported repo id written as a literal, those of that checkpoint's pipeline's
  *  `from_pretrained`; for any other string, those of any of the pipelines. */
-export type PipelineOptionsOf<Id extends string> = Id extends keyof SupportedPipelineOf
-  ? SupportedPipelineOf[Id] extends keyof PipelineOptions ? PipelineOptions[SupportedPipelineOf[Id]] : never
-  : PipelineOptions[keyof PipelineOptions];
+export type PipelineOptionsOf<Id extends string> = ForCheckpoint<Id, PipelineOptions>;
 
 /** Diffusers' `DiffusionPipeline`: `from_pretrained` loads whichever pipeline the checkpoint is. */
 export declare class DiffusionPipeline {
@@ -1581,15 +1581,11 @@ export type AnyModularPipeline = ModularClasses[keyof ModularClasses];
 
 /** What `ModularPipeline.from_pretrained` resolves to: for a supported repo id written as a literal,
  *  that checkpoint's modular pipeline; for any other string, one to tell apart with `instanceof`. */
-export type ModularPipelineOf<Id extends string> = Id extends keyof SupportedPipelineOf
-  ? SupportedPipelineOf[Id] extends keyof ModularClasses ? ModularClasses[SupportedPipelineOf[Id]] : never
-  : AnyModularPipeline;
+export type ModularPipelineOf<Id extends string> = ForCheckpoint<Id, ModularClasses>;
 
 /** `ModularPipeline.from_pretrained`'s options: for a supported repo id written as a literal, those of
  *  that checkpoint's modular pipeline; for any other string, those of any of them. */
-export type ModularPipelineOptionsOf<Id extends string> = Id extends keyof SupportedPipelineOf
-  ? SupportedPipelineOf[Id] extends keyof ModularOptions ? ModularOptions[SupportedPipelineOf[Id]] : never
-  : ModularOptions[keyof ModularOptions];
+export type ModularPipelineOptionsOf<Id extends string> = ForCheckpoint<Id, ModularOptions>;
 
 /** Diffusers' `ModularPipeline.from_pretrained`: the modular pipeline a checkpoint is. A repo's
  *  `modular_model_index.json` names it; a standard snapshot's `model_index.json` pipeline maps to one. */

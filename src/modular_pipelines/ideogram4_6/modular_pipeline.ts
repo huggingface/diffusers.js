@@ -62,7 +62,7 @@ export class Ideogram46ModularPipeline extends StandardModularPipeline<
   disable_lora(): void { this.pipe.disable_lora(); }
   enable_lora(): void { this.pipe.enable_lora(); }
 
-  _call(options: Ideogram46ModularCallOptions): Promise<RawImage[]> {
-    return this.run(options);
+  async _call(options: Ideogram46ModularCallOptions): Promise<RawImage[]> {
+    return (await this.pipe(this.callOptions(options))).images;
   }
 }

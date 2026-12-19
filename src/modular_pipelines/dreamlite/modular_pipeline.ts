@@ -41,7 +41,7 @@ export class DreamLiteMobileModularPipeline extends StandardModularPipeline<
   get vae() { return this.component("vae"); }
   get scheduler() { return this.component("scheduler"); }
 
-  _call(options: DreamLiteMobileModularCallOptions): Promise<RawImage[]> {
-    return this.run(options);
+  async _call(options: DreamLiteMobileModularCallOptions): Promise<RawImage[]> {
+    return (await this.pipe(this.callOptions(options))).images;
   }
 }

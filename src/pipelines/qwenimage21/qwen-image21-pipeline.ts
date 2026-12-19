@@ -16,7 +16,7 @@ import { checkStreamedPipelineAvailability, type PipelineAvailability } from "..
 import { GGUFQuantizationConfig } from "../../quantizers/quantization.ts";
 import { loadGgufEmbeddings } from "../../loaders/embedding-table.ts";
 import {
-  encodeQwen3VLTextStreamed, loadQwen3VLEmbeddings, loadQwen3VLLayers, qwen3VLVisionWeights,
+  encodeQwen3VLTextStreamed, loadQwen3VLEmbeddings, loadQwen3VLLayers,
   Qwen3VLForConditionalGeneration, Qwen3VLProcessor, Qwen3VLTextEncoder,
   type Qwen3VLTextPrompt,
 } from "../../models/text_encoders/qwen3_vl.ts";
@@ -28,7 +28,7 @@ import { loadVaeKernels, type VaeKernels } from "../../models/autoencoders/vae-l
 import { QwenImage21VaeEncoder } from "../../models/qwenimage21/qwen-image21-vae-encoder.ts";
 import { qwenImage21VaeDecoderWeightShapes, qwenImage21VaeEncoderWeightShapes, type QwenImage21VaeConfig } from "../../models/qwenimage21/qwen-image21-vae-config.ts";
 import { qwenImage21ConditionSize } from "../../models/qwenimage21/qwen-image21-image.ts";
-import { loadQwenImage21VisionEncoder, qwenImage21VisionConfig, type QwenImage21VisionConfig } from "../../models/qwenimage21/qwen-image21-vision.ts";
+import { loadQwenImage21VisionEncoder, qwenImage21VisionConfig, visionWeightNames } from "../../models/qwenimage21/qwen-image21-vision.ts";
 import { QwenImage21Conditions, type ConditionImage, type ConditionVae, type EncodedPrompt } from "./qwen-image21-conditioning.ts";
 import { tokenizeQwenImage21Prompt } from "./qwen-image21-prompt.ts";
 import { readComponentWeights } from "../../loaders/component-weights.ts";
@@ -79,7 +79,6 @@ export interface QwenImage21Pipeline {
 }
 
 type Autoencoder = AutoencoderKLQwenImage21 | AutoencoderTiny;
-type Vision = { config: QwenImage21VisionConfig; imageTokenId: number };
 
 const releaseVae = (vae: VaeKernels) => vae.context.destroy();
 const releaseTiny = (coder: AutoencoderTinyCoder) => coder.dispose();
@@ -121,8 +120,7 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
   #decoderOnly?: AutoencoderKLQwenImage21;
   readonly processor: Qwen3VLProcessor;
   #scheduler!: FlowMatchEulerDiscreteScheduler;
-  /** The text encoder's vision tower, for condition images. */
-  readonly #vision?: Vision;
+  readonly #vision;
   #adapterRevision = 0;
   // The snapshot's denoiser loads as GGUF-shaped weights with no quantized tensors.
   readonly #transformerContext = this.componentContext("transformer");
@@ -133,19 +131,11 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
   // A tiny autoencoder (as the VAE, or previewing steps) with its compiled graphs, by file.
   readonly #residentTiny = this.residentWeights("vae", releaseTiny);
   #tinyFile = "";
-  // With GGUF language weights, only the vision tower comes from safetensors.
-  get #visionFiles() {
-    return { ...this.text_encoder.source, select: qwen3VLVisionWeights };
-  }
-
-  readonly #residentVision = this.component("text_encoder", (context, reads) =>
-    readComponentWeights({ ...this.#visionFiles, reads }, "text_encoder", source =>
-      loadQwenImage21VisionEncoder(context, source, this.#vision!.config)), tower => tower.dispose());
   // A call borrows the last edit exclusively. Only the newest call can put it back.
   #pictures?: QwenImage21Conditions;
   #generation = 0;
 
-  private constructor(components: QwenImage21Components, load: StreamedLoadOptions, vision?: Vision) {
+  private constructor(components: QwenImage21Components, load: StreamedLoadOptions) {
     super(load);
     this.resident("text_encoder", { release: () => this.#pictures?.textPrefix.release() });
     this.resident("transformer", { release: () => this.#pictures?.imagePrefix.release() });
@@ -153,7 +143,7 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
     this.transformer = components.transformer;
     this.text_encoder = components.text_encoder;
     this.scheduler = components.scheduler;
-    this.#vision = vision;
+    this.#vision = this.#createVision();
     this.#text = this.#createTextEncoder();
     this.#vae = this.#configureVae(components.vae);
   }
@@ -219,18 +209,25 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
       processor: options.processor ?? componentRoot("processor").then(path => Qwen3VLProcessor.from_pretrained(path, componentOptions)),
       scheduler: options.scheduler ?? readSchedulerConfig().then(FlowMatchEulerDiscreteScheduler.from_config),
     }, options.signal);
-    const textConfig = components.text_encoder.config;
-    const imageProcessor = components.processor.image_processor;
-    const vision = textConfig.vision_config && imageProcessor && Number.isInteger(textConfig.image_token_id)
-      ? { config: qwenImage21VisionConfig(textConfig.vision_config, imageProcessor.image_mean, imageProcessor.image_std),
-        imageTokenId: textConfig.image_token_id as number }
-      : undefined;
-    if (vision && imageProcessor && (imageProcessor.patch_size !== vision.config.patchSize || imageProcessor.merge_size !== vision.config.spatialMergeSize)) {
-      throw new Error("Qwen-Image processor and vision tower disagree on the patch grid");
-    }
-    const pipe = new QwenImage21Pipeline(components, options, vision);
+    const pipe = new QwenImage21Pipeline(components, options);
     if (sampleSigmas) savedSchedules.set(pipe, sampleSigmas);
     return pipe.attach(() => pipe.#preload());
+  }
+
+  /** The vision tower always uses the snapshot, even when a GGUF replaces the language layers. */
+  #createVision() {
+    const { vision_config, image_token_id: imageTokenId } = this.text_encoder.config;
+    const processor = this.processor.image_processor;
+    if (!vision_config || !processor || imageTokenId === undefined || !Number.isInteger(imageTokenId)) return;
+    const config = qwenImage21VisionConfig(vision_config, processor.image_mean, processor.image_std);
+    if (processor.patch_size !== config.patchSize || processor.merge_size !== config.spatialMergeSize) {
+      throw new Error("Qwen-Image processor and vision tower disagree on the patch grid");
+    }
+    const files = { ...this.text_encoder.source, select: () => visionWeightNames(config) };
+    const tower = this.component("text_encoder", (context, reads) =>
+      readComponentWeights({ ...files, reads }, "text_encoder", source =>
+        loadQwenImage21VisionEncoder(context, source, config)), encoder => encoder.dispose());
+    return { config, imageTokenId, files, tower };
   }
 
   #createTextEncoder() {
@@ -240,14 +237,10 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
       ({ outputs: states.map(t => context.fromGpuBuffer(t.buffer, t)) });
     if (gguf) {
       const mapWeights: GgufWeightMapper = reader => qwenTextGgufMap(reader, c);
-      const encoder = this.textEncoder(async reads => {
-        const rows = await loadGgufEmbeddings(gguf, c.vocab_size, c.hidden_size, reads, mapWeights);
-        // GGUF replaces the language layers only. Prepare the vision tower from the snapshot.
-        if (this.cpuPlacement && this.#vision) await readComponentWeights({ ...this.#visionFiles, reads }, "text_encoder", async () => {});
-        return rows;
-      }, (context, reads) => loadKernelGgufFile(context, gguf, mapWeights, { reads }), destroyGgufWeights);
+      const encoder = this.textEncoder(reads => loadGgufEmbeddings(gguf, c.vocab_size, c.hidden_size, reads, mapWeights),
+        (context, reads) => loadKernelGgufFile(context, gguf, mapWeights, { reads }), destroyGgufWeights);
       return {
-        preload: encoder.preload,
+        preload: () => encoder.preload(this.#vision?.files),
         encode: (prompts: Qwen3VLTextPrompt[], states: KernelGpuTensor[]) => encoder.run(({ dense, quant }, context) =>
           new Qwen3VLTextEncoder(context, c, dense, quant).encodeResident(prompts, group, destinations(context, states))),
       };
@@ -255,7 +248,7 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
     const encoder = this.streamedTextEncoder();
     return {
       preload: () => encoder.preload(
-        reads => loadQwen3VLEmbeddings({ ...source, reads }, c, { vision: !!this.#vision }),
+        reads => loadQwen3VLEmbeddings({ ...source, reads }, c, { vision: this.#vision?.files.select }),
         (context, layers, reads) => loadQwen3VLLayers(context, { ...source, reads }, c, layers, group)),
       encode: (prompts: Qwen3VLTextPrompt[], states: KernelGpuTensor[]) => encoder.run((context, layers, reads) =>
         encodeQwen3VLTextStreamed(context, { ...source, reads }, c, prompts, group, destinations(context, states), layers)),
@@ -264,7 +257,7 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
 
   async #preload(): Promise<void> {
     await this.#text.preload();
-    if (this.#vision) await this.#residentVision.preload(this.#visionFiles);
+    if (this.#vision) await this.#vision.tower.preload(this.#vision.files);
     if (this.cpuPlacement) {
       const { source, config } = this.transformer;
       const shapes = qwenImage21TransformerWeightShapes(config);
@@ -445,9 +438,10 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
     const edit = new QwenImage21Conditions(this.context, images, resolution, vae.model.config);
     try {
       this.stage(options, "vae_encoder");
-      await edit.encode(vae, this.#vision!.config, run => {
+      const { config, tower } = this.#vision!;
+      await edit.encode(vae, config, run => {
         this.stage(options, "vision_encoder");
-        return this.#residentVision.run(run);
+        return tower.run(run);
       });
       return edit;
     } catch (error) {
