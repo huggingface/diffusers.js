@@ -10,6 +10,7 @@
 
 import { bf16BytesToFloat32 } from "../../utils/dtypes/float.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
+import { loadKernels } from "../../kernels/pinned-kernel.ts";
 import { WeightStream } from "../../utils/weights/stream.ts";
 import { packedBf16 } from "../../loaders/bf16.ts";
 import { checkedWeightDtype } from "../../loaders/component-weights.ts";
@@ -33,7 +34,7 @@ export type VisionParameters = Qwen35VisionParameters<KernelGpuTensor, VisionLin
 
 export function loadQwenImage21VisionEncoder(context: KernelContext, source: ShardedSafeTensors, config: QwenImage21VisionConfig) {
   return withComponentContext(context, async () => {
-    const [parameters, ops] = await loadWithKernels(readVisionParameters(context, source, config), visionOps);
+    const [parameters, ops] = await loadWithKernels(readVisionParameters(context, source, config), () => loadKernels(visionOps));
     return new QwenImage21VisionEncoder(context, config, parameters, ops);
   });
 }

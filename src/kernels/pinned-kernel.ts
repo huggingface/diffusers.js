@@ -20,16 +20,22 @@ export function pinnedKernel<K extends KernelId>(id: K): Promise<PinnedKernel<K>
   return pending as Promise<PinnedKernel<K>>;
 }
 
-type KernelSource = KernelId | (() => Promise<unknown>);
-type LoadedSource<S extends KernelSource> = S extends KernelId ? PinnedKernel<S>
-  : S extends () => Promise<infer Result> ? Result : never;
+/** Describe kernels as data so bundlers can drop unused groups. */
+export interface KernelGroup { readonly [name: string]: KernelId | KernelGroup }
+export type LoadedKernels<T> = T extends KernelId ? PinnedKernel<T>
+  : T extends KernelGroup ? { [K in keyof T]: LoadedKernels<T[K]> } : never;
 
-/** Load pinned IDs and nested groups together on first use, retrying failed groups. */
-export function kernelGroup<const Sources extends Record<string, KernelSource>>(sources: Sources) {
-  type Handles = { [Name in keyof Sources]: LoadedSource<Sources[Name]> };
-  let group: Promise<Handles> | undefined;
-  return () => group ??= Promise.all(Object.entries(sources).map(async ([name, source]) =>
-    [name, await (typeof source === "string" ? pinnedKernel(source) : source())] as const))
-    .then(entries => Object.fromEntries(entries) as Handles)
-    .catch(error => { group = undefined; throw error; });
+const groups = new WeakMap<KernelGroup, Promise<unknown>>();
+
+/** Share loads by group identity. A failed group can retry without reloading its successful children. */
+export function loadKernels<G extends KernelGroup>(group: G): Promise<LoadedKernels<G>> {
+  let pending = groups.get(group);
+  if (!pending) {
+    pending = Promise.all(Object.entries(group).map(async ([name, source]) =>
+      [name, await (typeof source === "string" ? pinnedKernel(source) : loadKernels(source))] as const))
+      .then(Object.fromEntries)
+      .catch(error => { groups.delete(group); throw error; });
+    groups.set(group, pending);
+  }
+  return pending as Promise<LoadedKernels<G>>;
 }

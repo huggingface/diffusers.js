@@ -6,6 +6,7 @@
 // inference). A stride-2 ConvTranspose1d (a matmul, then the pairs back to frames) predicts the
 // velocity. One graph serves a call's steps; activations are f32 and the BF16 matrices widen exactly.
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
+import { loadKernels } from "../../kernels/pinned-kernel.ts";
 import { bf16ProjectionPlan, uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import { timestepEmbedding } from "../embeddings.ts";
@@ -127,7 +128,7 @@ export async function createAceStepDenoiser(gpu: KernelContext, c: AceStepTransf
     throw new Error("AceStepTransformer1DModel input shape mismatch");
   }
   const types = aceStepLayerTypes(c.num_hidden_layers, c.layer_types);
-  const k = await aceStepOps();
+  const k = await loadKernels(aceStepOps);
   const rope = rotaryTables(tokens, c.head_dim, c.rope_theta), mask = slidingWindowMask(tokens, c.sliding_window);
   const one = { data: Float32Array.of(1), shape: [1] };
   const graph = await compileGraph({

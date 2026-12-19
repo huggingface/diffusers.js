@@ -8,7 +8,7 @@ import { sameShape } from "../utils/tensor.ts";
 import { rollbackAndRethrow } from "../utils/cleanup-errors.ts";
 import type { PinnedKernelContracts } from "../kernels/revisions.ts";
 import { openGguf } from "./checkpoints.ts";
-import { GgufPackBatch, PACK_LAYOUTS, packKernelGgufWeight } from "./gguf-pack.ts";
+import { GgufPackBatch, packLayout, packKernelGgufWeight } from "./gguf-pack.ts";
 
 export interface GgufQuantWeight {
   bits: KernelGpuTensor;
@@ -43,7 +43,7 @@ export function checkGgufEntry(
     throw new Error(`${label} GGUF ${name}: expected [${shape}], got [${info.shape}]`);
   }
   // Embedding rows are decoded on the host. A projection can instead use a device pack.
-  const gpuPack = usage === "weight" && PACK_LAYOUTS.get(info.type)?.pack;
+  const gpuPack = usage === "weight" && packLayout(info.type)?.pack;
   if (!gpuPack && !canWidenToF32(info.type)) {
     throw new Error(`${label} GGUF ${name}: unsupported GGML type ${info.typeName}`);
   }
@@ -97,10 +97,11 @@ export async function loadKernelGgufWeightMap(context: KernelContext, source: GG
     for (const [name, targets] of mapped) {
       signal?.throwIfAborted();
       const { type, elementCount } = source.info(name);
-      if (PACK_LAYOUTS.has(type)) {
+      const layout = packLayout(type);
+      if (layout) {
         const blocksPerTarget = elementCount / (32 * targets.length);
         if (!Number.isInteger(blocksPerTarget)) throw new Error(`GGUF ${name}: projections must span whole blocks`);
-        const pack = await packKernelGgufWeight(context, batch, source, name, signal);
+        const pack = await packKernelGgufWeight(context, batch, source, name, layout, signal);
         owned.push(pack.bits, pack.scales);
         for (const [i, target] of targets.entries()) {
           weights.quant[target] = { ...pack, blockOffset: i * blocksPerTarget };

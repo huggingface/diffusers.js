@@ -1,17 +1,17 @@
 /** The BF16 Qwen3-VL vision tower on the public kernels graph API. */
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import type { KernelGroup, LoadedKernels } from "../../kernels/pinned-kernel.ts";
 import { emitQwen35VisionBlocks, qwen35VisionDeepstackOutput } from "../qwen35-vision/qwen35-vision-blocks.ts";
 import { qwen35VisionGridForSize, qwen35VisionGridShape, qwen35VisionPatchRows, type Qwen35VisionGrid } from "../qwen35-vision/qwen35-vision-geometry.ts";
 import { qwen35VisionPositionEmbeddings, qwen35VisionRotaryTables } from "../qwen35-vision/qwen35-vision-rotary.ts";
 import type { VisionParameters, QwenImage21VisionConfig } from "./qwen-image21-vision.ts";
 
-export const visionOps = kernelGroup({
+export const visionOps = {
   add: "ai.onnx.Add", gelu: "ai.onnx.Gelu", norm: "ai.onnx.LayerNormalization",
   rope: "co.huggingface.RopeApply", biasAdd: "com.microsoft.BiasAdd", attention: "com.xenova.Attention",
   matmul: "com.xenova.GgufLinear", dense: "com.xenova.Linear",
-});
-type VisionOps = Awaited<ReturnType<typeof visionOps>>;
+} satisfies KernelGroup;
+type VisionOps = LoadedKernels<typeof visionOps>;
 
 export interface QwenImage21VisionEncoding<T = Float32Array> {
   readonly grid: Qwen35VisionGrid;

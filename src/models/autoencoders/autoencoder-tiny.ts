@@ -11,7 +11,7 @@ import { loadWithKernels, withComponentContext } from "../../loaders/weight-plan
 import { getPipelineIo } from "../../pipelines/pipeline-runtime.ts";
 import { assertSourceDtype, sourceBytesToFloat32 } from "../../utils/dtypes/float.ts";
 import { ComponentBase, componentReads, readJson, resolvePretrained, resolveSnapshot } from "../../loaders/hub.ts";
-import { kernelGroup, pinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel, type KernelGroup, type LoadedKernels } from "../../kernels/pinned-kernel.ts";
 import { allowedFile } from "../../loaders/registry.ts";
 import { SessionPool } from "../../utils/session-cache.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
@@ -128,20 +128,20 @@ async function loadWeights(context: KernelContext, tiny: AutoencoderTiny, reads:
   }
 }
 
-const loadOps = kernelGroup({ conv: "ai.onnx.Conv", relu: "ai.onnx.Relu", add: "ai.onnx.Add" });
-const decoderOps = kernelGroup({
+const tinyOps = { conv: "ai.onnx.Conv", relu: "ai.onnx.Relu", add: "ai.onnx.Add" } satisfies KernelGroup;
+const decoderOps = {
   div: "ai.onnx.Div", mul: "ai.onnx.Mul", tanh: "ai.onnx.Tanh",
   resize: "ai.onnx.Resize",
-});
+} satisfies KernelGroup;
 
-type Ops = Awaited<ReturnType<typeof loadOps>>;
+type Ops = LoadedKernels<typeof tinyOps>;
 type Part = "encode" | "decode" | "decodeRgb8" | "decodeRgba8";
 type TinyGraph = Awaited<ReturnType<typeof compile>>;
 
 async function compile(config: AutoencoderTinyConfig, ops: Ops, weights: Record<string, KernelGpuTensor>,
   context: KernelContext, part: Part, height: number, width: number) {
   const [layers, shuffle, pack] = await Promise.all([
-    part === "encode" ? pinnedKernel("ai.onnx.SpaceToDepth") : decoderOps(),
+    part === "encode" ? pinnedKernel("ai.onnx.SpaceToDepth") : loadKernels(decoderOps),
     part !== "encode" && config.scale_factor_spatial === 16 ? pinnedKernel("ai.onnx.DepthToSpace") : undefined,
     part === "decodeRgb8" || part === "decodeRgba8" ? pinnedKernel("com.xenova.PackImagePixels") : undefined,
   ]);
@@ -221,7 +221,7 @@ export class AutoencoderTinyCoder {
 
   static load(context: KernelContext, tiny: AutoencoderTiny, reads?: ReadCounter, decodeOnly = false): Promise<AutoencoderTinyCoder> {
     return withComponentContext(context, async () => {
-      const [weights, ops] = await loadWithKernels(loadWeights(context, tiny, reads, decodeOnly), loadOps);
+      const [weights, ops] = await loadWithKernels(loadWeights(context, tiny, reads, decodeOnly), () => loadKernels(tinyOps));
       return new AutoencoderTinyCoder(context, tiny.config, weights, ops);
     });
   }

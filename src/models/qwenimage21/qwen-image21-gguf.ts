@@ -1,6 +1,6 @@
 import type { GGUFTensorIndex } from "../../utils/gguf/reader.ts";
 import { sameShape } from "../../utils/tensor.ts";
-import { PACK_LAYOUTS } from "../../loaders/gguf-pack.ts";
+import { packLayout } from "../../loaders/gguf-pack.ts";
 import { checkGgufEntry, GGUF_EMBEDDING, type GgufWeightMap } from "../../loaders/gguf-weights.ts";
 import { qwen3VLDecoderShapes, type Qwen3VLTextConfig } from "../text_encoders/qwen3_vl.ts";
 
@@ -23,7 +23,7 @@ export function qwenImage21GgufMap(source: GGUFTensorIndex, shapes: Readonly<Rec
     }
     const [rows, width] = shape;
     const info = checkGgufEntry(source, key, [2 * rows, width], "Qwen");
-    if (!PACK_LAYOUTS.has(info.type)) throw new Error(`Qwen GGUF ${key}: dense fused gate/up is not supported`);
+    if (!packLayout(info.type)) throw new Error(`Qwen GGUF ${key}: dense fused gate/up is not supported`);
     mapped.set(key, [gate, up]);
   }
   return mapped;

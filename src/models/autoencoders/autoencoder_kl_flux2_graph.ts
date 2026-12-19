@@ -1,19 +1,19 @@
 /** The FLUX autoencoder (FLUX.2 and FLUX.3 decode; Kandinsky ImageSR also encodes with FLUX.1's).
  * All layouts, including the four disjoint upsample phases, execute as a single reusable kernels graph. */
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { kernelGroup, pinnedKernel, type PinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel, type KernelGroup, type LoadedKernels, type PinnedKernel } from "../../kernels/pinned-kernel.ts";
 import { attentionScale, flashAttentionKTile, flashAttentionQueryTile } from "../attention.ts";
 import { computeDtype, type ComputeOptions } from "../../utils/device.ts";
 import { conv2dPlan, midBlockAttention, type Upsampler,
   type Flux2ConvWeights, type Flux2GroupNormWeights } from "./autoencoder_kl_flux2_kernels.ts";
 
-export const fluxVaeOps = kernelGroup({
+export const fluxVaeOps = {
   conv: "com.xenova.Conv2d", norm: "com.microsoft.GroupNorm", axpy: "com.xenova.Axpy", transpose: "ai.onnx.Transpose",
-});
-export type FluxVaeOps = Awaited<ReturnType<typeof fluxVaeOps>>;
+} satisfies KernelGroup;
+export type FluxVaeOps = LoadedKernels<typeof fluxVaeOps>;
 
-const softmaxOps = kernelGroup({ gemm: "ai.onnx.Gemm", softmax: "com.xenova.RowSoftmaxInPlace" });
-const patchOps = kernelGroup({ mul: "ai.onnx.Mul", add: "ai.onnx.Add" });
+const softmaxOps = { gemm: "ai.onnx.Gemm", softmax: "com.xenova.RowSoftmaxInPlace" } satisfies KernelGroup;
+const patchOps = { mul: "ai.onnx.Mul", add: "ai.onnx.Add" } satisfies KernelGroup;
 
 export interface Flux2VaeResnetW {
   norm1: Flux2GroupNormWeights;
@@ -84,7 +84,7 @@ async function midBlockOps(model: FluxVaeGraphModel, pixels: number, encoder?: F
   const mode = midBlockAttention(dtype, model.halfPrecisionQk, channels, pixels);
   if (mode === "flash") return { attention: await pinnedKernel("com.xenova.Attention") };
   const [ops, cast] = await Promise.all([
-    softmaxOps(), mode === "float32" && dtype === "float16" ? pinnedKernel("ai.onnx.Cast") : undefined,
+    loadKernels(softmaxOps), mode === "float32" && dtype === "float16" ? pinnedKernel("ai.onnx.Cast") : undefined,
   ]);
   return { ...ops, cast, mode };
 }
@@ -117,7 +117,7 @@ export async function compileFluxVae(model: FluxVaeGraphModel, input: KernelGpuT
   if (!w.bn) throw new Error("This autoencoder has no latent batch norm to unpack FLUX.2 latents with");
   const { mean, std, channelsLast } = w.bn;
   const [patches, decoder, rgb] = await Promise.all([
-    channelsLast ? patchOps() : pinnedKernel("com.xenova.UnpatchifyLatents"),
+    channelsLast ? loadKernels(patchOps) : pinnedKernel("com.xenova.UnpatchifyLatents"),
     output === "rgb" ? decoderOps(model, size) : undefined,
     output === "rgb" ? pinnedKernel("com.xenova.PackImagePixels") : undefined,
   ]);

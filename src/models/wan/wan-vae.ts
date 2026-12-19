@@ -7,7 +7,7 @@
  * `scale_factor_temporal` of them. Activations are `[1, channels, frames, height, width]`. */
 import { compileGraph, type KernelGpuTensor, type KernelGraph, type KernelGraphBuilder, type KernelSymbolicTensor as Tensor } from "@huggingface/kernels";
 import { vaeWeightInventory } from "../qwenimage21/qwen-image21-vae-config.ts";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup, type LoadedKernels } from "../../kernels/pinned-kernel.ts";
 import { readVaeOutput, vaeLayers, type VaeKernels } from "../autoencoders/vae-layers.ts";
 
 /** `vae/config.json`; the entries after `latents_std` are absent from configs saved before Diffusers had them. */
@@ -56,7 +56,7 @@ export function wanVaeDecoderWeightShapes(c: WanVaeConfig): Record<string, reado
   return shapes;
 }
 
-const temporalOps = kernelGroup({ concat: "ai.onnx.Concat", slice: "ai.onnx.Slice" });
+const temporalOps = { concat: "ai.onnx.Concat", slice: "ai.onnx.Slice" } satisfies KernelGroup;
 
 export class WanVaeDecoder {
   readonly #kernels: VaeKernels;
@@ -92,7 +92,7 @@ export class WanVaeDecoder {
       // Release the first latent frame's graph before compiling the one that replaces it.
       this.#graph?.graph.destroy();
       this.#graph = undefined;
-      const temporal = await temporalOps();
+      const temporal = await loadKernels(temporalOps);
       const graph = await compileGraph({ context: this.#kernels.context, scratchPooling: "capacity", precomputeConstants: false, inputs: {
         latents: { dtype: "float32", shape: [1, c.z_dim, 1, this.#height, this.#width] },
       } }, (g, { latents }) => ({ video: this.#emit(g, latents, first, temporal) }));
@@ -105,7 +105,7 @@ export class WanVaeDecoder {
   }
 
   /** The decoder over one latent frame; the temporal upsamplers start at the second. */
-  #emit(g: KernelGraphBuilder, latents: Tensor, first: boolean, { concat, slice }: Awaited<ReturnType<typeof temporalOps>>): Tensor {
+  #emit(g: KernelGraphBuilder, latents: Tensor, first: boolean, { concat, slice }: LoadedKernels<typeof temporalOps>): Tensor {
     const c = this.#config, { context, ops } = this.#kernels;
     const { weight, add, norm: norm4, attention } = vaeLayers(g, this.#kernels, wanVaeDecoderWeightShapes(c));
     const like = (x: Tensor, shape: readonly number[]): Tensor => x.view({ shape });

@@ -1,22 +1,22 @@
 import type { KernelGpuTensor, KernelGraphBuilder, KernelSymbolicTensor } from "@huggingface/kernels";
-import { kernelGroup, pinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { ggufProjections, projectionOps } from "../projections.ts";
 import type { GgufQuantWeight } from "../../loaders/gguf-weights.ts";
 import type { LoraGpuLayers } from "../../loaders/lora-weights.ts";
 
-const layers = kernelGroup({
+const layers = {
   euler: "com.xenova.FlowMatchEulerStep",
   attention: "com.xenova.Attention", causal: "ai.onnx.Attention", transpose: "ai.onnx.Transpose",
   silu: "ai.onnx.Swish", siluMul: "com.xenova.SiLUMul",
   tanh: "ai.onnx.Tanh", gelu: "ai.onnx.Gelu", layerNorm: "ai.onnx.LayerNormalization",
   rms: "co.huggingface.RMSNorm", rope: "co.huggingface.RopeApply", copy: "com.xenova.StridedCopy",
   rowScale: "com.xenova.RowGroupScale", gatedAdd: "com.xenova.RowGroupGatedAdd",
-});
+} satisfies KernelGroup;
 
 export async function transformerOps(weights: Readonly<Record<string, KernelGpuTensor>>, quant: Readonly<Record<string, GgufQuantWeight>>,
   condition: boolean) {
   const [ops, projections, concat] = await Promise.all([
-    layers(), projectionOps(weights, quant), condition ? pinnedKernel("ai.onnx.Concat") : undefined,
+    loadKernels(layers), projectionOps(weights, quant), condition ? pinnedKernel("ai.onnx.Concat") : undefined,
   ]);
   return { ...ops, ...projections, concat };
 }

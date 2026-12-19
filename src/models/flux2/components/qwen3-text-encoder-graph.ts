@@ -1,15 +1,15 @@
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { kernelGroup } from "../../../kernels/pinned-kernel.ts";
+import type { KernelGroup, LoadedKernels } from "../../../kernels/pinned-kernel.ts";
 import { attentionScale } from "../../attention.ts";
 import type { Qwen3TextEncoderConfig, Qwen3TextLayerWeights } from "./qwen3-text-encoder-gpu.ts";
 
-export const qwen3TextOps = kernelGroup({
+export const qwen3TextOps = {
   linear: "com.xenova.AffineMatMul", embed: "com.xenova.AffineEmbedding",
   attention: "com.xenova.Attention", axpy: "com.xenova.Axpy",
   rms: "co.huggingface.RMSNorm", rope: "co.huggingface.RopeApply",
   siluMul: "com.xenova.SiLUMul", copy: "com.xenova.StridedCopy",
-});
-export type Qwen3TextOps = Awaited<ReturnType<typeof qwen3TextOps>>;
+} satisfies KernelGroup;
+export type Qwen3TextOps = LoadedKernels<typeof qwen3TextOps>;
 
 export interface Qwen3TextEncoderGraphModel {
   readonly config: Qwen3TextEncoderConfig;

@@ -4,6 +4,7 @@
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { Tokenizer } from "@huggingface/tokenizers";
 import type { PrefixCache } from "../../hooks/prefix_cache.ts";
+import { loadKernels } from "../../kernels/pinned-kernel.ts";
 import {
   ComponentBase, componentReads, readJson, readOptionalJson, resolveSingleFile, resolveSnapshot, type FromPretrainedOptions,
 } from "../../loaders/hub.ts";
@@ -260,7 +261,7 @@ export function qwen3VLNf4Plan(config: Qwen3VLTextConfig, layerCount: number) {
 }
 
 export async function loadQwen3VLNf4(context: KernelContext, files: ComponentWeightFiles, config: Qwen3VLTextConfig, layerCount: number) {
-  const { bnb4 } = await nf4Ops();
+  const { bnb4 } = await loadKernels(nf4Ops);
   const plan = qwen3VLNf4Plan(config, layerCount);
   const weights = await readComponentWeights(files, "text_encoder", source => loadNf4Weights(context, source, plan, bnb4));
   return new Qwen3VLTextEncoder(context, config, weights.dense, weights.quant, bnb4);

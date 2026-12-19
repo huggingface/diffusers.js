@@ -11,7 +11,7 @@
 // shape; one before them computes what depends on the prompt alone.
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { assertSourceDtype, sourceBytesToFloat32 } from "../../utils/dtypes/float.ts";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup, type LoadedKernels } from "../../kernels/pinned-kernel.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, requireWeight, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
 import { upsampleParityFilters } from "../upsampling.ts";
@@ -67,16 +67,16 @@ export function loadDreamLiteUNet(context: KernelContext, files: ComponentWeight
 
 const GEGLU_BIAS = ".ff.net.0.proj.bias";
 
-const ops = kernelGroup({
+const ops = {
   conv: "ai.onnx.Conv", groupNorm: "com.microsoft.GroupNorm", layerNorm: "ai.onnx.LayerNormalization", rms: "co.huggingface.RMSNorm",
   matmul: "com.xenova.GgufLinear", attention: "com.xenova.Attention", transpose: "ai.onnx.Transpose", concat: "ai.onnx.Concat",
   resize: "ai.onnx.Resize", add: "ai.onnx.Add", swish: "ai.onnx.Swish", slice: "ai.onnx.Slice", shuffle: "ai.onnx.DepthToSpace",
-});
+} satisfies KernelGroup;
 
 type Tensor = KernelSymbolicTensor;
 type HostTensor = { data: Float32Array; shape: number[] };
 
-type Kernels = Awaited<ReturnType<typeof ops>>;
+type Kernels = LoadedKernels<typeof ops>;
 
 /** The UNet's layers over graph `g`, each named by its weights' prefix. */
 function unetLayers(g: KernelGraphBuilder, k: Kernels, c: DreamLiteUNetModel["config"], weights: Readonly<Record<string, KernelGpuTensor>>) {
@@ -153,7 +153,7 @@ export async function createDreamLiteDenoiser(gpu: KernelContext, model: DreamLi
   // The timestep sinusoid is as wide as the first block, its embedding four times that.
   const timeChannels = down[0].out, timeEmbedDim = 4 * timeChannels;
   if (!Number.isInteger(tokens) || tokens <= 0) throw new Error("DreamLiteUNetModel input shape mismatch");
-  const k = await ops(), kvHeads = c.num_kv_heads;
+  const k = await loadKernels(ops), kvHeads = c.num_kv_heads;
 
   // The text states' projection, and from it each cross-attention's keys and values, depend on the
   // prompt alone: a graph of their own computes them once for a call's steps.

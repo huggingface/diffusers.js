@@ -4,6 +4,7 @@
 // first token is the timbre embedding. With one unpadded prompt, packing the three is concatenation:
 // lyrics, timbre, prompt.
 import { compileGraph, type KernelContext, type KernelGpuTensor } from "@huggingface/kernels";
+import { loadKernels } from "../../kernels/pinned-kernel.ts";
 import { qwen3LayerShapes } from "../text_encoders/qwen3.ts";
 import { bf16ProjectionPlan, uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
@@ -76,7 +77,7 @@ export async function encodeAceStepConditions(context: KernelContext, c: AceStep
   const h = c.hidden_size, textDim = c.text_hidden_dim, timbreDim = c.timbre_hidden_dim;
   const textSeq = text.length / textDim, lyricSeq = lyrics.length / textDim, frames = reference.length / timbreDim;
   for (const seq of [textSeq, lyricSeq, frames]) if (!Number.isInteger(seq) || seq <= 0) throw new Error("AceStepConditionEncoder input shape mismatch");
-  const k = await aceStepOps();
+  const k = await loadKernels(aceStepOps);
   const graph = await compileGraph({
     context, precomputeConstants: false, inputs: {
       text: { dtype: "float32", shape: [textSeq, textDim] }, lyrics: { dtype: "float32", shape: [lyricSeq, textDim] },

@@ -4,16 +4,16 @@
 import type { KernelGpuTensor, KernelGraphBuilder, KernelSymbolicTensor } from "@huggingface/kernels";
 import { sourceBytesToFloat32 } from "../../utils/dtypes/float.ts";
 import type { ShardedSafeTensors } from "../../utils/safetensors/sharded-reader.ts";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import type { KernelGroup, LoadedKernels } from "../../kernels/pinned-kernel.ts";
 import type { Qwen3AttentionNames } from "../text_encoders/qwen3.ts";
 import { checkedWeightDtype, requireWeight } from "../../loaders/component-weights.ts";
 
-export const aceStepOps = kernelGroup({
+export const aceStepOps = {
   matmul: "com.xenova.GgufLinear", gemm: "ai.onnx.Gemm", add: "ai.onnx.Add", mul: "ai.onnx.Mul", swish: "ai.onnx.Swish",
   rms: "co.huggingface.RMSNorm", rope: "co.huggingface.RopeApply", attention: "com.xenova.Attention",
   maskedAttention: "ai.onnx.Attention", concat: "ai.onnx.Concat", transpose: "ai.onnx.Transpose",
-});
-export type AceStepOps = Awaited<ReturnType<typeof aceStepOps>>;
+} satisfies KernelGroup;
+export type AceStepOps = LoadedKernels<typeof aceStepOps>;
 export type Tensor = KernelGpuTensor | KernelSymbolicTensor;
 export type HostTensor = { data: Float32Array; shape: number[] };
 type Rotary = { cos: HostTensor; sin: HostTensor };

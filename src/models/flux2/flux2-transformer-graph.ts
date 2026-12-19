@@ -1,20 +1,20 @@
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { kernelGroup, pinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { attentionScale } from "../attention.ts";
 import { denseF16PackedTiles } from "./kernels/com.xenova/dense-f16-packed-tiles.ts";
 import type { Flux2TransformerPolicy } from "./flux2-runtime-policy.ts";
 
-const layers = kernelGroup({
+const layers = {
   linear: "com.xenova.AffineMatMul", axpy: "com.xenova.Axpy",
   attention: "com.xenova.Attention", dense: "com.xenova.DenseMatMul",
   norm: "com.xenova.LayerNormModulate", rope: "com.xenova.RMSNormRopeColumns",
   gate: "co.huggingface.GatedMlpActivation", copy: "com.xenova.StridedCopy",
   swish: "ai.onnx.Swish", cast: "ai.onnx.Cast", identity: "ai.onnx.Identity",
   concat: "ai.onnx.Concat", matmul: "com.xenova.GgufLinear",
-});
+} satisfies KernelGroup;
 
 export async function denoiserOps(needsGemm: boolean) {
-  const [ops, gemm] = await Promise.all([layers(), needsGemm ? pinnedKernel("ai.onnx.Gemm") : undefined]);
+  const [ops, gemm] = await Promise.all([loadKernels(layers), needsGemm ? pinnedKernel("ai.onnx.Gemm") : undefined]);
   return { ...ops, gemm };
 }
 export type FluxDenoiserOps = Awaited<ReturnType<typeof denoiserOps>>;

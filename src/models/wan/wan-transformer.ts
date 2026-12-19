@@ -23,25 +23,25 @@
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraph, type KernelGraphBuilder, type KernelSymbolicTensor,
   type KernelTensorSpec } from "@huggingface/kernels";
 import type { ShardedSafeTensors } from "../../utils/safetensors/sharded-reader.ts";
-import { kernelGroup, pinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { timestepEmbedding } from "../embeddings.ts";
 import { requireWeight } from "../../loaders/component-weights.ts";
 import { rollbackAndRethrow } from "../../utils/cleanup-errors.ts";
 
-const layers = kernelGroup({
+const layers = {
   add: "ai.onnx.Add", gelu: "ai.onnx.Gelu",
   gemm: "ai.onnx.Gemm", transpose: "ai.onnx.Transpose", layerNorm: "ai.onnx.LayerNormalization",
   rms: "co.huggingface.RMSNorm", rope: "co.huggingface.RopeApply", attention: "com.xenova.Attention",
   gatedAdd: "com.xenova.RowGroupGatedAdd", silu: "ai.onnx.Swish",
   modulate: "com.xenova.LayerNormModulate",
-});
-const cacheOps = kernelGroup({
+} satisfies KernelGroup;
+const cacheOps = {
   copy: "com.xenova.StridedCopy", sub: "ai.onnx.Sub", reduceL1: "ai.onnx.ReduceL1",
-});
+} satisfies KernelGroup;
 async function wanOps({ stepDtype, half }: WanTransformerWeights) {
   const [ops, cast, matmul] = await Promise.all([
-    layers(),
+    loadKernels(layers),
     stepDtype === "float16" ? pinnedKernel("ai.onnx.Cast") : undefined,
     half ? pinnedKernel("com.xenova.GgufLinear") : undefined,
   ]);
@@ -382,7 +382,7 @@ export class WanTransformer {
     const c = this.#config, D = this.#dim, heads = c.num_attention_heads, hd = c.attention_head_dim, L = this.#tokens, R = this.#contextRows;
     const [pt, ph, pw] = c.patch_size, cache = this.#cache, { cos, sin } = this.#rope;
     const dtype = this.#weights.stepDtype;
-    const [ops, reuse] = await Promise.all([wanOps(this.#weights), cache ? cacheOps() : undefined]);
+    const [ops, reuse] = await Promise.all([wanOps(this.#weights), cache ? loadKernels(cacheOps) : undefined]);
     const inputs: Record<string, KernelTensorSpec> = { modulation: { dtype: "float32", shape: [6 * c.num_layers + 2, D] } };
     if (part !== "skip") inputs.context = { dtype: "float32", shape: [R, D] };
     const F = this.#frames, H = this.#height, W = this.#width;

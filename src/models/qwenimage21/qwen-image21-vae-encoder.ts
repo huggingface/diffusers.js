@@ -7,11 +7,11 @@
  * block with its global attention, and `quant_conv`. Latents are the posterior mode,
  * the first `z_dim` channels. */
 import { compileGraph, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { vaeLayers, type VaeKernels } from "../autoencoders/vae-layers.ts";
 import { qwenImage21VaeEncoderChannels, qwenImage21VaeEncoderWeightShapes, type QwenImage21VaeConfig } from "./qwen-image21-vae-config.ts";
 
-const encoderOps = kernelGroup({ mean: "ai.onnx.ReduceMean", concat: "ai.onnx.Concat", slice: "ai.onnx.Slice" });
+const encoderOps = { mean: "ai.onnx.ReduceMean", concat: "ai.onnx.Concat", slice: "ai.onnx.Slice" } satisfies KernelGroup;
 
 export class QwenImage21VaeEncoder {
   readonly #kernels: VaeKernels;
@@ -33,7 +33,7 @@ export class QwenImage21VaeEncoder {
     if (height % factor || width % factor || size !== c.in_channels! * height * width) {
       throw new Error(`Qwen-Image VAE encoder input must be [${c.in_channels}, H, W] with H and W multiples of ${factor}`);
     }
-    const { mean, concat, slice } = await encoderOps();
+    const { mean, concat, slice } = await loadKernels(encoderOps);
     const padding: KernelGpuTensor[] = [];
     try {
       const input = { dtype: "float32", shape: [1, c.in_channels!, height, width] } as const;

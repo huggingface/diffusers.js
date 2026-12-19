@@ -7,13 +7,13 @@
 // a component offloaded between stages takes its context with it. Each stage wraps the buffers on
 // the context it runs on.
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { RawImage } from "../../utils/raw-image.ts";
 
-const ops = kernelGroup({
+const ops = {
   slice: "ai.onnx.Slice", resize: "ai.onnx.Resize", clip: "ai.onnx.Clip", mul: "ai.onnx.Mul", add: "ai.onnx.Add",
   div: "ai.onnx.Div", transpose: "ai.onnx.Transpose", cast: "ai.onnx.Cast", axpy: "com.xenova.Axpy", copy: "com.xenova.StridedCopy",
-});
+} satisfies KernelGroup;
 /** ONNX's TensorProto enum value for uint8. */
 const UINT8 = 2;
 
@@ -122,7 +122,7 @@ export class ImageTiles {
 
   /** Tile `i`'s encoder input on `context`: its source pixels resized to the network's size, in [-1, 1]. */
   async pixels(context: KernelContext, i: number): Promise<KernelGpuTensor> {
-    const k = await ops(), L = this.#tile, size = this.#size;
+    const k = await loadKernels(ops), L = this.#tile, size = this.#size;
     const top = this.#rows[Math.floor(i / this.#cols.length)]!, left = this.#cols[i % this.#cols.length]!;
     const source = wrap(context, this.#source, this.#source.shape);
     const pixels = wrap(context, this.#planes[0], [3, size, size]);
@@ -144,7 +144,7 @@ export class ImageTiles {
 
   /** Blend tile `i`'s decoded image (in `decoded`): clamped to [-1, 1], weighted by its window, added to the canvas. */
   async blend(context: KernelContext, i: number): Promise<void> {
-    const k = await ops(), size = this.#size, plane = size * size;
+    const k = await loadKernels(ops), size = this.#size, plane = size * size;
     const row = Math.floor(i / this.#cols.length), col = i % this.#cols.length;
     const top = this.#rows[row]! * this.#factor, left = this.#cols[col]! * this.#factor;
     const [, canvasH, canvasW] = this.#canvas.shape as [number, number, number];
@@ -173,7 +173,7 @@ export class ImageTiles {
    * half of that plus the weight sum.
    */
   async image(context: KernelContext): Promise<RawImage> {
-    const k = await ops(), size = this.#size;
+    const k = await loadKernels(ops), size = this.#size;
     const height = this.#height * this.#factor, width = this.#width * this.#factor;
     const sums = (starts: readonly number[], windows: Float64Array[], length: number) => {
       const sum = new Float64Array(length);

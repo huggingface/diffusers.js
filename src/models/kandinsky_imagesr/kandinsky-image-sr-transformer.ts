@@ -15,7 +15,7 @@ import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymb
 import type { GGUFRangeReader } from "../../utils/gguf/range-reader.ts";
 import { buildRopeTables } from "../embeddings.ts";
 import { attentionScale } from "../attention.ts";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import { bf16ProjectionPlan, uploadWeights } from "../../loaders/upload-weights.ts";
 import { openGguf } from "../../loaders/checkpoints.ts";
@@ -127,11 +127,11 @@ export async function loadKandinskyImageSRTransformer(context: KernelContext, so
   }, { reads, halfAsFloat32: true });
 }
 
-const ops = kernelGroup({
+const ops = {
   gemm: "ai.onnx.Gemm", matmul: "com.xenova.GgufLinear", add: "ai.onnx.Add", mul: "ai.onnx.Mul", div: "ai.onnx.Div",
   transpose: "ai.onnx.Transpose", norm: "com.xenova.LayerNormModulate", attention: "com.xenova.Attention", axpy: "com.xenova.Axpy",
   swish: "ai.onnx.Swish", rope: "com.xenova.RMSNormRopeColumns",
-});
+} satisfies KernelGroup;
 type Tensor = KernelGpuTensor | KernelSymbolicTensor;
 
 /** One call's step: a baked timestep row, the flow time the correction uses, and the autoencoder's
@@ -150,7 +150,7 @@ export interface KandinskyImageSRStep {
  */
 export async function createKandinskyImageSRTransformer(context: KernelContext, c: KandinskyImageSRTransformerConfig,
   weights: GgufWeights) {
-  const k = await ops();
+  const k = await loadKernels(ops);
   const { shapes } = kandinskyImageSRTransformerWeightPlan(c);
   const [, ph, pw] = c.patch_size as [number, number, number];
   const latentH = c.baked_latent_size, latentW = c.baked_latent_size;

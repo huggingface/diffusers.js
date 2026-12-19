@@ -1,9 +1,6 @@
 // GGML block decoders, based on llama.cpp (see LICENSE.ggml).
 import { float16BitsToFloat32 } from "../dtypes/float.ts";
-import {
-  KMASK_IQ2XS, KSIGNS_IQ2XS,
-  IQ1S_GRID, IQ2XXS_GRID, IQ2XS_GRID, IQ2S_GRID, IQ3XXS_GRID, IQ3S_GRID,
-} from "./iq-grids.ts";
+import { iq1sGrid, iq2xxsGrid, iq2xsGrid, iq2xsSigns, iq2sGrid, iq3xxsGrid, iq3sGrid } from "./iq-grids.ts";
 import { GGUFError } from "./gguf-error.ts";
 import { ggmlBlockLayout, Q8_0_BLOCK_ELEMENTS } from "./block-layout.ts";
 import { GGML_TYPE } from "./ggml-types.ts";
@@ -376,6 +373,7 @@ const IQ1_DELTA = 0.125;
 // llama.cpp `dequantize_row_iq1_s`.
 export function dequantizeIQ1_SBlocks(bytes: Uint8Array): Float32Array {
   const { blocks, stride, elements, view, out } = decodeBuffer(bytes, "IQ1_S");
+  const grid = iq1sGrid();
   for (let b = 0; b < blocks; ++b) {
     const base = b * stride;
     const d = float16BitsToFloat32(view.getUint16(base, true));
@@ -388,7 +386,7 @@ export function dequantizeIQ1_SBlocks(bytes: Uint8Array): Float32Array {
       const delta = (qh & 0x8000) ? -IQ1_DELTA : IQ1_DELTA;
       for (let l = 0; l < 4; ++l) {
         const g = (bytes[qsBase + 4 * ib + l] | (((qh >> (3 * l)) & 7) << 8)) * 8;
-        for (let j = 0; j < 8; ++j) out[y++] = dl * (IQ1S_GRID[g + j] + delta);
+        for (let j = 0; j < 8; ++j) out[y++] = dl * (grid[g + j] + delta);
       }
     }
   }
@@ -401,6 +399,7 @@ export function dequantizeIQ1_SBlocks(bytes: Uint8Array): Float32Array {
 // dequant = dl * (grid + delta). Ported from llama.cpp `dequantize_row_iq1_m`.
 export function dequantizeIQ1_MBlocks(bytes: Uint8Array): Float32Array {
   const { blocks, stride, elements, view, out } = decodeBuffer(bytes, "IQ1_M");
+  const grid = iq1sGrid();
   for (let b = 0; b < blocks; ++b) {
     const base = b * stride;
     const scBase = base + 48; // 8 scale bytes = 4 u16
@@ -430,7 +429,7 @@ export function dequantizeIQ1_MBlocks(bytes: Uint8Array): Float32Array {
       for (let l = 0; l < 4; ++l) {
         const dl = l < 2 ? dl1 : dl2;
         const g = idx[l] * 8;
-        for (let j = 0; j < 8; ++j) out[y++] = dl * (IQ1S_GRID[g + j] + delta[l]);
+        for (let j = 0; j < 8; ++j) out[y++] = dl * (grid[g + j] + delta[l]);
       }
     }
   }
@@ -445,6 +444,8 @@ export function dequantizeIQ1_MBlocks(bytes: Uint8Array): Float32Array {
 // the 256-entry grid, aux32[1] packs 4x 7-bit sign indices + a 4-bit scale in its top nibble.
 export function dequantizeIQ2_XXSBlocks(bytes: Uint8Array): Float32Array {
   const { blocks, stride, elements, view, out } = decodeBuffer(bytes, "IQ2_XXS");
+  const grid = iq2xxsGrid();
+  const signTable = iq2xsSigns();
   for (let b = 0; b < blocks; ++b) {
     const base = b * stride;
     const d = float16BitsToFloat32(view.getUint16(base, true));
@@ -455,8 +456,8 @@ export function dequantizeIQ2_XXSBlocks(bytes: Uint8Array): Float32Array {
       const db = d * (0.5 + (a1 >>> 28)) * 0.25;
       for (let l = 0; l < 4; ++l) {
         const g = ((a0 >>> (8 * l)) & 0xff) * 8;
-        const signs = KSIGNS_IQ2XS[(a1 >>> (7 * l)) & 127];
-        for (let j = 0; j < 8; ++j) out[y++] = db * IQ2XXS_GRID[g + j] * ((signs & KMASK_IQ2XS[j]) ? -1 : 1);
+        const signs = signTable[(a1 >>> (7 * l)) & 127];
+        for (let j = 0; j < 8; ++j) out[y++] = db * grid[g + j] * (signs & (1 << j) ? -1 : 1);
       }
     }
   }
@@ -467,6 +468,8 @@ export function dequantizeIQ2_XXSBlocks(bytes: Uint8Array): Float32Array {
 // 512-entry grid + 7-bit sign index) and a packed (lo,hi) 4-bit scale pair.
 export function dequantizeIQ2_XSBlocks(bytes: Uint8Array): Float32Array {
   const { blocks, stride, elements, view, out } = decodeBuffer(bytes, "IQ2_XS");
+  const grid = iq2xsGrid();
+  const signTable = iq2xsSigns();
   for (let b = 0; b < blocks; ++b) {
     const base = b * stride;
     const d = float16BitsToFloat32(view.getUint16(base, true));
@@ -479,9 +482,9 @@ export function dequantizeIQ2_XSBlocks(bytes: Uint8Array): Float32Array {
       for (let l = 0; l < 4; ++l) {
         const q = view.getUint16(qsBase + 2 * (4 * ib + l), true);
         const g = (q & 511) * 8;
-        const signs = KSIGNS_IQ2XS[q >> 9];
+        const signs = signTable[q >> 9];
         const dl = db[l >> 1];
-        for (let j = 0; j < 8; ++j) out[y++] = dl * IQ2XS_GRID[g + j] * ((signs & KMASK_IQ2XS[j]) ? -1 : 1);
+        for (let j = 0; j < 8; ++j) out[y++] = dl * grid[g + j] * (signs & (1 << j) ? -1 : 1);
       }
     }
   }
@@ -492,6 +495,7 @@ export function dequantizeIQ2_XSBlocks(bytes: Uint8Array): Float32Array {
 // The grid index is qs[l] | (2 high bits from qh); signs are explicit bytes (not a ksigns lookup).
 export function dequantizeIQ2_SBlocks(bytes: Uint8Array): Float32Array {
   const { blocks, stride, elements, view, out } = decodeBuffer(bytes, "IQ2_S");
+  const grid = iq2sGrid();
   for (let b = 0; b < blocks; ++b) {
     const base = b * stride;
     const d = float16BitsToFloat32(view.getUint16(base, true));
@@ -508,7 +512,7 @@ export function dequantizeIQ2_SBlocks(bytes: Uint8Array): Float32Array {
         const g = (bytes[qsBase + 4 * ib + l] | ((qh << (8 - 2 * l)) & 0x300)) * 8;
         const signs = bytes[signsBase + 4 * ib + l];
         const dl = db[l >> 1];
-        for (let j = 0; j < 8; ++j) out[y++] = dl * IQ2S_GRID[g + j] * ((signs & KMASK_IQ2XS[j]) ? -1 : 1);
+        for (let j = 0; j < 8; ++j) out[y++] = dl * grid[g + j] * (signs & (1 << j) ? -1 : 1);
       }
     }
   }
@@ -519,6 +523,8 @@ export function dequantizeIQ2_SBlocks(bytes: Uint8Array): Float32Array {
 // uint32 grid = 4 quants) + a u32 packing 4x 7-bit sign indices + a 4-bit scale in its top nibble.
 export function dequantizeIQ3_XXSBlocks(bytes: Uint8Array): Float32Array {
   const { blocks, stride, elements, view, out } = decodeBuffer(bytes, "IQ3_XXS");
+  const grid = iq3xxsGrid();
+  const signTable = iq2xsSigns();
   for (let b = 0; b < blocks; ++b) {
     const base = b * stride;
     const d = float16BitsToFloat32(view.getUint16(base, true));
@@ -529,12 +535,12 @@ export function dequantizeIQ3_XXSBlocks(bytes: Uint8Array): Float32Array {
       const aux = view.getUint32(scalesSignsBase + 4 * ib, true) >>> 0;
       const db = d * (0.5 + (aux >>> 28)) * 0.5;
       for (let l = 0; l < 4; ++l) {
-        const signs = KSIGNS_IQ2XS[(aux >>> (7 * l)) & 127];
+        const signs = signTable[(aux >>> (7 * l)) & 127];
         const g1 = bytes[qsBase + 8 * ib + 2 * l] * 4;
         const g2 = bytes[qsBase + 8 * ib + 2 * l + 1] * 4;
         for (let j = 0; j < 4; ++j) {
-          out[y + j] = db * IQ3XXS_GRID[g1 + j] * ((signs & KMASK_IQ2XS[j]) ? -1 : 1);
-          out[y + j + 4] = db * IQ3XXS_GRID[g2 + j] * ((signs & KMASK_IQ2XS[j + 4]) ? -1 : 1);
+          out[y + j] = db * grid[g1 + j] * (signs & (1 << j) ? -1 : 1);
+          out[y + j + 4] = db * grid[g2 + j] * (signs & (1 << (j + 4)) ? -1 : 1);
         }
         y += 8;
       }
@@ -547,6 +553,7 @@ export function dequantizeIQ3_XXSBlocks(bytes: Uint8Array): Float32Array {
 // is qs | (1 high bit from qh); signs are explicit bytes; scale = 1 + 2*nibble (per pair of groups).
 export function dequantizeIQ3_SBlocks(bytes: Uint8Array): Float32Array {
   const { blocks, stride, elements, view, out } = decodeBuffer(bytes, "IQ3_S");
+  const grid = iq3sGrid();
   for (let b = 0; b < blocks; ++b) {
     const base = b * stride;
     const d = float16BitsToFloat32(view.getUint16(base, true));
@@ -570,8 +577,8 @@ export function dequantizeIQ3_SBlocks(bytes: Uint8Array): Float32Array {
           const g2 = (bytes[qsg + 2 * l + 1] | ((qh << (7 - 2 * l)) & 256)) * 4;
           const signs = bytes[sg + l];
           for (let j = 0; j < 4; ++j) {
-            out[y + j] = db * IQ3S_GRID[g1 + j] * ((signs & KMASK_IQ2XS[j]) ? -1 : 1);
-            out[y + j + 4] = db * IQ3S_GRID[g2 + j] * ((signs & KMASK_IQ2XS[j + 4]) ? -1 : 1);
+            out[y + j] = db * grid[g1 + j] * (signs & (1 << j) ? -1 : 1);
+            out[y + j + 4] = db * grid[g2 + j] * (signs & (1 << (j + 4)) ? -1 : 1);
           }
           y += 8;
         }

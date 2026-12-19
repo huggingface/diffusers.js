@@ -2,6 +2,7 @@
 // a final RMS norm, whose `last_hidden_state` conditions the denoiser. The lyrics only read its
 // embedding rows from the checkpoint. The layer weights stay in BF16.
 import { compileGraph, type KernelContext, type KernelGpuTensor } from "@huggingface/kernels";
+import { loadKernels } from "../../kernels/pinned-kernel.ts";
 import { QWEN3_ATTENTION, qwen3LayerShapes, type Qwen3Config } from "../text_encoders/qwen3.ts";
 import { bf16ProjectionPlan, uploadWeights } from "../../loaders/upload-weights.ts";
 import { readComponentWeights, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
@@ -40,7 +41,7 @@ export async function encodeQwen3(context: KernelContext, c: Qwen3TextConfig, we
   embeddings: Float32Array): Promise<Float32Array> {
   const h = c.hidden_size, seq = embeddings.length / h;
   if (!Number.isInteger(seq) || seq <= 0) throw new Error("Qwen3 prompt embedding shape mismatch");
-  const k = await aceStepOps(), rope = rotaryTables(seq, c.head_dim, c.rope_theta);
+  const k = await loadKernels(aceStepOps), rope = rotaryTables(seq, c.head_dim, c.rope_theta);
   const graph = await compileGraph({ context, precomputeConstants: false, inputs: { embeds: { dtype: "float32", shape: [seq, h] } } }, (g, { embeds }) => {
     const layers = aceStepLayers(g, k, weights, c);
     let hidden = embeds!;

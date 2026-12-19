@@ -4,13 +4,13 @@ import type { ShardedSafeTensors } from "../../utils/safetensors/sharded-reader.
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { loadWithKernels, withComponentContext } from "../../loaders/weight-plan.ts";
 import { requireWeight } from "../../loaders/component-weights.ts";
-import { kernelGroup, pinnedKernel, type PinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel, type KernelGroup, type PinnedKernel } from "../../kernels/pinned-kernel.ts";
 
-const sharedOps = kernelGroup({
+const sharedOps = {
   add: "ai.onnx.Add", attention: "ai.onnx.Attention", conv: "ai.onnx.Conv",
   reduceL2: "ai.onnx.ReduceL2", resize: "ai.onnx.Resize",
   transpose: "ai.onnx.Transpose", norm: "com.xenova.ChannelL2NormScale",
-});
+} satisfies KernelGroup;
 
 /** Each QKV plane starts one channel-major feature map after the previous one. */
 export function alignedPlane(context: KernelContext, elements: number) {
@@ -18,7 +18,7 @@ export function alignedPlane(context: KernelContext, elements: number) {
 }
 
 export async function vaeOps(dtype: "F32" | "BF16") {
-  const [ops, widen] = await Promise.all([sharedOps(), dtype === "BF16" ? pinnedKernel("com.xenova.FloatWiden") : undefined]);
+  const [ops, widen] = await Promise.all([loadKernels(sharedOps), dtype === "BF16" ? pinnedKernel("com.xenova.FloatWiden") : undefined]);
   return { ...ops, widen };
 }
 

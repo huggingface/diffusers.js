@@ -9,7 +9,7 @@ import {
   bf16BytesToFloat16BitsTransposed2d,
 } from "../../utils/dtypes/float.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
-import { pinnedKernel } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import {
   compileFluxVae, fluxVaeOps, type FluxVaeOps, type FluxVaeOutput,
   type Flux2VaeAttentionW, type Flux2VaeEncoderW, type Flux2VaeGraphWeights, type Flux2VaeResnetW,
@@ -316,7 +316,7 @@ export class AutoencoderKLFlux2Gpu {
     computeDtype, ...options }: FromBf16SafeTensorsOptions): Promise<AutoencoderKLFlux2Gpu> {
     return loadComponent(context, options,
       () => this.planWeights({ device: rt.device, computeDtype }, config, options.safeTensors, context, { encoder, patchLayout }),
-      fluxVaeOps, ({ w }, ops) => new AutoencoderKLFlux2Gpu(rt, context, ops, config, w, halfPrecisionQk, computeDtype));
+      () => loadKernels(fluxVaeOps), ({ w }, ops) => new AutoencoderKLFlux2Gpu(rt, context, ops, config, w, halfPrecisionQk, computeDtype));
   }
 
   /** Serialize graph setup and command submission. Readback and GPU execution can overlap

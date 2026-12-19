@@ -11,7 +11,7 @@
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { buildRopeTables, fluxPositionIds, timestepEmbedding } from "../embeddings.ts";
 import { attentionScale } from "../attention.ts";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import { ggufProjections, projectionOps } from "../projections.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
@@ -73,12 +73,12 @@ export function loadFlux3TransformerGguf(context: KernelContext, path: string, c
   return loadKernelGgufFile(context, path, source => identityGgufMap(source, flux3TransformerWeightShapes(config), "FLUX.3"), { reads });
 }
 
-const flux3Ops = kernelGroup({
+const flux3Ops = {
   add: "ai.onnx.Add", concat: "ai.onnx.Concat", norm: "com.xenova.LayerNormModulate",
   attention: "com.xenova.Attention", axpy: "com.xenova.Axpy",
   swish: "ai.onnx.Swish", rope: "com.xenova.RMSNormRopeColumns",
   gate: "co.huggingface.GatedMlpActivation", euler: "com.xenova.FlowMatchEulerStep",
-});
+} satisfies KernelGroup;
 type Tensor = KernelGpuTensor | KernelSymbolicTensor | { data: Float32Array; shape: readonly number[] };
 
 /** Compile one generation's denoiser for its prompt and image geometry. */
@@ -89,7 +89,7 @@ export async function createFlux3Transformer(context: KernelContext, c: Flux3Tra
   if (promptEmbeds.dtype !== "float32" || promptEmbeds.shape.length !== 2 || width !== c.joint_attention_dim) {
     throw new Error("FLUX.3 prompt embedding shape or dtype mismatch");
   }
-  const [ops, projections] = await Promise.all([flux3Ops(), projectionOps(weights.dense, weights.quant)]);
+  const [ops, projections] = await Promise.all([loadKernels(flux3Ops), projectionOps(weights.dense, weights.quant)]);
   const heads = c.num_attention_heads, headDim = c.attention_head_dim, inner = heads * headDim;
   const mlpInner = Math.trunc(inner * c.mlp_ratio), eps = c.eps;
   const imageSeq = latentH * latentW, totalSeq = textSeq + imageSeq;

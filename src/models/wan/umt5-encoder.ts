@@ -5,15 +5,15 @@
  * own tokens encode to the same rows without the padding: only they run here. Every block has its
  * own relative position bias, a `[buckets, heads]` table gathered by bucket for each query-key pair. */
 import { compileGraph, type KernelContext, type KernelSymbolicTensor } from "@huggingface/kernels";
-import { kernelGroup } from "../../kernels/pinned-kernel.ts";
+import { loadKernels, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { GGUF_EMBEDDING, identityGgufMap, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import { ggufProjections, projectionOps } from "../projections.ts";
 import type { GGUFTensorIndex } from "../../utils/gguf/reader.ts";
 
-const umt5Ops = kernelGroup({
+const umt5Ops = {
   add: "ai.onnx.Add", mul: "ai.onnx.Mul", gelu: "ai.onnx.Gelu", gather: "ai.onnx.Gather",
   transpose: "ai.onnx.Transpose", attention: "ai.onnx.Attention", rms: "co.huggingface.RMSNorm",
-});
+} satisfies KernelGroup;
 
 /** The entries of transformers' `UMT5Config` the encoder reads. */
 export interface UMT5Config {
@@ -73,7 +73,7 @@ export async function encodeUmt5(context: KernelContext, c: UMT5Config, { dense,
   embeddings: Float32Array): Promise<Float32Array> {
   const D = c.d_model, heads = c.num_heads, inner = heads * c.d_kv, seq = embeddings.length / D;
   if (!Number.isInteger(seq) || seq <= 0) throw new Error("UMT5 prompt embedding shape mismatch");
-  const [ops, projections] = await Promise.all([umt5Ops(), projectionOps(dense, quant)]);
+  const [ops, projections] = await Promise.all([loadKernels(umt5Ops), projectionOps(dense, quant)]);
   const buckets = { data: umt5RelativeBuckets(seq, c.relative_attention_num_buckets, c.relative_attention_max_distance), shape: [seq, seq] };
   // Weight-only passes (widening, bias gathers) replay in sequence, so the layers share their temporaries.
   const graph = await compileGraph({ context, precomputeConstants: false, inputs: { embeds: { dtype: "float32", shape: [seq, D] } } }, (g, { embeds }) => {

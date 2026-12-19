@@ -4,7 +4,7 @@
 
 import { createContext, type KernelContext, type KernelGpuTensor } from "@huggingface/kernels";
 import { bf16BytesToFloat32 } from "../../../utils/dtypes/float.ts";
-import { pinnedKernel } from "../../../kernels/pinned-kernel.ts";
+import { loadKernels, pinnedKernel } from "../../../kernels/pinned-kernel.ts";
 import { compileTextEncoder, qwen3TextOps, type Qwen3TextOps } from "./qwen3-text-encoder-graph.ts";
 import { valuesPerWord } from "../mlx-quant.ts";
 import { uint32Words } from "../../../utils/io/bytes.ts";
@@ -245,7 +245,7 @@ export class Qwen3TextEncoderGpu {
     config: Qwen3TextEncoderConfig;
   }): Promise<Qwen3TextEncoderGpu> {
     const context = await createContext({ device: rt.context.device });
-    return loadComponent(context, options, () => this.planWeights(rt, config, context), qwen3TextOps,
+    return loadComponent(context, options, () => this.planWeights(rt, config, context), () => loadKernels(qwen3TextOps),
       ({ embedQ, layers }, ops) => new Qwen3TextEncoderGpu(rt, context, ops, config, embedQ, layers));
   }
 
