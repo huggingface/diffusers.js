@@ -10,7 +10,7 @@
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import { alignedPlane, readVaeOutput, vaeLayers, type VaeKernels } from "../autoencoders/vae-layers.ts";
-import { qwenImage21VaeDecoderChannels, qwenImage21VaeDecoderWeightShapes, type QwenImage21VaeConfig } from "./qwen-image21-vae-config.ts";
+import { qwenImage21VaeDecoderChannels, type QwenImage21VaeConfig } from "./qwen-image21-vae-config.ts";
 
 /** A windowed decode: up-blocks before `split` run once in the head; the rest run per
  *  window of `windowRows` feature rows (rows at the head output's resolution). */
@@ -178,19 +178,16 @@ export class QwenImage21VaeDecoder {
    *  `window` decodes one window of it. */
   #emit(g: KernelGraphBuilder, decoder: DecoderOps, input: KernelSymbolicTensor, part: "whole" | "head" | "window", features?: KernelGpuTensor) {
     const c = this.#config, plan = this.bandPlan;
-    const { conv, norm, resnet, attention, upsample } = vaeLayers(g, this.#kernels, qwenImage21VaeDecoderWeightShapes(c));
-    const dims = qwenImage21VaeDecoderChannels(c);
+    const { conv, norm, resnet, midBlock, upsample } = vaeLayers(g, this.#kernels);
+    const dims = qwenImage21VaeDecoderChannels(c), blocks = c.dim_mult.length;
     const upsTemporal = c.temperal_downsample.toReversed();
-    const blocks = c.dim_mult.length;
     const firstBlock = part === "window" ? plan!.split : 0;
     const endBlock = part === "head" ? plan!.split : blocks;
     let hidden = input;
     if (part !== "window") {
       hidden = conv("post_quant_conv", input, 1);
       hidden = conv("decoder.conv_in", hidden, 3);
-      hidden = resnet("decoder.mid_block.resnets.0", hidden, dims[0]);
-      hidden = attention("decoder.mid_block.attentions.0", hidden, decoder.slice);
-      hidden = resnet("decoder.mid_block.resnets.1", hidden, dims[0]);
+      hidden = midBlock("decoder.mid_block", hidden, decoder.slice);
     }
     for (let block = firstBlock; block < endBlock; ++block) {
       const original = hidden, to = dims[block + 1];
