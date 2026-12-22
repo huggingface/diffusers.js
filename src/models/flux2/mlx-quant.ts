@@ -12,11 +12,10 @@
 
 import {
   bf16BytesToFloat16BitsStrided,
-  bf16BytesToFloat32
+  bf16BytesToFloat32Into,
+  type ConvertedBytes,
+  validateDestinationRange,
 } from "../../utils/dtypes/float.ts";
-
-type ScaleBiasDtype = "f32" | "f16";
-type ScaleBiasArray = Float32Array | Uint16Array;
 
 interface ScaleBiasOptions {
   scalesBytes: Uint8Array;
@@ -24,11 +23,8 @@ interface ScaleBiasOptions {
   outFeatures: number;
   inFeatures: number;
   groupSize: number;
-  dtype?: ScaleBiasDtype;
-}
-
-interface WriteScaleBiasOptions extends ScaleBiasOptions {
-  out: ScaleBiasArray;
+  dtype?: "f32" | "f16";
+  out?: ConvertedBytes;
   dstElementOffset?: number;
 }
 
@@ -43,58 +39,25 @@ export function groupsPerRow(inFeatures: number, groupSize: number): number {
   return Math.floor(inFeatures / groupSize);
 }
 
-/** Interleave scale and bias as [out_features, num_groups, 2] in the requested dtype. */
+/** Interleave BF16 scales and biases as [out_features, num_groups, 2], optionally into existing storage. */
 export function interleaveScalesBiases({
-  scalesBytes,
-  biasesBytes,
-  outFeatures,
-  inFeatures,
-  groupSize,
-  dtype = "f32",
-}: ScaleBiasOptions): ScaleBiasArray {
-  const numGroups = groupsPerRow(inFeatures, groupSize);
-  const out = dtype === "f16"
-    ? new Uint16Array(outFeatures * numGroups * 2)
-    : new Float32Array(outFeatures * numGroups * 2);
-  writeInterleavedScalesBiases({
-    scalesBytes, biasesBytes, out,
-    outFeatures, inFeatures, groupSize, dtype,
-  });
-  return out;
-}
-
-export function writeInterleavedScalesBiases({
-  scalesBytes,
-  biasesBytes,
-  out,
-  outFeatures,
-  inFeatures,
-  groupSize,
-  dtype = "f32",
-  dstElementOffset = 0,
-}: WriteScaleBiasOptions): ScaleBiasArray {
-  const numGroups = groupsPerRow(inFeatures, groupSize);
-  const count = outFeatures * numGroups;
-  if (dtype === "f16") {
-    if (!(out instanceof Uint16Array)) {
-      throw new Error("f16 scale/bias output must be a Uint16Array");
-    }
-    if (scalesBytes.byteLength !== count * 2 || biasesBytes.byteLength !== count * 2) {
-      throw new Error(`scale/bias length mismatch (expected ${count})`);
-    }
-    bf16BytesToFloat16BitsStrided(scalesBytes, out, dstElementOffset, 2);
-    bf16BytesToFloat16BitsStrided(biasesBytes, out, dstElementOffset + 1, 2);
-    return out;
-  }
-  const scales = bf16BytesToFloat32(scalesBytes);
-  const biases = bf16BytesToFloat32(biasesBytes);
-  if (scales.length !== count || biases.length !== count) {
+  scalesBytes, biasesBytes, outFeatures, inFeatures, groupSize, dtype = "f32", out, dstElementOffset = 0,
+}: ScaleBiasOptions): ConvertedBytes {
+  const count = outFeatures * groupsPerRow(inFeatures, groupSize);
+  if (scalesBytes.byteLength !== count * 2 || biasesBytes.byteLength !== count * 2) {
     throw new Error(`scale/bias length mismatch (expected ${count})`);
   }
-  for (let i = 0; i < outFeatures * numGroups; ++i) {
-    const dstIdx = dstElementOffset + i * 2;
-    out[dstIdx] = scales[i];
-    out[dstIdx + 1] = biases[i];
+  const ArrayType = dtype === "f16" ? Uint16Array : Float32Array;
+  out ??= new ArrayType(count * 2);
+  if (!(out instanceof ArrayType)) throw new TypeError(`${dtype} scale/bias output must be a ${ArrayType.name}`);
+  validateDestinationRange(out.length, dstElementOffset, count * 2, "scale/bias");
+  if (!count) return out;
+  if (out instanceof Uint16Array) {
+    bf16BytesToFloat16BitsStrided(scalesBytes, out, dstElementOffset, 2);
+    bf16BytesToFloat16BitsStrided(biasesBytes, out, dstElementOffset + 1, 2);
+  } else {
+    bf16BytesToFloat32Into(scalesBytes, out, dstElementOffset, 2);
+    bf16BytesToFloat32Into(biasesBytes, out, dstElementOffset + 1, 2);
   }
   return out;
 }

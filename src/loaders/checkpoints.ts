@@ -55,8 +55,8 @@ export class ComponentCheckpoints {
     return this.#borrow(this.#safe, key, open, reads, select);
   }
 
-  gguf(path: string, reads: ReadCounter, select?: GgufSelection) {
-    return this.#borrow(this.#gguf, path, () => GGUFRangeReader.open(path, { signal: reads.signal }), reads, select);
+  gguf(key: string, open: () => Promise<GGUFRangeReader>, reads: ReadCounter, select?: GgufSelection) {
+    return this.#borrow(this.#gguf, key, open, reads, select);
   }
 
   async #borrow<T extends Reader>(files: Map<string, Promise<File<T>>>, key: string,
@@ -110,5 +110,8 @@ export class ComponentCheckpoints {
 }
 
 export function openGguf(path: string, reads?: PipelineReads, select?: GgufSelection) {
-  return reads?.checkpoints ? reads.checkpoints.gguf(path, reads, select) : GGUFRangeReader.open(path, { reads, signal: reads?.signal });
+  const open = () => GGUFRangeReader.open(path, {
+    requireRangeRequests: true, signal: reads?.signal, reads: reads?.checkpoints ? undefined : reads,
+  });
+  return reads?.checkpoints ? reads.checkpoints.gguf(path, open, reads, select) : open();
 }

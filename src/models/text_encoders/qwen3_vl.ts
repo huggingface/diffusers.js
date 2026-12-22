@@ -137,9 +137,6 @@ export interface Qwen3VLTextPrompt {
   readonly embeddings: Float32Array;
   /** MRoPE positions, axis-major `[3, seq]` (frame, row, column); text-only prompts omit them. */
   readonly positions?: Int32Array;
-  /** Added to the hidden rows after layers 0, 1, ...: `[seq, hiddenSize]` each, the vision
-   *  tower's deepstack features on the image rows and zero elsewhere. */
-  readonly deepstack?: readonly Float32Array[];
   /** Merged vision features and per-layer residuals placed at the indicated token rows. */
   readonly images?: readonly {
     start: number;
@@ -160,7 +157,7 @@ function writePromptInputs(context: KernelContext, prompt: Qwen3VLTextPrompt, st
   const { embeddings, images } = prompt;
   if (start || !images?.length) {
     hidden.write(embeddings.subarray(start * width));
-    return start ? [] : (prompt.deepstack ?? []).map(data => own(context.constant({ data, shape: [rows, width] })));
+    return [];
   }
 
   const device = context.device, encoder = device.createCommandEncoder();
@@ -340,7 +337,7 @@ export class Qwen3VLTextEncoder {
       throw new Error("Invalid Qwen3-VL hidden-state destination shape or dtype");
     }
     const section = c.rope_scaling?.mrope_section ?? [];
-    for (const { inputIds, dropIndex, embeddings, positions, deepstack = [], images = [], keyLimit, prefix } of prompts) {
+    for (const { inputIds, dropIndex, embeddings, positions, images = [], keyLimit, prefix } of prompts) {
       if (!Number.isInteger(dropIndex) || dropIndex < 0 || inputIds.length <= dropIndex || embeddings.length !== inputIds.length * h) {
         throw new Error("Invalid Qwen3-VL text shape, prompt prefix or embeddings");
       }
@@ -351,14 +348,11 @@ export class Qwen3VLTextEncoder {
         || section.length !== 3 || section.reduce((a, b) => a + b, 0) !== hd / 2)) {
         throw new Error("Qwen3-VL MRoPE needs interleaved sections covering half the head and [3, seq] positions");
       }
-      if (deepstack.length > layers || deepstack.some((features) => features.length !== inputIds.length * h)) {
-        throw new Error("Invalid Qwen3-VL deepstack features");
-      }
       let imageEnd = 0;
       for (const { start, encoding } of images) {
         const bytes = encoding.tokens * h * Float32Array.BYTES_PER_ELEMENT;
         if (!Number.isInteger(start) || start < imageEnd || !Number.isInteger(encoding.tokens) || encoding.tokens <= 0
-          || start + encoding.tokens > (prefix?.rows ?? inputIds.length) || deepstack.length
+          || start + encoding.tokens > (prefix?.rows ?? inputIds.length)
           || encoding.deepstack.length !== images[0].encoding.deepstack.length || encoding.deepstack.length > layers
           || encoding.features.size !== bytes || encoding.deepstack.some(buffer => buffer.size !== bytes)) {
           throw new Error("Invalid Qwen3-VL vision features or image token rows");

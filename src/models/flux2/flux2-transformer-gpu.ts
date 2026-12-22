@@ -7,7 +7,7 @@ import { uint32Words } from "../../utils/io/bytes.ts";
 import { pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import { bf16ToF16Lookup, packedBf16 } from "../../loaders/bf16.ts";
 import { fp32AffineSpec, packedWordSpec } from "./bf16-gpu-upload.ts";
-import { interleaveScalesBiases, valuesPerWord, writeInterleavedScalesBiases } from "./mlx-quant.ts";
+import { interleaveScalesBiases, valuesPerWord } from "./mlx-quant.ts";
 import { loadComponent, type Weight, type WeightOptions } from "../../loaders/weight-plan.ts";
 import { buildRopeTables, fluxPositionIds, timestepEmbedding } from "../embeddings.ts";
 import type { ComputeOptions } from "../../utils/device.ts";
@@ -49,7 +49,6 @@ interface Flux2TransformerConfig extends Flux2RawTransformerConfig {
   out_channels: number;
   mlp_inner: number;
   fusedSingleOutRows: number;
-  fusedSingleAttnOutInF: number;
 }
 
 export interface FromMlxSafeTensorsOptions extends WeightOptions {
@@ -124,7 +123,6 @@ export class Flux2Transformer2DModelGpu {
     const valsPerWordN = valuesPerWord(bits);
     const mlpInner = Math.floor(inner * rawConfig.mlp_ratio);
     const fusedSingleOutRows = 3 * inner + mlpInner * 2;
-    const fusedSingleAttnOutInF = inner + mlpInner;
 
     const weightSpecs: Weight[] = [];
     const lookup = bf16ToF16Lookup(loading);
@@ -261,7 +259,7 @@ export class Flux2Transformer2DModelGpu {
               binary.biasesBytes.set(biasesBytes, offset);
             } else {
               host ??= new Float32Array(outFeatures * groups * 2);
-              writeInterleavedScalesBiases({ scalesBytes, biasesBytes, outFeatures: rows, inFeatures, groupSize,
+              interleaveScalesBiases({ scalesBytes, biasesBytes, outFeatures: rows, inFeatures, groupSize,
                 out: host, dstElementOffset: offset });
             }
             if (--remaining) return;
@@ -402,7 +400,7 @@ export class Flux2Transformer2DModelGpu {
       const base = `single_transformer_blocks.${i}`;
       const attn: Record<string, unknown> = {
         to_qkv_mlp_proj: planQuant(`${base}.attn.to_qkv_mlp_proj`, fusedSingleOutRows, inner),
-        to_out: planQuant(`${base}.attn.to_out`, inner, fusedSingleAttnOutInF),
+        to_out: planQuant(`${base}.attn.to_out`, inner, inner + mlpInner),
       };
       planBf16(`${base}.attn.norm_q.weight`, attn, "norm_q");
       planBf16(`${base}.attn.norm_k.weight`, attn, "norm_k");
@@ -416,7 +414,7 @@ export class Flux2Transformer2DModelGpu {
       mlp_inner: mlpInner,
       out_channels: rawConfig.out_channels === null ? rawConfig.in_channels : rawConfig.out_channels,
       policy,
-      fusedSingleOutRows, fusedSingleAttnOutInF,
+      fusedSingleOutRows,
     };
 
     return { weightSpecs, w, config, needsGemm, release: lookup.release, waitForUploads: true };

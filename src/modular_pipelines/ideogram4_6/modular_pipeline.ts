@@ -4,9 +4,8 @@
 //   const [image] = await pipe({ prompt, height: 1024, width: 1024, generator: new Generator().manual_seed(0), output: "images" });
 //
 // Diffusers runs Ideogram46AutoBlocks; Ideogram46Pipeline runs the same text-to-image steps.
-import type { DenoisingOptions } from "../../pipelines/callable.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
-import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
+import { StandardModularPipeline, type ModularOptions } from "../standard-modular-pipeline.ts";
 import {
   Ideogram46Pipeline, type Ideogram46Components as Components, type Ideogram46PipelineCallOptions,
   DEFAULT_SIZE, PATCH_SIZE,
@@ -15,11 +14,8 @@ import {
 type LoadOptions = NonNullable<Parameters<typeof Ideogram46Pipeline.from_pretrained>[1]>;
 
 /** The inputs of Ideogram46AutoBlocks for text to image. The blocks run one pass per step: there is no guider. */
-export interface Ideogram46ModularCallOptions extends Omit<Ideogram46PipelineCallOptions,
-  "guidance_scale" | "negative_prompt" | "snapback" | "output_type" | keyof DenoisingOptions<unknown>>, DenoisingOptions<Ideogram46ModularPipeline> {
-  /** What to return; this release returns the images. */
-  output?: "images";
-}
+export type Ideogram46ModularCallOptions = ModularOptions<Ideogram46ModularPipeline,
+  Omit<Ideogram46PipelineCallOptions, "guidance_scale" | "negative_prompt" | "snapback">>;
 
 /** Diffusers' `Ideogram46ModularPipeline`. */
 export class Ideogram46ModularPipeline extends StandardModularPipeline<

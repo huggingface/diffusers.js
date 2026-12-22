@@ -23,7 +23,7 @@ import { vaeScaleFactor } from "../../models/autoencoders/autoencoder_kl_flux2.t
 import { AutoencoderKLFlux2Gpu } from "../../models/autoencoders/autoencoder_kl_flux2_gpu.ts";
 import { FlowMatchEulerDiscreteScheduler, type FlowMatchEulerConfig } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import { StreamedPipeline, type StreamedLoadOptions } from "../../pipelines/streamed-pipeline.ts";
-import { assertCanUpdate } from "../standard-modular-pipeline.ts";
+import { assertCanUpdate, checkModularOutput } from "../standard-modular-pipeline.ts";
 import { RawImage, type ImageLike } from "../../utils/raw-image.ts";
 import { GGUFQuantizationConfig, type ComputeDtype } from "../../quantizers/quantization.ts";
 import { readJson, loadComponents, resolvePipeline, readModularPipelineSnapshot, snapshotOptions } from "../../loaders/hub.ts";
@@ -124,7 +124,7 @@ export class KandinskyImageSRModularPipeline extends StreamedPipeline<[Kandinsky
     ++this.#pendingLoads;
     try {
       const root = this.#root, signal = this.loadSignal, wanted = (name: Component) => names.includes(name) && !this[name];
-      const options = { ...snapshotOptions(signal), dtype };
+      const options = { ...snapshotOptions({ signal }), dtype };
       const components = await loadComponents({
         transformer: !wanted("transformer") ? undefined : this.#gguf
           ? KandinskyImageSRTransformer3DModel.from_single_file(this.#gguf, { ...options, config: root, quantization_config: new GGUFQuantizationConfig() })
@@ -178,6 +178,8 @@ export class KandinskyImageSRModularPipeline extends StreamedPipeline<[Kandinsky
   get tile_size(): number { return this.#transformer!.config.baked_latent_size * this.vae_scale_factor; }
 
   async _call(options: KandinskyImageSRCallOptions): Promise<RawImage[]> {
+    options.signal?.throwIfAborted();
+    checkModularOutput(options);
     const transformer = this.#transformer, vae = this.#vae, scheduler = this.#scheduler;
     if (!transformer || !vae || !scheduler) throw new Error("Call load_components() before upscaling");
     const { upscale_factor: factor = 4, overlap = 0.25, creativity = 4, one_step_t,
@@ -201,6 +203,7 @@ export class KandinskyImageSRModularPipeline extends StreamedPipeline<[Kandinsky
     const step = { row: kandinskyImageSRTimestepRow(transformer.config, timestep), timestep, scale: vae.config.scaling_factor };
 
     await this.attachContext();
+    signal?.throwIfAborted();
     const own = this.context, inputs = Array.isArray(options.image) ? options.image as readonly ImageLike[] : [options.image as ImageLike];
     const latentShape = [vae.config.latent_channels, latent, latent];
     const images: ImageTiles[] = [];

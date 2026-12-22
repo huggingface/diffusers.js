@@ -27,6 +27,7 @@ export interface UniPCMultistepConfig {
 }
 
 const f = Math.fround;
+const lambda = (sigma: number): number => f(f(Math.log(f(1 - sigma))) - f(Math.log(sigma)));
 
 export class UniPCMultistepScheduler {
   /** The config this scheduler was built from, as Diffusers' `scheduler.config`. */
@@ -58,7 +59,8 @@ export class UniPCMultistepScheduler {
       || c.shift_terminal || c.solver_p) {
       throw new Error("UniPCMultistepScheduler: thresholding, alternative sigma schedules, dynamic shifting, shift_terminal and solver_p are not implemented");
     }
-    if (!(c.flow_shift > 0) || !(c.num_train_timesteps > 0)) throw new Error("flow_shift and num_train_timesteps must be positive");
+    if (!Number.isFinite(c.flow_shift) || c.flow_shift <= 0) throw new Error("flow_shift must be positive and finite");
+    if (!Number.isInteger(c.num_train_timesteps) || c.num_train_timesteps <= 0) throw new Error("num_train_timesteps must be a positive integer");
   }
 
   /** Diffusers' `UniPCMultistepScheduler.from_config(config, **kwargs)`: `overrides` replace
@@ -73,13 +75,20 @@ export class UniPCMultistepScheduler {
     if (typeof steps !== "number" || !Number.isInteger(steps) || steps <= 0) throw new Error("num_inference_steps must be a positive integer");
     const { flow_shift: shift, num_train_timesteps: T } = this.config;
     const out = new Float32Array(steps + 1), timesteps = new Float32Array(steps);
+    let previousTime = -Infinity;
     for (let i = 0; i < steps; ++i) {
       const s = sigmas ? sigmas[i]! : i * ((1 / T - 1) / steps) + 1;
+      if (!Number.isFinite(s) || s <= 0 || s > 1) throw new Error(`sigmas[${i}] must be in (0, 1]`);
       let sigma = shift * s / (1 + (shift - 1) * s);
       // Diffusers: keeps log(1 - sigma) finite in the first updates.
       if (i === 0 && Math.abs(sigma - 1) < 1e-6) sigma -= 1e-6;
       out[i] = sigma;
       timesteps[i] = Math.trunc(sigma * T);
+      // Distinct sigmas can still produce identical log odds and a zero divisor after float32 rounding.
+      const time = lambda(out[i]!);
+      if (!Number.isFinite(time) || time <= previousTime) throw new Error("Shifted sigmas must decrease strictly in (0, 1)");
+      previousTime = time;
+      if (!Number.isFinite(timesteps[i])) throw new Error(`Non-finite timestep at index ${i}`);
     }
     this.sigmas = out;
     this.timesteps = timesteps;
@@ -116,7 +125,6 @@ export class UniPCMultistepScheduler {
    */
   #update(sigmaT: number, sigmaS0: number, sigmaS1: number | undefined, x: Float32Array, corrected?: Float32Array): Float32Array {
     const m0 = this.#outputs.at(-1)!, m1 = sigmaS1 === undefined ? undefined : this.#outputs.at(-2)!;
-    const lambda = (sigma: number): number => f(f(Math.log(f(1 - sigma))) - f(Math.log(sigma)));
     const alphaT = f(1 - sigmaT), lambdaS0 = lambda(sigmaS0), h = f(lambda(sigmaT) - lambdaS0), hh = f(-h);
     // bh2: B(h) is expm1(-h), which is also h * phi_1(h).
     const Bh = f(Math.expm1(hh)), ratio = f(sigmaT / sigmaS0), a = f(alphaT * Bh);

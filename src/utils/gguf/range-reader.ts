@@ -42,6 +42,8 @@ export interface OpenLazyGGUFOptions {
   fetch?: (input: string, init?: RequestInit) => Promise<Response>;
   /** Abort the header read. */
   signal?: AbortSignal;
+  /** Reject full-file HTTP responses when the server cannot serve byte ranges. */
+  requireRangeRequests?: boolean;
   /** Read from an existing byte source without opening `url` or caching the result. */
   source?: ByteSource;
   /** Exact GGUF header from an explicitly supplied source that already has it in memory. */
@@ -61,13 +63,14 @@ export interface OpenLazyGGUFOptions {
 
 /** Open the header and its byte source together so subsequent reads share the same cache. */
 export async function openGGUFSource(url: string | URL, options: OpenLazyGGUFOptions): Promise<{ header: GGUFHeader; source: ByteSource }> {
-  const { source, fetch, signal, reads } = options;
+  const { source, signal, reads, requireRangeRequests } = options;
   const { cache, cacheKey, meta } = await openWeightCache(url, options, GGUF_LAZY_DB_NAME, validateGGUFHeaderMeta);
-  const base = await openByteSource(url, { source, fetch, signal }, meta ? {
-    knownSize: meta.size,
-    knownAcceptsRanges: meta.acceptsRanges ?? true,
-    knownResourceIdentity: meta.resourceIdentity,
-  } : {});
+  const base = await openByteSource(url, options, {
+    requireRangeRequests,
+    knownSize: meta?.size,
+    knownAcceptsRanges: meta?.acceptsRanges,
+    knownResourceIdentity: meta?.resourceIdentity,
+  });
   try {
     const supplied = source && options.sourceHeader;
     if (supplied) signal?.throwIfAborted();
@@ -94,8 +97,7 @@ export class GGUFRangeReader implements GGUFTensorIndex {
   protected source: ByteSource;
   /** Set by the loader to receive per-read byte deltas (download progress) across all reads. */
   onByteProgress: ((delta: number) => void) | null = null;
-  /** The read plan (see planReads), in file order. */
-  protected plan: readonly RangeEntry[] | null = null;
+  protected plan: readonly RangeEntry[] = [];
   /** Ranges counted toward download progress for the current plan. */
   protected countedChunks = new CountedRanges();
 
@@ -137,7 +139,7 @@ export class GGUFRangeReader implements GGUFTensorIndex {
     return this.header.info(name);
   }
 
-  #entries(names: readonly string[]): RangeEntry[] {
+  protected entries(names: readonly string[]): RangeEntry[] {
     return names.map(name => {
       const info = this.header.info(name);
       const begin = this.header.dataStart + info.offset;
@@ -147,7 +149,7 @@ export class GGUFRangeReader implements GGUFTensorIndex {
 
   /** Prepare all required tensors before any passes over this reader. */
   async prepareLocal(names: readonly string[], reads: ReadCounter): Promise<void> {
-    this.source = await prepareLocalWeights(this.source, this.header.dataStart, this.#entries(names), reads);
+    this.source = await prepareLocalWeights(this.source, this.header.dataStart, this.entries(names), reads);
   }
 
   /**
@@ -158,8 +160,7 @@ export class GGUFRangeReader implements GGUFTensorIndex {
    * Pass no names to clear it. The plan has no effect without a retaining cache.
    */
   planReads(names: readonly string[] = []): void {
-    const entries = this.#entries(names.filter(name => this.header.has(name)));
-    this.plan = entries.length > 0 ? entries.sort((a, b) => a.begin - b.begin) : null;
+    this.plan = this.entries(names.filter(name => this.header.has(name)));
     this.countedChunks = new CountedRanges();
   }
 
@@ -174,12 +175,12 @@ export class GGUFRangeReader implements GGUFTensorIndex {
   planSequentialReads(names: readonly string[]): void {
     this.planReads(names);
     const source = this.source, plan = this.plan;
-    if (!plan || !source.retainsWrittenTensors) return;
+    if (!plan.length || !source.retainsWrittenTensors) return;
     let streamed: Promise<void> | undefined;
     const served = new Set<string>(); // ranges handed out from the cache, which need no write back
     const fromCache = async (begin: number, end: number, signal?: AbortSignal): Promise<Uint8Array | null> => {
       streamed ??= streamRangeChunks(source, plan, () => {}, {
-        signal, onByteProgress: this.onByteProgress ?? undefined, coalesceAgainst: plan, countedChunks: this.countedChunks,
+        signal, onByteProgress: this.onByteProgress ?? undefined, countedChunks: this.countedChunks,
       });
       await streamed;
       const bytes = await source.readTensor(begin, end);

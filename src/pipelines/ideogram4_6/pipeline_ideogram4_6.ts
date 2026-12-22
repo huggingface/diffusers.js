@@ -111,12 +111,9 @@ export function tokenizeIdeogram46Prompt(tokenizer: Tokenizer, prompt: string, m
 }
 
 export function checkInputs(options: Ideogram46PipelineCallOptions, minSide: number, unit: number, channels: number): ImageGrid {
-  const { height = DEFAULT_SIZE, width = DEFAULT_SIZE, num_inference_steps = DEFAULT_STEPS, guidance_scale = 1,
-    output_type = "pil" } = options;
-  if (typeof options.prompt !== "string") throw new Error("prompt must be a string");
-  if (options.reference_images != null) throw new Error("reference_images is not supported yet: this release generates from text only");
+  const { height = DEFAULT_SIZE, width = DEFAULT_SIZE, num_inference_steps = DEFAULT_STEPS, guidance_scale = 1 } = options;
   checkDenoisingOptions(options);
-  if (output_type !== "pil" && output_type !== "latent") throw new Error('output_type must be "pil" or "latent"');
+  if (options.reference_images != null) throw new Error("reference_images is not supported yet: this release generates from text only");
   if (guidance_scale !== 1) throw new Error("guidance_scale other than 1 is not supported yet: the released model samples without guidance");
   if (!Number.isInteger(num_inference_steps) || num_inference_steps < 1) throw new Error(`num_inference_steps must be >= 1, got ${num_inference_steps}`);
   if ((options.height === undefined) !== (options.width === undefined)) throw new Error("Pass both height and width, or neither.");
@@ -264,9 +261,8 @@ export class Ideogram46Pipeline extends LoraPipeline<[Ideogram46PipelineCallOpti
     try {
       const schedule = this.scheduler, steps = options.num_inference_steps ?? DEFAULT_STEPS;
       schedule.setTimesteps({ sigmas: ideogram46Sigmas(steps, grid.height, grid.width, this.config) });
-      latents.write(options.latents ?? resolveGenerator(options.generator).randn(latents.size));
-
       this.stage(options, "transformer");
+      latents.write(options.latents ?? resolveGenerator(options.generator).randn(latents.size));
       await this.#transformer.run(async (weights, context) => {
         const text = context.fromGpuBuffer(states.buffer, states);
         const sample = context.fromGpuBuffer(latents.buffer, latents);
@@ -296,7 +292,6 @@ export class Ideogram46Pipeline extends LoraPipeline<[Ideogram46PipelineCallOpti
   }
 
   async _call(options: Ideogram46PipelineCallOptions): Promise<Ideogram46PipelineOutput<RawImage[] | Float32Array>> {
-    options.signal?.throwIfAborted();
     const channels = this.transformer.config.in_channels;
     const grid = checkInputs(options, this.config.min_image_side, this.vae_scale_factor * PATCH_SIZE, channels);
     const latents = this.context.zeros({ dtype: "float32", shape: [grid.gridH * grid.gridW, channels] });

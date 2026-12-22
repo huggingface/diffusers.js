@@ -8,6 +8,8 @@ export interface AutoencoderKLFlux2Config {
   batch_norm_eps?: number;
   block_out_channels: number[];
   layers_per_block: number;
+  norm_num_groups?: number;
+  mid_block_add_attention?: boolean;
 }
 
 /** Each VAE block except the last downsamples by two. */
@@ -26,6 +28,11 @@ export class AutoencoderKLFlux2 extends ComponentBase<AutoencoderKLFlux2Config,
   }
 
   static async read(root: ResourceRoot, read: typeof readJson, options: ResourceReadOptions = {}): Promise<AutoencoderKLFlux2> {
-    return new AutoencoderKLFlux2(await read<AutoencoderKLFlux2Config>(root, vaeFiles.config, options), { root, fetch: options.fetch });
+    const config = await read<AutoencoderKLFlux2Config>(root, vaeFiles.config, options);
+    const { norm_num_groups = 32, mid_block_add_attention = true } = config;
+    if (norm_num_groups !== 32 || mid_block_add_attention !== true) {
+      throw new Error("AutoencoderKLFlux2 requires norm_num_groups=32 and mid_block_add_attention=true");
+    }
+    return new AutoencoderKLFlux2(config, { root, fetch: options.fetch });
   }
 }

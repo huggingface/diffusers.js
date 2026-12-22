@@ -1,13 +1,5 @@
-/** LoRA adapters for the Wan denoiser, read the way Diffusers' `WanLoraLoaderMixin` reads them.
- *
- * Besides the layouts the Qwen-Image reader takes, a file may name modules as the original Wan
- * model does under `diffusion_model.` (`blocks.0.self_attn.q`, `blocks.0.ffn.0`, `head.head`,
- * `text_embedding.0`), which map to Diffusers' names, and a layer may carry a bias
- * (`<module>.diff_b`, or PEFT's `<module>.lora_B.bias`): it adds `scale * up(down(x)) + bias`,
- * a Kohya `.alpha` scaling the product only. As in Diffusers, the differences such files hold
- * for norm weights, for the patch embedding's bias, and for a time projection bias that comes
- * without its matrices are not applied. A full weight difference of any other module is refused.
- */
+/** WanLoraLoaderMixin accepts original Wan names and optional biases alongside Diffusers layers.
+ *  A layer adds `scale * up(down(x)) + bias`, with alpha scaling only the product. */
 import { loraFromStateDict, readLoraStateDict, type LoraAdapter, type LoraTensor } from "../../loaders/lora-weights.ts";
 import type { ReadCounter } from "../../utils/io/counted-reads.ts";
 
@@ -28,19 +20,26 @@ const RENAMES: readonly (readonly [RegExp, string])[] = [
 /** Match the adapter's linear layers against the denoiser's weight plan. */
 export function wanLoraFromStateDict(tensors: ReadonlyMap<string, LoraTensor>, metadata: Readonly<Record<string, string>> | null,
   baseShapes: Readonly<Record<string, readonly number[]>>): WanLoraAdapter {
-  const original = [...tensors.keys()].some((key) => key.startsWith("diffusion_model."));
-  const matrices = new Map<string, LoraTensor>(), biases = new Map<string, Float32Array>();
+  const matrices: [string, LoraTensor][] = [], biases = new Map<string, Float32Array>();
   for (const [key, tensor] of tensors) {
-    const name = key.replace(/^(transformer|diffusion_model)\./, ""), at = name.search(/\.(diff|diff_b|alpha|lora_\w+\.(weight|bias))$/);
-    if (at < 0 || !original) {
-      if (name.endsWith(".lora_B.bias")) biases.set(name.slice(0, -".lora_B.bias".length), tensor.data);
-      else matrices.set(name, tensor);
+    const original = key.startsWith("diffusion_model.");
+    const name = key.replace(/^(transformer|diffusion_model)\./, "");
+    const at = name.search(/\.(diff|diff_b|alpha|lora_\w+\.(weight|bias))$/);
+    if (at < 0 || (!original && !name.endsWith(".lora_B.bias"))) {
+      matrices.push([key, tensor]);
       continue;
     }
-    const module = RENAMES.reduce((renamed, [from, to]) => renamed.replace(from, to), name.slice(0, at)), suffix = name.slice(at);
-    if (suffix === ".diff_b" || suffix === ".lora_B.bias") biases.set(module, tensor.data);
-    else if (suffix !== ".diff") matrices.set(module + suffix.replace("lora_A", "lora_down").replace("lora_B", "lora_up"), tensor);
-    else if (!module.includes("norm")) throw new Error(`LoRA key ${key} carries a full weight difference, which is not supported`);
+    const raw = name.slice(0, at), suffix = name.slice(at);
+    const module = original ? RENAMES.reduce((s, [from, to]) => s.replace(from, to), raw) : raw;
+    if (suffix === ".lora_B.bias" || suffix === ".diff_b") {
+      if (biases.has(module)) throw new Error(`LoRA module ${module} has two biases`);
+      biases.set(module, tensor.data);
+    } else if (suffix === ".diff") {
+      if (!module.includes("norm")) throw new Error(`LoRA key ${key} carries a full weight difference, which is not supported`);
+    } else {
+      // Original Wan pairs use Kohya alpha even when the matrices are labeled A/B.
+      matrices.push([module + suffix.replace("lora_A", "lora_down").replace("lora_B", "lora_up"), tensor]);
+    }
   }
   const layers = loraFromStateDict(matrices, metadata, baseShapes);
   for (const [module, bias] of biases) {

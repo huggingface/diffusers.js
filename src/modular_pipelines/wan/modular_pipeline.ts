@@ -4,12 +4,11 @@
 //   const [frames] = await pipe({ prompt, negative_prompt, generator: new Generator().manual_seed(0), output: "videos" });
 //
 // WanPipeline runs the steps.
-import type { DenoisingOptions } from "../../pipelines/callable.ts";
 import { ClassifierFreeGuidance, guidanceScale } from "../../guiders/guiders.ts";
 import { LoraAdapters } from "../../loaders/lora-adapters.ts";
 import type { RawImage } from "../../utils/raw-image.ts";
 import type { ComputeDtype } from "../../quantizers/quantization.ts";
-import { StandardModularPipeline } from "../standard-modular-pipeline.ts";
+import { StandardModularPipeline, type ModularOptions } from "../standard-modular-pipeline.ts";
 import { wanDtype } from "../../models/wan/wan-components.ts";
 import type { WanLoraAdapter } from "../../pipelines/wan/wan-lora.ts";
 import { WanPipeline, wanAdapters, type WanComponents as Components, type WanPipelineCallOptions } from "../../pipelines/wan/wan-pipeline.ts";
@@ -17,11 +16,7 @@ import { WanPipeline, wanAdapters, type WanComponents as Components, type WanPip
 type LoadOptions = NonNullable<Parameters<typeof WanPipeline.from_pretrained>[1]>;
 
 /** The inputs of WanBlocks. */
-export interface WanModularCallOptions
-  extends Omit<WanPipelineCallOptions, "guidance_scale" | "output_type" | keyof DenoisingOptions<unknown>>, DenoisingOptions<WanModularPipeline> {
-  /** What to return; this release returns the videos, each as its frames. */
-  output?: "videos";
-}
+export type WanModularCallOptions = ModularOptions<WanModularPipeline, Omit<WanPipelineCallOptions, "guidance_scale">, "videos">;
 
 /** Diffusers' `WanModularPipeline`. */
 export class WanModularPipeline extends StandardModularPipeline<
@@ -81,6 +76,6 @@ export class WanModularPipeline extends StandardModularPipeline<
   unload_lora_weights(): void { this.pipe.unload_lora_weights(); }
 
   async _call(options: WanModularCallOptions): Promise<RawImage[][]> {
-    return (await this.pipe({ ...this.callOptions(options), guidance_scale: guidanceScale(this.#guider) })).frames;
+    return (await this.pipe({ ...this.callOptions(options, "videos"), guidance_scale: guidanceScale(this.#guider) })).frames;
   }
 }

@@ -1,22 +1,8 @@
-/** LoRA adapter weights for diffusion denoisers.
- *
- * Accepted key layouts, each optionally prefixed `transformer.`, `diffusion_model.`
- * or `model.diffusion_model.`:
- *   - PEFT / Diffusers: `<module>.lora_A.weight` and `<module>.lora_B.weight`;
- *   - older Diffusers: `<module>.lora.down.weight` and `<module>.lora.up.weight`;
- *   - Kohya-style dotted names: `<module>.lora_down.weight`, `<module>.lora_up.weight`
- *     and an optional `<module>.alpha`.
- * Only the denoiser takes adapters, as in Diffusers. The scale of a layer is PEFT's:
- * `lora_alpha / r` from the file's `lora_adapter_metadata` (or `/ sqrt(r)` with
- * rsLoRA), or `alpha / rank` from a Kohya `.alpha`; without either it is 1. Weights are
- * widened to f32 exactly and stay unfused: the denoiser adds
- * `scale * up(down(x))` to each adapted projection, so the base weights are untouched.
- */
-
-import { assertSourceDtype, sourceBytesToFloat32, type SourceDtype } from "../utils/dtypes/float.ts";
+/** Denoiser LoRAs stay unfused. PEFT scales come from adapter metadata and Kohya scales from each layer's alpha. */
+import { assertSourceDtype, convertBytes, type SourceDtype } from "../utils/dtypes/float.ts";
 import type { KernelContext, KernelGpuTensor } from "@huggingface/kernels";
-import { getPipelineIo } from "../pipelines/pipeline-runtime.ts";
 import type { ReadCounter } from "../utils/io/counted-reads.ts";
+import { openPipelineSafe } from "./component-weights.ts";
 
 /** One adapted linear: `y += scale * up(down(x))`. */
 interface LoraLayer {
@@ -38,12 +24,12 @@ export interface LoraTensor {
   readonly data: Float32Array;
 }
 
-const PREFIXES = ["transformer.", "model.diffusion_model.", "diffusion_model."];
-const PAIRS: readonly (readonly [string, string])[] = [
-  [".lora_A.weight", ".lora_B.weight"],
-  [".lora.down.weight", ".lora.up.weight"],
-  [".lora_down.weight", ".lora_up.weight"],
-];
+const PARTS = [
+  [".lora_A.weight", "down", "peft"], [".lora_B.weight", "up", "peft"],
+  [".lora.down.weight", "down", "diffusers"], [".lora.up.weight", "up", "diffusers"],
+  [".lora_down.weight", "down", "kohya"], [".lora_up.weight", "up", "kohya"],
+  [".alpha", "alpha", undefined],
+] as const;
 
 interface PeftMetadata {
   readonly alpha?: number;
@@ -91,56 +77,38 @@ function patternValue(patterns: Readonly<Record<string, number>>, module: string
   return undefined;
 }
 
-/**
- * Build an adapter from a LoRA state dict. `baseShapes` is the denoiser's weight
- * inventory. Every adapted module must name one
- * of its linears, with matching input and output widths.
- */
+/** Match complete matrix pairs against the denoiser's linear layers. */
 export function loraFromStateDict(
-  tensors: ReadonlyMap<string, LoraTensor>,
+  tensors: Iterable<readonly [string, LoraTensor]>,
   metadata: Readonly<Record<string, string>> | null,
   baseShapes: Readonly<Record<string, readonly number[]>>,
 ): LoraAdapter {
   const peft = peftMetadata(metadata);
-  const byModule = new Map<string, { down?: LoraTensor; up?: LoraTensor; alpha?: number; kohya: boolean }>();
+  const byModule = new Map<string, { down?: LoraTensor; up?: LoraTensor; alpha?: LoraTensor; format?: typeof PARTS[number][2] }>();
   for (const [key, tensor] of tensors) {
     if (key.includes("dora_scale") || key.includes("lora_magnitude_vector")) throw new Error("DoRA adapters are not supported");
-    const prefix = PREFIXES.find((p) => key.startsWith(p));
     if (/^(text_encoder|te\d?|lora_te\d?)[._]/.test(key)) {
       throw new Error(`LoRA key ${key} adapts the text encoder; only the denoiser takes adapters`);
     }
     if (key.startsWith("lora_unet_")) throw new Error(`Flattened Kohya LoRA keys (${key}) are not supported; use dotted module names`);
-    const name = prefix ? key.slice(prefix.length) : key;
-    let matched = false;
-    for (const [downSuffix, upSuffix] of PAIRS) {
-      for (const [suffix, role] of [[downSuffix, "down"], [upSuffix, "up"]] as const) {
-        if (!name.endsWith(suffix)) continue;
-        const module = name.slice(0, -suffix.length);
-        const entry = byModule.get(module) ?? { kohya: false };
-        if (entry[role]) throw new Error(`LoRA module ${module} has two ${role} weights`);
-        entry[role] = tensor;
-        entry.kohya ||= downSuffix === ".lora_down.weight";
-        byModule.set(module, entry);
-        matched = true;
-      }
-    }
-    if (matched) continue;
-    if (name.endsWith(".alpha")) {
-      if (tensor.data.length !== 1) throw new Error(`LoRA ${key} must be a scalar`);
-      const module = name.slice(0, -".alpha".length);
-      const entry = byModule.get(module) ?? { kohya: false };
-      entry.alpha = tensor.data[0];
-      byModule.set(module, entry);
-      continue;
-    }
-    if (name.endsWith(".diff") || name.endsWith(".diff_b") || name.endsWith(".bias")) {
+    if (/\.(diff|diff_b|bias)$/.test(key)) {
       throw new Error(`LoRA key ${key} carries a full weight or bias difference, which is not supported`);
     }
-    throw new Error(`Unrecognized LoRA key ${key}`);
+    const part = PARTS.find(([suffix]) => key.endsWith(suffix));
+    if (!part) throw new Error(`Unrecognized LoRA key ${key}`);
+    const [suffix, role, format] = part;
+    const module = key.slice(0, -suffix.length).replace(/^(transformer|(?:model\.)?diffusion_model)\./, "");
+    const entry = byModule.get(module) ?? {};
+    if (entry[role]) throw new Error(`LoRA module ${module} has two ${role} weights`);
+    if (role === "alpha" && tensor.data.length !== 1) throw new Error(`LoRA ${key} must be a scalar`);
+    if (format && entry.format && format !== entry.format) throw new Error(`LoRA module ${module} has mixed matrix formats`);
+    entry.format ??= format;
+    entry[role] = tensor;
+    byModule.set(module, entry);
   }
 
   const layers = new Map<string, LoraLayer>();
-  for (const [module, { down, up, alpha, kohya }] of byModule) {
+  for (const [module, { down, up, alpha, format }] of byModule) {
     if (!down || !up) throw new Error(`LoRA module ${module} needs both its down (A) and up (B) weights`);
     const base = baseShapes[`${module}.weight`];
     if (!base || base.length !== 2) {
@@ -154,8 +122,8 @@ export function loraFromStateDict(
     }
     // Diffusers folds a Kohya alpha into the weights and reads only metadata for PEFT keys.
     let scale = 1;
-    if (kohya) {
-      if (alpha !== undefined) scale = alpha / rank;
+    if (format === "kohya") {
+      if (alpha) scale = alpha.data[0] / rank;
     } else if (peft) {
       const r = patternValue(peft.rankPattern, module) ?? peft.rank ?? rank;
       const a = patternValue(peft.alphaPattern, module) ?? peft.alpha ?? r;
@@ -172,7 +140,7 @@ export function loraFromStateDict(
 /** A LoRA safetensors file's tensors, widened to f32, and its metadata. */
 export async function readLoraStateDict(location: { root: string; file: string }, reads?: ReadCounter):
 Promise<{ tensors: Map<string, LoraTensor>; metadata: Readonly<Record<string, string>> | null }> {
-  const source = await getPipelineIo().openSafeTensorsResource(location.root, location.file, { reads });
+  const source = await openPipelineSafe(location.root, location.file, reads);
   try {
     const names = source.names();
     for (const name of names) assertSourceDtype(source.info(name).dtype);
@@ -182,9 +150,10 @@ Promise<{ tensors: Map<string, LoraTensor>; metadata: Readonly<Record<string, st
     await source.streamAll(({ bytes, tensors }) => {
       for (const { name, offset, length } of tensors) {
         const { dtype, shape } = source.info(name);
-        read.set(name, { shape, data: sourceBytesToFloat32(dtype as SourceDtype, bytes.slice(offset, offset + length)) });
+        const data = convertBytes(dtype as SourceDtype, "float32", bytes.subarray(offset, offset + length)) as Float32Array;
+        read.set(name, { shape, data });
       }
-    });
+    }, { signal: reads?.signal });
     return { tensors: new Map(names.map((name) => [name, read.get(name)!])), metadata: source.metadata };
   } finally {
     await source.close();

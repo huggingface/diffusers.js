@@ -6,11 +6,7 @@ import { createGpuResourceScope } from "../../utils/gpu-resources.ts";
 import { startGpuTimer } from "./gpu-phase-fences.ts";
 import { denoiseEuler, type DenoisingOptions } from "../callable.ts";
 import type { PipelineStage } from "../progress.ts";
-import {
-  type FlowMatchEulerDiscreteScheduler,
-  computeEmpiricalMu,
-  linearSigmas,
-} from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
+import { type FlowMatchEulerDiscreteScheduler, linearSigmas } from "../../schedulers/scheduling_flow_match_euler_discrete.ts";
 import type { Flux2PackedLatents } from "../../models/flux2/latent-utils.ts";
 
 /** A generation progress event with an optional completed step count. */
@@ -33,6 +29,15 @@ interface DecodeFlux2PackedLatentsOptions {
   hsPackedT: KernelGpuTensor;
   latents: Pick<Flux2PackedLatents, "latentH" | "latentW">;
   log?: Flux2PhaseLog | null;
+}
+
+/** Diffusers' FLUX.2 fit between the 10- and 200-step shifts. Long sequences use the latter directly. */
+export function computeEmpiricalMu(imageSeqLen: number, numSteps: number): number {
+  const m200 = 0.00016927 * imageSeqLen + 0.45666666;
+  if (imageSeqLen > 4300) return m200;
+  const m10 = 8.73809524e-5 * imageSeqLen + 1.89833333;
+  const slope = (m200 - m10) / 190;
+  return slope * numSteps + (m200 - 200 * slope);
 }
 
 /** FLUX.2 computes mu from the requested step count even with explicit sigmas. */

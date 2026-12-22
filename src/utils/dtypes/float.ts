@@ -124,7 +124,7 @@ export function bf16BytesToFloat32(bytes: Uint8Array): Float32Array {
 }
 
 /**
- * Widen BF16 values into an existing FP32 destination.
+ * Widen BF16 values into an existing FP32 destination. Offset and stride are in elements.
  *
  * The conversion is bit-exact: BF16 is the high half of IEEE FP32, so values
  * are written through the destination's uint32 representation without
@@ -134,18 +134,20 @@ export function bf16BytesToFloat32Into(
   bytes: Uint8Array,
   out: Float32Array,
   dstOffset = 0,
+  dstStride = 1,
 ): Float32Array {
   const count = halfElementCount(bytes, "BF16");
-  validateDestinationRange(out.length, dstOffset, count, "BF16 -> F32");
+  if (!Number.isSafeInteger(dstStride) || dstStride < 1) throw new RangeError("BF16 -> F32 stride must be a positive integer");
+  validateDestinationRange(out.length, dstOffset, count ? (count - 1) * dstStride + 1 : 0, "BF16 -> F32");
   const outU32 = new Uint32Array(out.buffer, out.byteOffset, out.length);
   if (HOST_IS_LITTLE_ENDIAN && bytes.byteOffset % 2 === 0) {
     const u16 = new Uint16Array(bytes.buffer, bytes.byteOffset, count);
-    for (let i = 0; i < count; ++i) outU32[dstOffset + i] = u16[i] << 16;
+    for (let i = 0, dst = dstOffset; i < count; ++i, dst += dstStride) outU32[dst] = u16[i] << 16;
   } else {
-    for (let i = 0; i < count; ++i) {
+    for (let i = 0, dst = dstOffset; i < count; ++i, dst += dstStride) {
       const lo = bytes[i * 2];
       const hi = bytes[i * 2 + 1];
-      outU32[dstOffset + i] = ((hi << 8) | lo) << 16;
+      outU32[dst] = ((hi << 8) | lo) << 16;
     }
   }
   return out;

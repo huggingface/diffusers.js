@@ -33,10 +33,18 @@ export interface SnapshotReads extends Pick<ResourceReadOptions, "signal" | "fet
   readonly listings?: Map<string, ReturnType<typeof listRepoFiles>>;
 }
 
+// Index reads are shared only during the factory's initial load.
+const indexes = Symbol();
+interface FactoryOptions extends Pick<ResourceReadOptions, "fetch" | "signal"> {
+  revision?: string;
+  token?: string;
+  [indexes]?: Map<string, Record<string, unknown> | null>;
+}
+
 // The pipeline shares its reader across components without adding public component options.
 const snapshot = Symbol();
-export function snapshotOptions(signal?: AbortSignal, token?: string): FromPretrainedOptions & { [snapshot]: SnapshotReads } {
-  return { [snapshot]: { signal, fetch: tokenFetch(token), listings: new Map() } };
+export function snapshotOptions({ signal, token, fetch = tokenFetch(token) }: FactoryOptions): FromPretrainedOptions & { [snapshot]: SnapshotReads } {
+  return { [snapshot]: { signal, fetch, listings: new Map() } };
 }
 
 export function componentReads(options: FromPretrainedOptions & { token?: string; [snapshot]?: SnapshotReads }): SnapshotReads {
@@ -75,16 +83,6 @@ export async function readModelIndex(
   return index;
 }
 
-// Keep the factory's index reads private to the initial load, even when a
-// modular wrapper saves its options to reload components later.
-const indexes = Symbol();
-interface FactoryOptions {
-  revision?: string;
-  token?: string;
-  signal?: AbortSignal;
-  [indexes]?: Map<string, Record<string, unknown> | null>;
-}
-
 export function factoryOptions(options: FactoryOptions = {}): FactoryOptions {
   return { ...options, [indexes]: new Map() };
 }
@@ -92,7 +90,7 @@ export function factoryOptions(options: FactoryOptions = {}): FactoryOptions {
 /** Prefer a supported modular index when requested. Wrappers load the standard snapshot. */
 export async function pipelineClassOf(
   path: string,
-  options: FactoryOptions & Pick<ResourceReadOptions, "fetch">,
+  options: FactoryOptions,
   modular?: Partial<Record<SupportedPipeline, unknown>>,
 ): Promise<unknown> {
   const { revision, signal, fetch = tokenFetch(options.token) } = options;
@@ -114,13 +112,15 @@ export async function pipelineClassOf(
   throw new Error(`${root} is not a Diffusers snapshot (missing pipeline class)`);
 }
 
-/** A snapshot's `model_index.json` or `modular_model_index.json`, checked to name `pipeline`. */
-async function readCheckedModelIndex(root: string, file: string, pipeline: SupportedPipeline,
-  options: FactoryOptions, fetch?: ResourceReadOptions["fetch"]): Promise<Record<string, unknown>> {
-  options.signal?.throwIfAborted();
-  const cached = options[indexes]?.get(`${root}/${file}`);
-  options[indexes]?.clear();
-  const index = cached === undefined ? await readModelIndex(root, file, options.signal, fetch) : cached;
+/** Direct snapshots may omit an index when the loader allows it. A present index must always match. */
+async function readCheckedModelIndex(root: string, file: string,
+  { pipeline, options, entry }: Awaited<ReturnType<typeof resolvePipeline>>, optional = false): Promise<Record<string, unknown>> {
+  const { signal, fetch = tokenFetch(options.token), [indexes]: cache } = options;
+  signal?.throwIfAborted();
+  const cached = cache?.get(`${root}/${file}`);
+  cache?.clear();
+  const index = cached === undefined ? await readModelIndex(root, file, signal, fetch) : cached;
+  if (index === null && optional && !entry) return {};
   if (!index) throw new Error(`${root} is not a Diffusers snapshot (missing ${file})`);
   if (index._class_name !== pipeline) throw new Error(`${root} holds ${String(index._class_name)}, not ${pipeline}`);
   return index;
@@ -263,18 +263,19 @@ export async function loadComponents<T extends Record<string, unknown>>(componen
  *  for its tokenizer and scheduler config. Call only the readers needed for this pipeline. */
 export async function readPipelineSnapshot<SchedulerConfig = FlowMatchEulerConfig>(
   checkpoint: ReturnType<typeof resolvePipeline>,
-  { tokenizer = true }: { tokenizer?: boolean } = {},
+  { tokenizer = true, files = [], optionalIndex = false }: { tokenizer?: boolean; files?: readonly string[]; optionalIndex?: boolean } = {},
 ) {
   const resolved = await checkpoint;
   const { options } = resolved;
   const root = await componentRoot(resolved);
-  const componentOptions = snapshotOptions(options.signal, options.token);
-  const reads = componentOptions[snapshot];
-  const index = await readCheckedModelIndex(root, "model_index.json", resolved.pipeline, options, reads.fetch);
+  const index = await readCheckedModelIndex(root, "model_index.json", resolved, optionalIndex);
   await resolveLocation(root, { files: [
     ...(options.scheduler ? [] : ["scheduler/scheduler_config.json"]),
     ...(tokenizer ? ["tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json"] : []),
+    ...files,
   ] });
+  const componentOptions = snapshotOptions(options);
+  const reads = componentOptions[snapshot];
   return {
     root, componentOptions, repoRoot: resolved.root, repoId: resolved.repoId, entry: resolved.entry,
     gguf: resolved.gguf, textEncoderGguf: resolved.textEncoderGguf, index,
@@ -294,7 +295,7 @@ export async function readModularPipelineSnapshot(
   const resolved = await checkpoint;
   const { options } = resolved;
   const root = await componentRoot(resolved, ["modular_model_index.json"]);
-  await readCheckedModelIndex(root, "modular_model_index.json", resolved.pipeline, options, tokenFetch(options.token));
+  await readCheckedModelIndex(root, "modular_model_index.json", resolved);
   let gguf = options.transformer ? undefined : resolved.gguf;
   if (gguf && resolved.entry?.gguf) gguf = await repoFile(resolved.root, gguf);
   options.signal?.throwIfAborted();

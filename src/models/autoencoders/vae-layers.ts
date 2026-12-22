@@ -1,10 +1,40 @@
 /** Kernels and resident weights for the Qwen-Image VAE and Wan's causal video VAE, and the layers they share. */
-import { type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
+import type { KernelContext, KernelGpuTensor, KernelGraphBuilder, KernelSymbolicTensor } from "@huggingface/kernels";
 import type { ShardedSafeTensors } from "../../utils/safetensors/sharded-reader.ts";
 import { uploadWeights } from "../../loaders/upload-weights.ts";
 import { loadWithKernels, withComponentContext } from "../../loaders/weight-plan.ts";
 import { requireWeight } from "../../loaders/component-weights.ts";
 import { loadKernels, pinnedKernel, type KernelGroup, type PinnedKernel } from "../../kernels/pinned-kernel.ts";
+
+/** Record weight shapes for one VAE encoder or decoder in traversal order. */
+export function vaeWeightInventory(convolutionRank: 2 | 3) {
+  const shapes: Record<string, readonly number[]> = {};
+  const defaultKernel = new Array<number>(convolutionRank).fill(3);
+  const pointwiseKernel = new Array<number>(convolutionRank).fill(1);
+  const conv = (name: string, from: number, to: number, kernel: readonly number[] = defaultKernel): void => {
+    shapes[`${name}.weight`] = [to, from, ...kernel];
+    shapes[`${name}.bias`] = [to];
+  };
+  const pointwise = (name: string, from: number, to: number) => conv(name, from, to, pointwiseKernel);
+  const norm = (name: string, channels: number): void => { shapes[`${name}.gamma`] = [channels, 1, 1, 1]; };
+  const resnet = (name: string, from: number, to: number): void => {
+    norm(`${name}.norm1`, from);
+    conv(`${name}.conv1`, from, to);
+    norm(`${name}.norm2`, to);
+    conv(`${name}.conv2`, to, to);
+    if (from !== to) pointwise(`${name}.conv_shortcut`, from, to);
+  };
+  const midBlock = (name: string, channels: number): void => {
+    resnet(`${name}.resnets.0`, channels, channels);
+    // Mid-block attention is spatial even when the surrounding convolutions span time.
+    const attention = `${name}.attentions.0`;
+    shapes[`${attention}.norm.gamma`] = [channels, 1, 1];
+    conv(`${attention}.to_qkv`, channels, 3 * channels, [1, 1]);
+    conv(`${attention}.proj`, channels, channels, [1, 1]);
+    resnet(`${name}.resnets.1`, channels, channels);
+  };
+  return { shapes, conv, pointwise, norm, resnet, midBlock };
+}
 
 const sharedOps = {
   add: "ai.onnx.Add", attention: "ai.onnx.Attention", conv: "ai.onnx.Conv",
@@ -25,11 +55,11 @@ export async function vaeOps(dtype: "F32" | "BF16") {
 export interface VaeKernels {
   readonly context: KernelContext;
   readonly weights: Readonly<Record<string, KernelGpuTensor>>;
+  readonly shapes: Readonly<Record<string, readonly number[]>>;
   readonly ops: Awaited<ReturnType<typeof vaeOps>>;
 }
 
-export function loadVaeKernels(context: KernelContext, source: ShardedSafeTensors,
-  shapes: Readonly<Record<string, readonly number[]>>): Promise<VaeKernels> {
+export function loadVaeKernels(context: KernelContext, source: ShardedSafeTensors, shapes: VaeKernels["shapes"]): Promise<VaeKernels> {
   return withComponentContext(context, async () => {
     const dtype = source.info(Object.keys(shapes)[0]!).dtype;
     if (dtype !== "BF16" && dtype !== "F32") throw new Error(`Unsupported VAE dtype ${dtype}`);
@@ -40,20 +70,20 @@ export function loadVaeKernels(context: KernelContext, source: ShardedSafeTensor
       convert: (name) => dtype === "F32" || !name.endsWith(".weight") ? "float32" : undefined,
     });
     const [weights, ops] = await loadWithKernels(upload, () => vaeOps(dtype));
-    return { context, weights, ops };
+    return { context, weights, shapes, ops };
   });
 }
 
 type Tensor = KernelSymbolicTensor;
 
-export function vaeLayers(g: KernelGraphBuilder, { ops, weights, context }: VaeKernels, shapes: Readonly<Record<string, readonly number[]>>) {
+export function vaeLayers(g: KernelGraphBuilder, { ops, weights, shapes, context }: VaeKernels) {
   const raw = requireWeight(weights, "VAE");
   const weight = (name: string) => {
     const tensor = raw(name);
-    const shape = shapes[name];
     if (tensor.dtype === "float32") return tensor;
+    const shape = shapes[name];
     const count = shape.reduce((a, b) => a * b, 1);
-    return g.op(ops.widen!, { bitsT: tensor }, { args: { count }, outputs: { yT: { shape: [count] } } }).yT.view({ shape });
+    return g.op(ops.widen!, { bitsT: tensor }, { args: { count } }).yT.view({ shape });
   };
   const add = (a: Tensor, b: Tensor) => g.op(ops.add, { a, b }).c;
   const conv = (name: string, x: Tensor, kernel: number,
@@ -94,7 +124,17 @@ export function vaeLayers(g: KernelGraphBuilder, { ops, weights, context }: VaeK
     const channels = g.op(ops.transpose, { data: attended.view({ shape: [N, C] }) }, { attrs: { perm: [1, 0] } }).transposed;
     return add(conv(`${name}.proj`, channels.view({ shape: x.shape }), 1), x);
   };
-  return { weight, add, conv, norm, resnet, attention };
+  const midBlock = (name: string, x: Tensor, slice: PinnedKernel<"ai.onnx.Slice"> | undefined) => {
+    const hidden = resnet(`${name}.resnets.0`, x, x.shape[1]);
+    const attended = attention(`${name}.attentions.0`, hidden, slice);
+    return resnet(`${name}.resnets.1`, attended, x.shape[1]);
+  };
+  const upsample = (x: Tensor) => {
+    const [n, channels, height, width] = x.shape;
+    return g.op(ops.resize, { x }, { attrs: { mode: "nearest", coordinate_transformation_mode: "asymmetric", nearest_mode: "floor" },
+      outputs: { y: { shape: [n, channels, height * 2, width * 2] } } }).y;
+  };
+  return { weight, add, conv, norm, resnet, attention, midBlock, upsample };
 }
 
 export async function readVaeOutput(tensor: KernelGpuTensor): Promise<Float32Array> {

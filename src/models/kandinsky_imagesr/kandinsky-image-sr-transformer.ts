@@ -1,21 +1,13 @@
-// Kandinsky ImageSR 2.0's denoiser, Diffusers' `KandinskyImageSRTransformer3DModel`: Kandinsky 5's
-// visual blocks with the zero-text conditioning evaluated ahead of time. For each supported timestep
-// row, a block stores its six modulation vectors (`visual_modulation_table`) and what its
-// cross-attention to the zero text adds (`xattn_bias_table`), so a block is LayerNorm and modulation,
-// self-attention under 3-D rotary positions (per-head RMS-normalized queries and keys), a gated
-// residual, the baked cross-attention row, then a GELU feed-forward and its gated residual. Only the
-// output head still projects its timestep embedding.
-//
-// One compiled graph serves every call: each run copies the timestep's rows of the uploaded tables
-// into its inputs. It reads a tile's latent mean and writes the latents the decoder reads, so the
-// scaling, the 2x2 patches and the one-step correction run on the GPU with the blocks. Activations are
-// f32; the projections' Q8_0 or BF16 weights widen exactly and accumulate in f32, adding their bias
-// (and the GELU) in the same pass.
+// Kandinsky ImageSR precomputes zero-text conditioning for each supported timestep.
+// Each tile uses the same graph with one row per modulation and cross-attention table.
+// Only the output head projects a timestep embedding.
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelSymbolicTensor, type KernelTensorSpec } from "@huggingface/kernels";
-import type { GGUFRangeReader } from "../../utils/gguf/range-reader.ts";
+import type { SourceDtype } from "../../utils/dtypes/float.ts";
+import { GGML_TYPE, type GGUFTensorIndex } from "../../utils/gguf/reader.ts";
 import { buildRopeTables } from "../embeddings.ts";
 import { attentionScale } from "../attention.ts";
 import { loadKernels, type KernelGroup } from "../../kernels/pinned-kernel.ts";
+import { packLayout } from "../../loaders/gguf-pack.ts";
 import { identityGgufMap, loadKernelGgufFile, type GgufWeights } from "../../loaders/gguf-weights.ts";
 import { bf16ProjectionPlan, uploadWeights } from "../../loaders/upload-weights.ts";
 import { openGguf } from "../../loaders/checkpoints.ts";
@@ -47,23 +39,25 @@ const LAYER_NORM_EPS = 1e-5;
 const RMS_NORM_EPS = 2 ** -23;
 const ROPE_THETA = 10000;
 
-function checkConfig(c: KandinskyImageSRTransformerConfig): void {
+/** Both checkpoint formats use the same shapes. Only packed projections can fuse GELU. */
+export function kandinskyImageSRTransformerWeightPlan(c: KandinskyImageSRTransformerConfig) {
   if (c.patch_size.length !== 3 || c.patch_size[0] !== 1 || c.axes_dims.length !== 3) {
     throw new Error("KandinskyImageSRTransformer3DModel: only single-frame patches with three rotary axes are supported");
   }
-  if (c.model_dim % c.axes_dims.reduce((a, b) => a + b, 0)) throw new Error("model_dim must be a multiple of the head width sum(axes_dims)");
-}
-
-/** The GGUF and safetensors checkpoints use the same shapes and names. */
-export function kandinskyImageSRTransformerWeightPlan(c: KandinskyImageSRTransformerConfig) {
-  checkConfig(c);
-  const D = c.model_dim, rows = c.baked_timesteps.length, patch = c.patch_size[1]! * c.patch_size[2]!;
+  const [, ph, pw] = c.patch_size as [number, number, number];
+  const D = c.model_dim, rows = c.baked_timesteps.length, patch = ph * pw, size = c.baked_latent_size;
   const headDim = c.axes_dims.reduce((a, b) => a + b, 0);
+  if (D % headDim !== 0) throw new Error("model_dim must be a multiple of the head width sum(axes_dims)");
+  if (size % ph !== 0 || size % pw !== 0 || size <= 0) throw new Error(`baked_latent_size must be a positive multiple of the ${ph}x${pw} patch`);
+  if (c.in_visual_dim !== c.out_visual_dim) throw new Error("The one-step correction needs out_visual_dim equal to in_visual_dim");
   const dense: Record<string, readonly number[]> = { "time_embed_table": [rows, c.time_dim] };
   const projections: Record<string, readonly [number, number]> = {};
-  function linear(name: string, out: number, input: number) {
+  type Epilogue = "bias" | "GELU" | "none";
+  const epilogue: Record<string, Epilogue | undefined> = {};
+  function linear(name: string, out: number, input: number, op: Epilogue = "bias") {
     projections[`${name}.weight`] = [out, input];
-    dense[`${name}.bias`] = [out];
+    epilogue[`${name}.weight`] = op;
+    if (op === "bias") dense[`${name}.bias`] = [out];
   }
   linear("visual_embeddings.in_layer", D, patch * c.in_visual_dim);
   linear("out_layer.modulation.out_layer", 2 * D, c.time_dim);
@@ -73,12 +67,38 @@ export function kandinskyImageSRTransformerWeightPlan(c: KandinskyImageSRTransfo
     for (const name of ["to_query", "to_key", "to_value", "out_layer"]) linear(`${p}.self_attention.${name}`, D, D);
     dense[`${p}.self_attention.query_norm.weight`] = [headDim];
     dense[`${p}.self_attention.key_norm.weight`] = [headDim];
-    projections[`${p}.feed_forward.in_layer.weight`] = [c.ff_dim, D];
-    projections[`${p}.feed_forward.out_layer.weight`] = [D, c.ff_dim];
+    linear(`${p}.feed_forward.in_layer`, c.ff_dim, D, "GELU");
+    linear(`${p}.feed_forward.out_layer`, D, c.ff_dim, "none");
     dense[`${p}.visual_modulation_table`] = [rows, 6 * D];
     dense[`${p}.xattn_bias_table`] = [rows, D];
   }
-  return bf16ProjectionPlan(projections, dense);
+  const { shapes, convert: targetDtype } = bf16ProjectionPlan(projections, dense);
+  function convert(name: string, dtype: SourceDtype) {
+    if (epilogue[name] === "GELU" && dtype !== "BF16") throw new Error(`${name}: GELU requires BF16 weights`);
+    return targetDtype(name, dtype);
+  }
+  function mapGguf(source: GGUFTensorIndex) {
+    if (source.metadata["general.architecture"] !== GGUF_ARCHITECTURE) throw new Error("Not a Kandinsky ImageSR GGUF");
+    const raw = source.metadata[GGUF_CONFIG], stored = typeof raw === "string" ? JSON.parse(raw) as Record<string, unknown> : null;
+    for (const [key, value] of Object.entries(c)) {
+      if (!key.startsWith("_") && JSON.stringify(stored?.[key]) !== JSON.stringify(value)) {
+        throw new Error(`The GGUF's transformer config does not match transformer/config.json for ${key}`);
+      }
+    }
+    const mapped = identityGgufMap(source, shapes, "Kandinsky ImageSR");
+    // GgufLinear fuses bias or GELU only for BF16 and Q8_0. Dense Gemm can add bias.
+    for (const name of mapped.keys()) {
+      const { type, typeName } = source.info(name);
+      const layout = packLayout(type), op = epilogue[name];
+      if (op === undefined && (layout || type === GGML_TYPE.BF16)) throw new Error(`${name} must load as float32`);
+      if (op === "GELU" && type !== GGML_TYPE.BF16 && layout?.format !== "q8_0") throw new Error(`${name}: GELU requires BF16 or Q8_0`);
+      if (layout && (layout.lut !== undefined || (op === "bias" && layout.format !== "q8_0"))) {
+        throw new Error(`${name}: unsupported ${typeName} projection`);
+      }
+    }
+    return mapped;
+  }
+  return { shapes, mapGguf, convert, epilogue, headDim, ph, pw };
 }
 
 /** The table row the model reads for a flow time in (0, 1): the nearest baked timestep, as Diffusers' forward picks it. */
@@ -87,44 +107,28 @@ export function kandinskyImageSRTimestepRow(c: KandinskyImageSRTransformerConfig
   return distances.indexOf(Math.min(...distances));
 }
 
-/** The GGUF's embedded config must agree with every setting of the snapshot's `transformer/config.json`. */
-function checkEmbeddedConfig(source: GGUFRangeReader, c: KandinskyImageSRTransformerConfig): void {
-  if (source.metadata["general.architecture"] !== GGUF_ARCHITECTURE) throw new Error("Not a Kandinsky ImageSR GGUF");
-  const raw = source.metadata[GGUF_CONFIG], stored = typeof raw === "string" ? JSON.parse(raw) as Record<string, unknown> : null;
-  const differs = !stored || Object.entries(c).some(([key, value]) => !key.startsWith("_") && key in stored && JSON.stringify(stored[key]) !== JSON.stringify(value));
-  if (differs) throw new Error("The GGUF's transformer config does not match transformer/config.json");
-}
-
 /** Check the same configuration, tensor names and shapes before a deferred upload. */
 export async function prepareKandinskyImageSRTransformer(source: KandinskyImageSRWeightSource,
   config: KandinskyImageSRTransformerConfig, reads: ReadCounter): Promise<void> {
-  const { shapes } = kandinskyImageSRTransformerWeightPlan(config);
+  const { shapes, mapGguf, convert } = kandinskyImageSRTransformerWeightPlan(config);
   if ("gguf" in source) {
-    const file = await openGguf(source.gguf, reads, gguf => {
-      checkEmbeddedConfig(gguf, config);
-      return [...identityGgufMap(gguf, shapes, "Kandinsky ImageSR").keys()];
-    });
+    const file = await openGguf(source.gguf, reads, gguf => [...mapGguf(gguf).keys()]);
     await file.close();
     return;
   }
   await readComponentWeights({ ...source, reads, select: () => Object.keys(shapes) }, "transformer", async weights => {
-    for (const [name, shape] of Object.entries(shapes)) checkedWeightDtype(weights, name, shape, ["BF16", "F32"]);
+    for (const [name, shape] of Object.entries(shapes)) convert(name, checkedWeightDtype(weights, name, shape, ["BF16", "F32"]));
   });
 }
 
 /** Upload the denoiser: Q8_0 projections stay packed and BF16 ones stay half words, every other tensor widens to f32. */
 export async function loadKandinskyImageSRTransformer(context: KernelContext, source: KandinskyImageSRWeightSource,
   config: KandinskyImageSRTransformerConfig, reads?: ReadCounter): Promise<GgufWeights> {
-  const { shapes, convert } = kandinskyImageSRTransformerWeightPlan(config);
-  if (!("gguf" in source)) {
-    const dense = await readComponentWeights({ ...source, reads }, "transformer", weights =>
-      uploadWeights(context, weights, shapes, { dtypes: ["BF16", "F32"], convert }));
-    return { dense, quant: {} };
-  }
-  return loadKernelGgufFile(context, source.gguf, gguf => {
-    checkEmbeddedConfig(gguf, config);
-    return identityGgufMap(gguf, shapes, "Kandinsky ImageSR");
-  }, { reads, halfAsFloat32: true });
+  const { shapes, mapGguf, convert } = kandinskyImageSRTransformerWeightPlan(config);
+  if ("gguf" in source) return loadKernelGgufFile(context, source.gguf, mapGguf, { reads, halfAsFloat32: true });
+  const dense = await readComponentWeights({ ...source, reads }, "transformer", weights =>
+    uploadWeights(context, weights, shapes, { dtypes: ["BF16", "F32"], convert }));
+  return { dense, quant: {} };
 }
 
 const ops = {
@@ -151,12 +155,9 @@ export interface KandinskyImageSRStep {
 export async function createKandinskyImageSRTransformer(context: KernelContext, c: KandinskyImageSRTransformerConfig,
   weights: GgufWeights) {
   const k = await loadKernels(ops);
-  const { shapes } = kandinskyImageSRTransformerWeightPlan(c);
-  const [, ph, pw] = c.patch_size as [number, number, number];
+  const { shapes, epilogue, headDim, ph, pw } = kandinskyImageSRTransformerWeightPlan(c);
   const latentH = c.baked_latent_size, latentW = c.baked_latent_size;
-  if (latentH % ph || latentW % pw || latentH <= 0) throw new Error(`baked_latent_size must be a positive multiple of the ${ph}x${pw} patch`);
-  if (c.in_visual_dim !== c.out_visual_dim) throw new Error("The one-step correction needs out_visual_dim equal to in_visual_dim");
-  const D = c.model_dim, headDim = c.axes_dims.reduce((a, b) => a + b, 0), heads = D / headDim, blocks = c.num_visual_blocks;
+  const D = c.model_dim, heads = D / headDim, blocks = c.num_visual_blocks;
   const channels = c.in_visual_dim, gridH = latentH / ph, gridW = latentW / pw, tokens = gridH * gridW, patchValues = ph * pw * channels;
   const latentShape = [channels, latentH, latentW], count = channels * latentH * latentW;
   // Rotary positions: time 0, then the patch's row and column, each axis its own band of the head.
@@ -180,17 +181,17 @@ export async function createKandinskyImageSRTransformer(context: KernelContext, 
 
   const graph = await compileGraph({ context, precomputeConstants: false, inputs }, (g, inputs) => {
     /** `x W^T + b`, with an optional exact GELU: Q8_0 and BF16 matrices in one pass, f32 ones by Gemm. */
-    const linear = (name: string, x: Tensor, { bias = true, gelu = false } = {}): KernelSymbolicTensor => {
-      const [out, inFeatures] = shapes[`${name}.weight`] as [number, number], rows = x.shape[0]!;
+    const linear = (name: string, x: Tensor): KernelSymbolicTensor => {
+      const key = `${name}.weight`, op = epilogue[key], bias = op === "bias" && dense(`${name}.bias`);
+      const [out, inFeatures] = shapes[key] as [number, number], rows = x.shape[0]!;
       if (x.shape[1] !== inFeatures) throw new Error(`${name} expected ${inFeatures} features, got ${x.shape[1]}`);
-      const q = weights.quant[`${name}.weight`], w = q ? undefined : dense(`${name}.weight`);
+      const q = weights.quant[key], w = q ? undefined : dense(key);
       if (w && w.dtype !== "uint32") {
-        if (gelu) throw new Error(`${name}: a dense GELU projection is not supported`);
-        return g.op(k.gemm, { a: x, b: w.view({ shape: [out, inFeatures] }), ...(bias && { c: dense(`${name}.bias`) }) }, { attrs: { transB: 1 } }).y;
+        return g.op(k.gemm, { a: x, b: w.view({ shape: [out, inFeatures] }), ...(bias && { c: bias }) }, { attrs: { transB: 1 } }).y;
       }
       const args = q ? { format: q.format, blockOffset: q.blockOffset, exact: 1 } : { format: "bf16" as const };
-      return g.op(k.matmul, { aT: x, bitsT: q?.bits ?? w!, ...(q && { scalesT: q.scales }), ...(bias && { bT: dense(`${name}.bias`) }) }, {
-        args: { M: rows, inFeatures, outFeatures: out, ...args, ...(gelu && { activation: "erf" as const }) },
+      return g.op(k.matmul, { aT: x, bitsT: q?.bits ?? w!, ...(q && { scalesT: q.scales }), ...(bias && { bT: bias }) }, {
+        args: { M: rows, inFeatures, outFeatures: out, ...args, ...(op === "GELU" && { activation: "erf" as const }) },
         outputs: { yT: { dtype: "float32", shape: [rows, out] } },
       }).yT;
     };
@@ -228,7 +229,7 @@ export async function createKandinskyImageSRTransformer(context: KernelContext, 
       hidden = gatedAdd(hidden, linear(`${a}.out_layer`, attn), table, 2 * D);
       hidden = g.op(k.add, { a: hidden, b: inputs[`bias${i}`]! }).c;
       const ff = `${p}.feed_forward`;
-      const mlp = linear(`${ff}.out_layer`, linear(`${ff}.in_layer`, modulate(hidden, table, 3 * D), { bias: false, gelu: true }), { bias: false });
+      const mlp = linear(`${ff}.out_layer`, linear(`${ff}.in_layer`, modulate(hidden, table, 3 * D)));
       hidden = gatedAdd(hidden, mlp, table, 5 * D);
     }
     const head = linear("out_layer.modulation.out_layer", g.op(k.swish, { x: inputs.time! }, { attrs: { alpha: 1 } }).y);

@@ -67,16 +67,15 @@ export function ggufProjections(g: KernelGraphBuilder, ops: ProjectionOps,
     return value;
   }
   function project(name: string, x: ProjectionInput, shape: readonly number[],
-    { out, bf16 = false, explicitOutputShape = false }: {
-      out?: Tensor; bf16?: boolean; explicitOutputShape?: boolean;
-    } = {}): KernelSymbolicTensor {
+    { out, bf16 = false }: { out?: Tensor; bf16?: boolean } = {}): KernelSymbolicTensor {
+    const [outFeatures, inFeatures] = shape;
+    if (x.shape[1] !== inFeatures) throw new Error(`${name} expected ${inFeatures} features, got ${x.shape[1]}`);
     const q = quant[name], dense = weights[name];
     if (!q && !(bf16 && dense?.dtype === "uint32")) {
       return g.op(ops.gemm!, { a: x, b: weight(name, shape) }, { attrs: { transB: 1 }, outputs: out ? { y: out } : undefined }).y;
     }
-    const [outFeatures, inFeatures] = shape, M = x.shape[0]!;
-    const args = { M, inFeatures, outFeatures };
-    const outputs = { yT: out ?? { dtype: "float32" as const, ...(explicitOutputShape ? { shape: [M, outFeatures] } : {}) } };
+    const args = { M: x.shape[0]!, inFeatures, outFeatures };
+    const outputs = { yT: out ?? { dtype: "float32" as const } };
     if (q?.format === "nf4") {
       if (!ops.bnb4) throw new Error(`${model} weight ${name} is NF4, which needs com.microsoft.MatMulBnb4`);
       return nf4Projection(g, ops.bnb4, x, q, undefined, outputs.yT);

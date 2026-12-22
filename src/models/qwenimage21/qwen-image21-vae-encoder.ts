@@ -9,7 +9,7 @@
 import { compileGraph, type KernelGpuTensor, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { loadKernels, type KernelGroup } from "../../kernels/pinned-kernel.ts";
 import { vaeLayers, type VaeKernels } from "../autoencoders/vae-layers.ts";
-import { qwenImage21VaeEncoderChannels, qwenImage21VaeEncoderWeightShapes, type QwenImage21VaeConfig } from "./qwen-image21-vae-config.ts";
+import { qwenImage21VaeEncoderChannels, type QwenImage21VaeConfig } from "./qwen-image21-vae-config.ts";
 
 const encoderOps = { mean: "ai.onnx.ReduceMean", concat: "ai.onnx.Concat", slice: "ai.onnx.Slice" } satisfies KernelGroup;
 
@@ -38,7 +38,7 @@ export class QwenImage21VaeEncoder {
     try {
       const input = { dtype: "float32", shape: [1, c.in_channels!, height, width] } as const;
       const graph = await compileGraph({ context, inputs: { pixels: input } }, (g, inputs) => {
-        const { conv, norm, resnet, attention, add } = vaeLayers(g, this.#kernels, qwenImage21VaeEncoderWeightShapes(c));
+        const { conv, norm, resnet, midBlock, add } = vaeLayers(g, this.#kernels);
         /** `AvgDown3D(in, outC, factorT, factorS)` for one frame: channel `c`'s values over
          *  (zero-padded frame, cell row, cell column) become `factorT * factorS^2`
          *  consecutive channels, and each run of `group` of them is averaged. */
@@ -69,10 +69,7 @@ export class QwenImage21VaeEncoder {
           const temporal = down && c.temperal_downsample[block];
           hidden = add(hidden, avgDown(input, to, temporal ? 2 : 1, down ? 2 : 1));
         }
-        const top = dims.at(-1)!;
-        hidden = resnet("encoder.mid_block.resnets.0", hidden, top);
-        hidden = attention("encoder.mid_block.attentions.0", hidden, slice);
-        hidden = resnet("encoder.mid_block.resnets.1", hidden, top);
+        hidden = midBlock("encoder.mid_block", hidden, slice);
         hidden = conv("encoder.conv_out", norm("encoder.norm_out", hidden, true), 3);
         const moments = conv("quant_conv", hidden, 1);
         const [h, w] = [height / factor, width / factor];

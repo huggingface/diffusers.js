@@ -81,9 +81,8 @@ export async function encodeUmt5(context: KernelContext, c: UMT5Config, { dense,
     const projection = ggufProjections(g, projections, dense, quant, { model: "UMT5" });
     const weight = (name: string) => projection.weight(name, shapes[name]);
     const project = (name: string, x: KernelSymbolicTensor) => {
-      const key = `${name}.weight`, shape = shapes[key];
-      if (x.shape[1] !== shape[1]) throw new Error(`${name} expected ${shape[1]} features, got ${x.shape[1]}`);
-      return projection.project(key, x, shape, { bf16: x.shape[0] >= 256 });
+      const key = `${name}.weight`;
+      return projection.project(key, x, shapes[key], { bf16: x.shape[0] >= 256 });
     };
     const norm = (name: string, xT: KernelSymbolicTensor) =>
       g.op(ops.rms, { xT, wT: weight(`${name}.weight`) }, { args: { rows: seq, dim: D, eps: c.layer_norm_epsilon } }).yT;

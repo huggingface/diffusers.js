@@ -33,9 +33,8 @@ interface StreamRangeChunksOptions {
   /** Maximum bytes admitted across concurrent chunks. Oversized chunks are
    * still admitted alone. Defaults to a browser-safe 96 MiB. */
   byteBudget?: number;
-  /** A multi-pass load can coalesce against all its ranges. A retaining cache keeps
-   * the gaps from the first request, so later passes reuse the same spans. */
-  coalesceAgainst?: readonly RangeEntry[];
+  /** A loader making several passes can reuse chunk boundaries across them. */
+  packChunks?: typeof packIntoChunks;
   /**
    * Share this set across all passes of a load. It prevents repeated reads of the
    * same tensor or overlapping chunks from inflating `onByteProgress`.
@@ -80,7 +79,7 @@ export async function streamRangeChunks(
     onProgress,
     onByteProgress,
     directDestinations,
-    coalesceAgainst,
+    packChunks = packIntoChunks,
     countedChunks,
   }: StreamRangeChunksOptions = {},
 ): Promise<void> {
@@ -94,12 +93,10 @@ export async function streamRangeChunks(
     && directDestinations?.size
     ? directDestinations
     : undefined;
-  const packOptions = { maxBytes: chunkMaxBytes, maxGap: source.url.startsWith("cache:") ? 0 : chunkMaxGap };
-  // A read plan only helps when the filler it pulls in is retained for the passes that want it.
-  const plan = coalesceAgainst?.length && source.retainsWrittenTensors ? coalesceAgainst : undefined;
-  const chunks = plan
-    ? planStreamChunks(entries, plan, packOptions)
-    : packIntoChunks(entries, { ...packOptions, isolate: isolateDirectDestinations });
+  const chunks = packChunks(entries, {
+    maxBytes: chunkMaxBytes, maxGap: source.url.startsWith("cache:") ? 0 : chunkMaxGap,
+    isolate: isolateDirectDestinations,
+  });
   const totalBytes = chunks.reduce((s, c) => s + (c.end - c.begin), 0);
   let loaded = 0;
 
@@ -240,43 +237,3 @@ export async function runChunks<T extends { begin: number; end: number }>(
 }
 
 type PackedRangeChunk = ReturnType<typeof packIntoChunks>[number];
-
-/** Reuse the plan's read boundaries, including gaps. Read entries outside the plan separately. */
-function planStreamChunks(
-  entries: readonly RangeEntry[],
-  plan: readonly RangeEntry[],
-  options: { readonly maxBytes: number; readonly maxGap: number },
-): PackedRangeChunk[] {
-  const planChunks = packIntoChunks(plan, options);
-  // Plan chunks are disjoint and ordered, so an entry's chunk is found by the last chunk beginning
-  // at or before it — a binary search over chunk starts.
-  const starts = planChunks.map((chunk) => chunk.begin);
-  const chunkFor = (entry: RangeEntry): PackedRangeChunk | undefined => {
-    let lo = 0;
-    let hi = starts.length - 1;
-    let found = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (starts[mid] <= entry.begin) { found = mid; lo = mid + 1; } else { hi = mid - 1; }
-    }
-    const chunk = found === -1 ? undefined : planChunks[found];
-    return chunk && entry.end <= chunk.end ? chunk : undefined;
-  };
-
-  const grouped = new Map<PackedRangeChunk, RangeEntry[]>();
-  const standalone: RangeEntry[] = [];
-  for (const entry of entries) {
-    const chunk = chunkFor(entry);
-    if (!chunk) { standalone.push(entry); continue; }
-    const members = grouped.get(chunk);
-    if (members) members.push(entry); else grouped.set(chunk, [entry]);
-  }
-
-  const out: PackedRangeChunk[] = [...grouped].map(([chunk, tensors]) => ({
-    begin: chunk.begin,
-    end: chunk.end,
-    tensors: tensors.sort((a, b) => a.begin - b.begin),
-  }));
-  out.push(...packIntoChunks(standalone, options));
-  return out.sort((a, b) => a.begin - b.begin);
-}

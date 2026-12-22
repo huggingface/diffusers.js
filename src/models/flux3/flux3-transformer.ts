@@ -42,6 +42,8 @@ export function flux3TransformerWeightShapes(c: Flux3TransformerConfig): Record<
   const shapes: Record<string, readonly number[]> = {
     "time_in.in_layer.weight": [inner, c.timestep_channels],
     "time_in.out_layer.weight": [inner, inner],
+    "ref_time_in.in_layer.weight": [inner, c.timestep_channels],
+    "ref_time_in.out_layer.weight": [inner, inner],
     "early_stream_modulations.image.lin.weight": [3 * inner, inner],
     "early_stream_modulations.txt.lin.weight": [3 * inner, inner],
     "single_stream_modulations.image.lin.weight": [3 * inner, inner],
@@ -51,10 +53,6 @@ export function flux3TransformerWeightShapes(c: Flux3TransformerConfig): Record<
     "final_layer.image.adaLN_modulation.1.weight": [2 * inner, inner],
     "final_layer.image.linear.weight": [c.in_channels, inner],
   };
-  if (c.flow_map) {
-    shapes["ref_time_in.in_layer.weight"] = [inner, c.timestep_channels];
-    shapes["ref_time_in.out_layer.weight"] = [inner, inner];
-  }
   const block = (prefix: string) => {
     for (const name of ["q_proj", "k_proj", "v_proj", "attn_out"]) shapes[`${prefix}.${name}.weight`] = [inner, inner];
     shapes[`${prefix}.mlp_in.weight`] = [2 * mlp, inner];
@@ -84,7 +82,6 @@ type Tensor = KernelGpuTensor | KernelSymbolicTensor | { data: Float32Array; sha
 /** Compile one generation's denoiser for its prompt and image geometry. */
 export async function createFlux3Transformer(context: KernelContext, c: Flux3TransformerConfig, weights: GgufWeights,
   promptEmbeds: KernelGpuTensor, latentH: number, latentW: number, sample: KernelGpuTensor) {
-  if (!c.flow_map) throw new Error("This FLUX.3 denoiser runs the step-distilled (flow_map) checkpoint");
   const [textSeq, width] = promptEmbeds.shape;
   if (promptEmbeds.dtype !== "float32" || promptEmbeds.shape.length !== 2 || width !== c.joint_attention_dim) {
     throw new Error("FLUX.3 prompt embedding shape or dtype mismatch");
@@ -110,12 +107,8 @@ export async function createFlux3Transformer(context: KernelContext, c: Flux3Tra
   const graph = await compileGraph({ context, precomputeConstants: false, inputs: {
     sigmas: { dtype: "float32", shape: [2] }, time: timeShape, target: timeShape,
   } }, (g, inputs) => {
-    const { project } = ggufProjections(g, projections, weights.dense, weights.quant, { model: "FLUX.3", cacheWeights: true });
-    const linear = (name: string, x: Tensor) => {
-      const shape = shapes[name]!, inFeatures = shape[1];
-      if (x.shape[1] !== inFeatures) throw new Error(`${name} expected ${inFeatures} features, got ${x.shape[1]}`);
-      return project(name, x, shape, { bf16: x.shape[0]! >= 64, explicitOutputShape: true });
-    };
+    const { weight, project } = ggufProjections(g, projections, weights.dense, weights.quant, { model: "FLUX.3", cacheWeights: true });
+    const linear = (name: string, x: Tensor) => project(name, x, shapes[name]!, { bf16: x.shape[0]! >= 64 });
     const silu = (x: Tensor) => g.op(ops.swish, { x }, { attrs: { alpha: 1 } }).y;
     const add = (a: Tensor, b: Tensor) => g.op(ops.add, { a, b }).c;
     const norm = (x: Tensor, mod: Tensor) => g.op(ops.norm, { xT: x, shiftBufT: mod, scaleBufT: mod }, {
@@ -126,12 +119,12 @@ export async function createFlux3Transformer(context: KernelContext, c: Flux3Tra
     }).xT;
     const block = (p: string, x: Tensor, [cosT, sinT]: ReturnType<typeof table>) => {
       const rows = x.shape[0]!;
-      const rmsRope = (srcT: Tensor, wT: KernelGpuTensor) => g.op(ops.rope, { srcT, wT, cosT, sinT }, {
+      const rmsRope = (srcT: Tensor, scale: string) => g.op(ops.rope, { srcT, wT: weight(scale, shapes[scale]!), cosT, sinT }, {
         args: { seq: rows, heads, headDim, srcStride: inner, srcStart: 0, dstRowOffset: 0, eps },
         outputs: { yT: { dtype: "float32", shape: [rows, inner] } },
       }).yT;
-      const qT = rmsRope(linear(`${p}.q_proj.weight`, x), weights.dense[`${p}.norm.query_norm.scale`]!);
-      const kT = rmsRope(linear(`${p}.k_proj.weight`, x), weights.dense[`${p}.norm.key_norm.scale`]!);
+      const qT = rmsRope(linear(`${p}.q_proj.weight`, x), `${p}.norm.query_norm.scale`);
+      const kT = rmsRope(linear(`${p}.k_proj.weight`, x), `${p}.norm.key_norm.scale`);
       const vT = linear(`${p}.v_proj.weight`, x);
       const attn = g.op(ops.attention, { qT, kT, vT }, {
         args: { seq: rows, qHeads: heads, kvHeads: heads, headDim, scale: attentionScale(headDim), causal: false },

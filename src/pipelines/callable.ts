@@ -43,10 +43,19 @@ export interface DenoisingOptions<Pipe> {
   signal?: AbortSignal;
 }
 
-/** Enforce the output count and callback input types for JavaScript callers. */
-export function checkDenoisingOptions({ num_images_per_prompt = 1, num_videos_per_prompt = 1, callback_on_step_end_tensor_inputs: inputs = [] }: {
+/** Check JavaScript call options before tokenization or GPU work. */
+export function checkDenoisingOptions(options: {
+  signal?: AbortSignal; prompt?: string; negative_prompt?: string;
   num_images_per_prompt?: number; num_videos_per_prompt?: number; callback_on_step_end_tensor_inputs?: readonly string[];
-}): void {
+  output_type?: string; attention_kwargs?: { scale?: number };
+}, { format = "pil", promptRequired = true }: { format?: "pil" | "pt"; promptRequired?: boolean } = {}): void {
+  options.signal?.throwIfAborted();
+  const { num_images_per_prompt = 1, num_videos_per_prompt = 1, callback_on_step_end_tensor_inputs: inputs = [],
+    output_type = format, attention_kwargs, prompt, negative_prompt } = options;
+  if ((promptRequired || prompt !== undefined) && typeof prompt !== "string") throw new Error("prompt must be a string");
+  if (negative_prompt !== undefined && typeof negative_prompt !== "string") throw new Error("negative_prompt must be a string");
+  if (output_type !== format && output_type !== "latent") throw new Error(`output_type must be "${format}" or "latent"`);
+  if (attention_kwargs?.scale !== undefined && !Number.isFinite(attention_kwargs.scale)) throw new Error("attention_kwargs.scale must be finite");
   if (num_images_per_prompt !== 1) throw new Error("num_images_per_prompt must be 1");
   if (num_videos_per_prompt !== 1) throw new Error("num_videos_per_prompt must be 1");
   if (!Array.isArray(inputs) || inputs.length > 1 || (inputs.length && inputs[0] !== "latents")) {
@@ -60,9 +69,8 @@ export async function denoise<Pipe>(pipe: Pipe,
   latents: Float32Array,
   predict: (latents: Float32Array, timestep: number, index: number) => Promise<Float32Array>): Promise<Float32Array> {
   const timesteps = schedule.timesteps!;
-  for (let index = 0; index < timesteps.length; ++index) {
+  for (const [index, timestep] of timesteps.entries()) {
     signal?.throwIfAborted();
-    const timestep = timesteps[index]!;
     latents = schedule.stepCpu(await predict(latents, timestep, index), index, latents);
     if (callback_on_step_end) {
       const kwargs = callback_on_step_end_tensor_inputs.length ? { latents } : {};
@@ -100,11 +108,10 @@ export async function denoiseEuler<Pipe>(pipe: Pipe,
   }
 }
 
-/** The latents a `callback_on_step_end` returned, or undefined when it kept them. */
-function replacedLatents(replaced: { latents?: Float32Array } | void, length: number): Float32Array | undefined {
-  if (replaced?.latents === undefined) return undefined;
-  if (replaced.latents.length !== length) {
-    throw new Error(`callback_on_step_end must return latents of ${length} values`);
+function replacedLatents(result: { latents?: Float32Array } | void, length: number): Float32Array | undefined {
+  const latents = result?.latents;
+  if (latents !== undefined && (!(latents instanceof Float32Array) || latents.length !== length)) {
+    throw new Error(`callback_on_step_end must return latents as a Float32Array of length ${length}`);
   }
-  return replaced.latents;
+  return latents;
 }

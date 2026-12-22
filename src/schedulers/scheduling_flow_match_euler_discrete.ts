@@ -25,18 +25,6 @@ interface SetTimestepsOptions {
   sigmas?: ArrayLike<number> | null;
 }
 
-// Empirical mu mapping copied verbatim from diffusers.pipelines.flux2.pipeline_flux2.compute_empirical_mu.
-export function computeEmpiricalMu(imageSeqLen: number, numSteps: number): number {
-  const a1 = 8.73809524e-5, b1 = 1.89833333;
-  const a2 = 0.00016927,    b2 = 0.45666666;
-  if (imageSeqLen > 4300) return a2 * imageSeqLen + b2;
-  const m200 = a2 * imageSeqLen + b2;
-  const m10  = a1 * imageSeqLen + b1;
-  const a = (m200 - m10) / 190.0;
-  const b = m200 - 200.0 * a;
-  return a * numSteps + b;
-}
-
 /** Image pipelines sample from 1 down to 1 / steps. The scheduler itself ends at 1 / training steps. */
 export function linearSigmas(steps: number, end = 1 / steps): Float32Array {
   if (!Number.isInteger(steps) || steps <= 0) throw new Error("num_inference_steps must be a positive integer");
