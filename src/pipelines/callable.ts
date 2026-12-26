@@ -74,9 +74,12 @@ export async function denoise<Pipe>(pipe: Pipe,
     latents = schedule.stepCpu(await predict(latents, timestep, index), index, latents);
     if (callback_on_step_end) {
       const kwargs = callback_on_step_end_tensor_inputs.length ? { latents } : {};
-      latents = replacedLatents(await callback_on_step_end(pipe, index, timestep, kwargs), latents.length) ?? latents;
+      const result = await callback_on_step_end(pipe, index, timestep, kwargs);
+      signal?.throwIfAborted();
+      latents = replacedLatents(result, latents.length) ?? latents;
     }
     progress_callback?.("denoise", index + 1, timesteps.length);
+    signal?.throwIfAborted();
   }
   return latents;
 }
@@ -95,11 +98,13 @@ export async function denoiseEuler<Pipe>(pipe: Pipe,
     if (callback_on_step_end) {
       const current = callback_on_step_end_tensor_inputs.length ? await sample.read() as Float32Array : undefined;
       const result = await callback_on_step_end(pipe, index, timestep, current ? { latents: current } : {});
+      signal?.throwIfAborted();
       // A callback can edit its input in place or return a replacement.
       updated = replacedLatents(result, sample.size) ?? current;
       if (updated && !deferFinalWrite) sample.write(updated);
     }
     progress_callback?.("denoise", index + 1, timesteps.length);
+    signal?.throwIfAborted();
     // A pipeline can return the last callback buffer directly or apply it at decode time.
     if (deferFinalWrite && updated) {
       if (index + 1 === timesteps.length) return updated;
