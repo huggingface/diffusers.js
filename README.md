@@ -95,6 +95,21 @@ npm run build
 
 `npm run build` type-checks the source and bundles it into `dist/index.js`.
 
+### Benchmarking Bonsai
+
+Run `npm run benchmark` and open [the benchmark](http://127.0.0.1:8000/) in a
+WebGPU browser. Choose a weight placement and click **Run benchmark**. The page
+builds from local sources and uses one pipeline for four seeded calls.
+Compare load plus the first call and the median of the three repeats separately.
+For placement comparisons, warm the browser cache first and keep the tab visible.
+Record your commit, browser, GPU and cache conditions with the results.
+
+The raw JSON includes wall times in milliseconds from the start of
+`from_pretrained`, after the availability check. Progress callbacks can overlap
+across stages. Use the one-based `denoise` events for completed steps.
+GPU peaks are cumulative high-water marks for allocations tracked by the runtime.
+Where supported, `longTasks` lists main-thread long tasks starting during the run.
+
 ### Adding a pipeline
 
 1. Define the model configuration, weight shapes and graph together, as in the

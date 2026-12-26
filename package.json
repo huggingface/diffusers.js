@@ -18,6 +18,7 @@
     }
   },
   "scripts": {
+    "benchmark": "esbuild src/index.ts --bundle --format=esm --minify --outfile=benchmarks/diffusers.js --servedir=benchmarks --serve=127.0.0.1:8000",
     "build": "tsc --noEmit && node --experimental-strip-types build.ts"
   },
   "dependencies": {

@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bonsai WebGPU benchmark</title>
+<style>
+  body { font: 1rem/1.5 system-ui; max-width: 52rem; margin: 3rem auto; padding: 0 1rem; }
+  select, button { font: inherit; }
+  pre { overflow: auto; }
+</style>
+
+<h1>Bonsai WebGPU benchmark</h1>
+<p>Generate four 512 × 512 images with the same seed. The first run can download 3.9 GB of weights.</p>
+<label>Weight placement
+  <select id="placement">
+    <option value="webgpu">WebGPU</option>
+    <option value="cpu">CPU, upload once</option>
+    <option value="offload">CPU, offload between stages</option>
+  </select>
+</label>
+<button id="run" disabled>Run benchmark</button>
+<p id="status" role="status">Loading bundle…</p>
+<pre id="summary"></pre>
+<details>
+  <summary>Raw timings and memory samples (JSON)</summary>
+  <pre id="data"></pre>
+</details>
+
+<script type="module">
+  import { Flux2KleinPipeline, Generator } from "./diffusers.js";
+
+  const model = "prism-ml/bonsai-image-ternary-4B-mlx-2bit";
+  const seed = 0;
+  const options = {
+    prompt: "A lighthouse on a cliff at dusk, oil painting",
+    height: 512, width: 512, num_inference_steps: 4,
+  };
+  const [placement, run, status, summary, data] =
+    ["placement", "run", "status", "summary", "data"].map(id => document.getElementById(id));
+
+  async function benchmark(mode) {
+    status.textContent = "Checking support…";
+    const { ok, reason } = await Flux2KleinPipeline.checkAvailability(model);
+    if (!ok) throw new Error(reason);
+    status.textContent = "Loading weights…";
+
+    if (!PerformanceObserver.supportedEntryTypes.includes("longtask")) {
+      return measure(mode, performance.now());
+    }
+    const tasks = [];
+    const observer = new PerformanceObserver(list => tasks.push(...list.getEntries()));
+    observer.observe({ type: "longtask" });
+    try {
+      const start = performance.now();
+      const result = await measure(mode, start);
+      // Allow the task containing the last readback to finish before draining the queue.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const end = start + result.events.at(-1).atMs;
+      result.longTasks = tasks.concat(observer.takeRecords())
+        .filter(task => task.startTime >= start && task.startTime < end)
+        .map(task => ({ atMs: task.startTime - start, durationMs: task.duration }));
+      return result;
+    } finally {
+      observer.disconnect();
+    }
+  }
+
+  async function measure(mode, start) {
+    const events = [];
+    const callsMs = [];
+    let lastUpdate = -Infinity;
+    let loading = true;
+    const elapsed = () => performance.now() - start;
+    const pipe = await Flux2KleinPipeline.from_pretrained(model, {
+      device_map: mode === "webgpu" ? "webgpu" : "cpu",
+      progress_callback(event) {
+        // Uploads can also occur during a call. Keep these events on the same clock.
+        const atMs = elapsed();
+        if (event.phase !== "download") {
+          events.push({ atMs, ...event });
+        } else if (loading && event.loaded !== undefined && atMs - lastUpdate >= 250) {
+          status.textContent = `Loading ${event.component} · ${Math.round(event.loaded / 2 ** 20)} MiB`;
+          lastUpdate = atMs;
+        }
+      },
+    });
+    try {
+      const loadMs = elapsed();
+      loading = false;
+      if (mode === "offload") pipe.enable_model_cpu_offload();
+      for (let call = 1; call <= 4; call++) {
+        status.textContent = `Generating image ${call}/4…`;
+        const generator = new Generator().manual_seed(seed);
+        const startMs = elapsed();
+        events.push({ atMs: startMs, call, phase: "start" });
+        await pipe({
+          ...options, generator,
+          progress_callback(stage, step, total, detail) {
+            events.push({ atMs: elapsed(), call, stage, step, total, ...detail });
+          },
+        });
+        const endMs = elapsed();
+        callsMs.push(endMs - startMs);
+        events.push({ atMs: endMs, call, phase: "end" });
+      }
+      const repeatMedianMs = callsMs.slice(1).sort((a, b) => a - b)[1];
+      const peakBytes = Math.max(...events.map(e => e.gpuPeakBytes ?? e.residency?.peakBytes ?? 0));
+      return { model, mode, seed, options, loadMs, callsMs, repeatMedianMs, peakBytes, events };
+    } finally {
+      await pipe.dispose();
+    }
+  }
+
+  run.onclick = async () => {
+    run.disabled = placement.disabled = true;
+    summary.textContent = data.textContent = "";
+    try {
+      const result = await benchmark(placement.value);
+      const { mode, loadMs, callsMs, repeatMedianMs } = result;
+      summary.textContent = [
+        `Load                ${loadMs.toFixed(1)} ms`,
+        `First image         ${callsMs[0].toFixed(1)} ms`,
+        `Load + first image  ${(loadMs + callsMs[0]).toFixed(1)} ms`,
+        `Repeat median       ${repeatMedianMs.toFixed(1)} ms`,
+        `Tracked GPU peak    ${(result.peakBytes / 2 ** 20).toFixed(1)} MiB`,
+      ].join("\n");
+      data.textContent = JSON.stringify(result, null, 2);
+      status.textContent = `Done · ${mode}`;
+    } catch (error) {
+      status.textContent = error?.message ?? String(error);
+    } finally {
+      run.disabled = placement.disabled = false;
+    }
+  };
+  status.textContent = "Ready";
+  run.disabled = false;
+</script>
+</html>
