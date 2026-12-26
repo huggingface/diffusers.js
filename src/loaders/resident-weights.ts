@@ -2,6 +2,7 @@
 // once loaded; `enable_model_cpu_offload()` instead frees it after the stage that used it, so the next
 // call streams it again and only one component is resident at a time.
 import type { KernelGpuTensor } from "@huggingface/kernels";
+import { throwCleanupErrors } from "../utils/cleanup-errors.ts";
 
 /** Finish every release before reporting an error, so the caller can safely destroy the device. */
 export async function waitForReleases(releases: readonly Promise<void>[]): Promise<void> {
@@ -60,6 +61,7 @@ type LayerWeights<T> = Record<string, T>;
 /** A text encoder that streams its layers a group at a time, keeping each group for the next call. */
 export class ResidentLayerGroups<T extends { destroy(): void } = KernelGpuTensor> {
   readonly #groups = new Map<string, Promise<LayerWeights<T>>>();
+  #released: Promise<void> = Promise.resolve();
 
   /** Whether no group is resident, so a call streams the component. */
   get empty(): boolean { return this.#groups.size === 0; }
@@ -80,9 +82,20 @@ export class ResidentLayerGroups<T extends { destroy(): void } = KernelGpuTensor
     return { loadLayers, releaseLayers: () => {} };
   }
 
-  /** Free every resident group. */
-  release(): void {
-    for (const group of this.#groups.values()) void group.then((weights) => { for (const tensor of Object.values(weights)) tensor.destroy(); }, () => {});
+  /** Forget the groups now, but let disposal await even uploads released by an earlier offload. */
+  release(): Promise<void> {
+    if (this.empty) return this.#released;
+    const releases = Array.from(this.#groups.values(), group => group.then(weights => {
+      const errors: unknown[] = [];
+      for (const tensor of Object.values(weights)) {
+        try { tensor.destroy(); } catch (error) { errors.push(error); }
+      }
+      throwCleanupErrors(errors, "Failed to release text encoder tensors");
+    }, () => {}));
     this.#groups.clear();
+    this.#released = waitForReleases([this.#released, ...releases]);
+    // Offload and replacement are synchronous. A later dispose reports the error.
+    void this.#released.catch(() => {});
+    return this.#released;
   }
 }
