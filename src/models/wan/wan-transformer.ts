@@ -145,17 +145,31 @@ export function wanTransformerWeightPlan(c: WanTransformerConfig) {
 /** `WanRotaryPosEmbed` as one cos and one sin per rotated pair, `[frames * height * width, headDim / 2]`:
  *  a head's lanes are split between the frame, row and column of the token, angles in float64. */
 export function wanRopeTables(frames: number, height: number, width: number, headDim: number): { cos: Float32Array; sin: Float32Array } {
-  const spatial = 2 * Math.floor(headDim / 6), dims = [headDim - 2 * spatial, spatial, spatial], pairs = headDim / 2;
+  const spatial = Math.floor(headDim / 6), pairs = headDim / 2, temporal = pairs - 2 * spatial;
   const cos = new Float32Array(frames * height * width * pairs), sin = new Float32Array(cos.length);
-  let at = 0;
-  for (let f = 0; f < frames; ++f) for (let h = 0; h < height; ++h) for (let w = 0; w < width; ++w) {
-    [f, h, w].forEach((position, axis) => {
-      for (let j = 0; j < dims[axis]! / 2; ++j, ++at) {
-        const angle = position * (1 / Math.pow(10000, 2 * j / dims[axis]!));
-        cos[at] = Math.cos(angle);
-        sin[at] = Math.sin(angle);
+  // Each coordinate repeats across the other two axes. Evaluate its angles once
+  // and reuse the resulting lanes in every token at that coordinate.
+  function axis(size: number, lanes: number) {
+    return Array.from({ length: size }, (_, position) => {
+      const cos = new Float32Array(lanes), sin = new Float32Array(lanes);
+      for (let j = 0; j < lanes; ++j) {
+        const angle = position * (1 / Math.pow(10000, j / lanes));
+        cos[j] = Math.cos(angle);
+        sin[j] = Math.sin(angle);
       }
+      return { cos, sin };
     });
+  }
+  const times = axis(frames, temporal), rows = axis(height, spatial), cols = axis(width, spatial);
+  let at = 0;
+  for (const time of times) for (const row of rows) for (const col of cols) {
+    cos.set(time.cos, at);
+    sin.set(time.sin, at);
+    cos.set(row.cos, at + temporal);
+    sin.set(row.sin, at + temporal);
+    cos.set(col.cos, at + temporal + spatial);
+    sin.set(col.sin, at + temporal + spatial);
+    at += pairs;
   }
   return { cos, sin };
 }
