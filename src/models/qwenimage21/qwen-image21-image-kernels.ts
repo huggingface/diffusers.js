@@ -2,9 +2,8 @@ import type { KernelContext } from "@huggingface/kernels";
 import { uint32Words } from "../../utils/io/bytes.ts";
 import { pinnedKernel } from "../../kernels/pinned-kernel.ts";
 import { qwen35VisionGridForSize } from "../qwen35-vision/qwen35-vision-geometry.ts";
-import {
-  QWEN_IMAGE21_LANCZOS_SHIFT, qwenImage21LanczosCoefficients, qwenImage21VaeLevel, type QwenImage21ImageInput,
-} from "./qwen-image21-image.ts";
+import { PIL_RESIZE_SHIFT, pilResizeCoefficients } from "../../utils/pil-resize.ts";
+import { qwenImage21VaeLevel, type QwenImage21ImageInput } from "./qwen-image21-image.ts";
 import type { QwenImage21VisionConfig } from "./qwen-image21-vision.ts";
 
 function qwenImage21PixelLevels({ imageMean, imageStd }: QwenImage21VisionConfig, unitRange: boolean): Float32Array {
@@ -23,10 +22,10 @@ function qwenImage21PixelLevels({ imageMean, imageStd }: QwenImage21VisionConfig
 function axis(inSize: number, outSize: number) {
   if (inSize === outSize) return {
     bounds: Int32Array.from({ length: 2 * outSize }, (_, i) => i % 2 === 0 ? i / 2 : 1),
-    weights: new Float32Array(outSize).fill(1 << QWEN_IMAGE21_LANCZOS_SHIFT),
+    weights: new Float32Array(outSize).fill(1 << PIL_RESIZE_SHIFT),
     size: 1,
   };
-  const { bounds, kernel, size } = qwenImage21LanczosCoefficients(inSize, outSize);
+  const { bounds, kernel, size } = pilResizeCoefficients(inSize, outSize, "lanczos");
   return { bounds, weights: Float32Array.from(kernel), size };
 }
 
@@ -52,7 +51,7 @@ export async function prepareQwenImage21ConditionPixels(context: KernelContext, 
     context, output: "gpu",
     args: {
       srcH: image.height, srcW: image.width, rowU32: image.width, outW: width, outH: height,
-      maxTapsX: x.size, maxTapsY: y.size, shiftX: QWEN_IMAGE21_LANCZOS_SHIFT, shiftY: QWEN_IMAGE21_LANCZOS_SHIFT,
+      maxTapsX: x.size, maxTapsY: y.size, shiftX: PIL_RESIZE_SHIFT, shiftY: PIL_RESIZE_SHIFT,
       meanR, meanG, meanB, stdR, stdG, stdB, patchSize: config.patchSize, mergeSize: config.spatialMergeSize,
     },
     outputs: { rgbaT: { dtype: "float32" } },

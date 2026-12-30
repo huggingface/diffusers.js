@@ -1,4 +1,4 @@
-/** The FLUX autoencoder (FLUX.2 and FLUX.3 decode; Kandinsky ImageSR also encodes with FLUX.1's).
+/** The FLUX autoencoder (FLUX.2 and FLUX.3 decode; Kandinsky ImageSR and Ideogram also encode).
  * All layouts, including the four disjoint upsample phases, execute as a single reusable kernels graph. */
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { loadKernels, pinnedKernel, type KernelGroup, type LoadedKernels, type PinnedKernel } from "../../kernels/pinned-kernel.ts";
@@ -14,6 +14,7 @@ export type FluxVaeOps = LoadedKernels<typeof fluxVaeOps>;
 
 const softmaxOps = { gemm: "ai.onnx.Gemm", softmax: "com.xenova.RowSoftmaxInPlace" } satisfies KernelGroup;
 const patchOps = { mul: "ai.onnx.Mul", add: "ai.onnx.Add" } satisfies KernelGroup;
+const referenceOps = { sub: "ai.onnx.Sub", div: "ai.onnx.Div" } satisfies KernelGroup;
 
 export interface Flux2VaeResnetW {
   norm1: Flux2GroupNormWeights;
@@ -40,13 +41,14 @@ interface Flux2VaeUpBlockW {
   outC: number;
 }
 
-/** The encoder's weights; `conv_out` holds only the channels of the latent mean. */
+/** The encoder's weights; its last convolution holds only the channels of the latent mean. FLUX.1's has no `quant_conv`. */
 export interface Flux2VaeEncoderW {
   conv_in: Flux2ConvWeights;
   down_blocks: { resnets: Flux2VaeResnetW[]; downsampler: Flux2ConvWeights | null; outC: number }[];
   mid_block: { resnets: Flux2VaeResnetW[]; attentions: Flux2VaeAttentionW[] };
   conv_norm_out: Flux2GroupNormWeights;
   conv_out: Flux2ConvWeights;
+  quant_conv: Flux2ConvWeights | null;
 }
 
 /** The weight tree the emit walks (AutoencoderKLFlux2Gpu's `w` satisfies it). FLUX.1's autoencoder has no `post_quant_conv`. */
@@ -73,8 +75,8 @@ interface FluxVaeGraphModel extends ComputeOptions {
 }
 
 /** `image` decodes latents to a float32 CHW image; `mean` encodes a CHW image (`latentH`, `latentW` then
- *  being its size) into its float32 latent mean. */
-export type FluxVaeOutput = "image" | "rgb" | "latents" | "mean";
+ *  being its size) into its float32 latent mean, and `reference` into normalized 4x4 patches of it. */
+export type FluxVaeOutput = "image" | "rgb" | "latents" | "mean" | "reference";
 
 /** Choose attention at the mid-block resolution, which can change between calls on one loaded VAE. */
 async function midBlockOps(model: FluxVaeGraphModel, pixels: number, encoder?: Flux2VaeEncoderW) {
@@ -106,9 +108,21 @@ export async function compileFluxVae(model: FluxVaeGraphModel, input: KernelGpuT
   const latentC = model.config.latent_channels;
   const dtype = w.bn?.channelsLast ? "float32" : computeDtype(model);
   const size = latentH * latentW;
-  if (output === "mean") {
-    const [mid, strided] = await Promise.all([midBlockOps(model, size, w.encoder), pinnedKernel("ai.onnx.Conv")]);
-    return compileGraph({ context }, g => ({ value: emitEncoder(g, model, mid, strided, input, latentH, latentW) }));
+  if (output === "mean" || output === "reference") {
+    const [mid, strided, reference] = await Promise.all([midBlockOps(model, size, w.encoder), pinnedKernel("ai.onnx.Conv"),
+      output === "reference" ? loadKernels(referenceOps) : undefined]);
+    return compileGraph({ context }, g => {
+      const latents = emitEncoder(g, model, mid, strided, input, latentH, latentW);
+      if (!reference) return { value: latents };
+      if (!w.bn?.channelsLast) throw new Error("Reference latents need channels-last batch-norm statistics");
+      const gridH = latents.shape[1]! / 4, gridW = latents.shape[2]! / 4;
+      const data = latents.view({ shape: [latentC, gridH, 4, gridW, 4] });
+      const patches = g.op(ops.transpose, { data }, { attrs: { perm: [1, 3, 2, 4, 0] } }).transposed;
+      // The statistics cover a 2x2 patch, which repeats along both sides of the 4x4 one.
+      const stats = (tensor: KernelGpuTensor) => tensor.view({ shape: [2, 1, 2, latentC] });
+      const centered = g.op(reference.sub, { a: patches.view({ shape: [gridH * gridW * 2, 2, 2, 2, latentC] }), b: stats(w.bn.mean) }).c;
+      return { value: g.op(reference.div, { a: centered, b: stats(w.bn.std) }).c.view({ shape: [gridH * gridW, 16 * latentC] }) };
+    });
   }
   if (output === "image") {
     const decoder = await decoderOps(model, size);
@@ -283,7 +297,10 @@ function emitEncoder(g: KernelGraphBuilder, model: FluxVaeGraphModel, mid: MidBl
   cur = attentionMid(cur, encoder.mid_block.attentions[0]!, H, W);
   cur = resnet(cur, encoder.mid_block.resnets[1]!, H, W);
   cur = groupnorm(cur, encoder.conv_norm_out, { C, H, W, applySilu: true });
-  return conv(cur, encoder.conv_out, { inC: C, outC: model.config.latent_channels, H, W, k: 3, pad: 1, outputDtype: "float32" });
+  const latentC = model.config.latent_channels, outputDtype = "float32";
+  if (!encoder.quant_conv) return conv(cur, encoder.conv_out, { inC: C, outC: latentC, H, W, k: 3, pad: 1, outputDtype });
+  const moments = conv(cur, encoder.conv_out, { inC: C, outC: 2 * latentC, H, W, k: 3, pad: 1 });
+  return conv(moments, encoder.quant_conv, { inC: 2 * latentC, outC: latentC, H, W, k: 1, pad: 0, outputDtype });
 }
 
 function emitDecoder(g: KernelGraphBuilder, model: FluxVaeGraphModel, ops: Awaited<ReturnType<typeof decoderOps>>,

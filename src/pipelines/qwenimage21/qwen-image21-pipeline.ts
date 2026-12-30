@@ -22,7 +22,7 @@ import {
 } from "../../models/text_encoders/qwen3_vl.ts";
 import { QwenImage21Transformer, type SamplingBuffers } from "../../models/qwenimage21/qwen-image21-transformer.ts";
 import { readLora, uploadLora } from "../../loaders/lora-weights.ts";
-import { QWEN_IMAGE21_CONDITIONING_WEIGHTS, qwenImage21TransformerWeightShapes } from "../../models/qwenimage21/qwen-image21-transformer-config.ts";
+import { QWEN_IMAGE21_CONDITIONING_WEIGHTS, QWEN_IMAGE21_LORA_NAMES, qwenImage21TransformerWeightShapes } from "../../models/qwenimage21/qwen-image21-transformer-config.ts";
 import { QwenImage21VaeDecoder } from "../../models/qwenimage21/qwen-image21-vae.ts";
 import { loadVaeKernels, type VaeKernels } from "../../models/autoencoders/vae-layers.ts";
 import { QwenImage21VaeEncoder } from "../../models/qwenimage21/qwen-image21-vae-encoder.ts";
@@ -300,7 +300,8 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
   async load_lora_weights(path: string, options: { weight_name?: string; adapter_name?: string; revision?: string } = {}): Promise<void> {
     await this[loraAdapters].load(options.adapter_name, async () => {
       const location = await resolveLora(path, "QwenImage21Pipeline", options);
-      return this.stream("lora", (reads) => readLora(location, qwenImage21TransformerWeightShapes(this.transformer.config), reads));
+      const shapes = qwenImage21TransformerWeightShapes(this.transformer.config);
+      return this.stream("lora", (reads) => readLora(location, shapes, QWEN_IMAGE21_LORA_NAMES, reads));
     });
     // A reloaded adapter can reuse the old name even while an edit is running.
     ++this.#adapterRevision;
@@ -486,9 +487,7 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
       const adapters = this[loraAdapters];
       uploaded = uploadLora(context, adapters.active, loraScale);
       const { lora } = uploaded;
-      const imagePrefix = edit?.prefixFor(JSON.stringify([
-        positive.states.shape[0], latentH, latentW, adapters.enabled, adapters.activeEntries, loraScale, this.#adapterRevision,
-      ]));
+      const imagePrefix = edit?.prefixFor(JSON.stringify([adapters.enabled, adapters.activeEntries, loraScale, this.#adapterRevision]));
       const create = (prompt: EncodedPrompt, sampling: SamplingBuffers) => new QwenImage21Transformer(
         context, this.transformer.config, dense, context.fromGpuBuffer(prompt.states.buffer, prompt.states), latentH, latentW,
         { quant, lora, imagePrefix, images: edit?.transformerInputs(prompt), sampling });

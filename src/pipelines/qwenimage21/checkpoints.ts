@@ -40,5 +40,39 @@ export const checkpoints = {
     kind: "lora", pipeline: "QwenImage21Pipeline",
     weight_names: ["qwen21_1step_dual_critic.safetensors", "qwen21_1step_dual_critic_warmstart.safetensors"],
   },
+  // The number of steps in a file's name is the only one it supports, with its own sigmas and no guidance.
+  "PrunaAI/P-Q-Image-2.1": {
+    kind: "lora", pipeline: "QwenImage21Pipeline",
+    weight_names: ["p_q_image_2.1_6_steps_v0.2.safetensors", "p_q_image_2.1_6_steps_upsampled_v0.2.safetensors",
+      "p_q_image_2.1_8_steps_v0.1.safetensors", "p_q_image_2.1_5_steps_v0.1.safetensors"],
+    revision: "b479282ea5ca0d17eb8b415bc09c1394dc29f6c5",
+  },
+  // The 6- and 8-step adapters run on top of P-Q-Image-2.1's, the default on the base model.
+  "PrunaAI/P-Q-Image-2.1-Remove-Object": {
+    kind: "lora", pipeline: "QwenImage21Pipeline",
+    weight_names: ["p_q_image_2.1_remove_object_base_v0.1.safetensors", "p_q_image_2.1_remove_object_6_steps_v0.1.safetensors",
+      "p_q_image_2.1_remove_object_8_steps_v0.1.safetensors"],
+    revision: "7394b745965c014f0e4c8d613992f6e2d8591523",
+  },
+  // As above, and the turbo adapter runs on Qwen-Image-2.1-Turbo.
+  "PrunaAI/P-Q-Image-2.1-Outpaint": {
+    kind: "lora", pipeline: "QwenImage21Pipeline",
+    weight_names: ["p_q_image_2.1_outpaint_base_v0.1.safetensors", "p_q_image_2.1_outpaint_6_steps_v0.2.safetensors",
+      "p_q_image_2.1_outpaint_8_steps_v0.2.safetensors", "p_q_image_2.1_outpaint_turbo_v0.2.safetensors"],
+    revision: "e292b13ea282a014378690341719b143bbc6ec9c",
+  },
+  "ausboss/Qwen-Image-2.1-Consistency-LoRA": {
+    kind: "lora", pipeline: "QwenImage21Pipeline",
+    weight_names: ["qwen-image-2.1-consistency.safetensors", "qwen-image-2.1-consistency-2000.safetensors"],
+    revision: "58897a02f4f60f88376eab5676738dd45e5ed1a2",
+  },
+  "prithivMLmods/Qwen-Image-2.1-Natural-Exposure-LoRA": {
+    kind: "lora", pipeline: "QwenImage21Pipeline", weight_names: ["Qwen-Image-2.1-Natural-Exposure-LoRA-4000.safetensors"],
+    revision: "382d066d079854a86c9513f3c5a4026ada21ddbe",
+  },
+  "gribbliest/qwen-image-2.1-qma-camera-angles": {
+    kind: "lora", pipeline: "QwenImage21Pipeline", weight_names: ["qwen-image-2.1-qma-camera-angles.safetensors"],
+    revision: "13007eec2648c09529e930164c2ccc9c8c12428c",
+  },
   "madebyollin/taeqi2_1": { kind: "vae", pipeline: "QwenImage21Pipeline", weight_names: ["taeqi2_1.safetensors", "taeqi2_1_tinier.safetensors"] },
 } as const;

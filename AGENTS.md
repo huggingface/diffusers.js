@@ -40,14 +40,14 @@ For a page without a bundler, replace `VERSION` with the exact package version y
 | Text-to-image | `prism-ml/bonsai-image-ternary-4B-mlx-2bit` | `DiffusionPipeline` | `{ images }` | 3.9 GB | 1024×1024, 4 steps | Apache 2.0 |
 | Text-to-image, image editing | `unsloth/Qwen-Image-2.1-Turbo-GGUF` | `DiffusionPipeline` | `{ images }` | 9.3 GB | 1024×1024, 8 steps | Qwen research |
 | Text-to-image | `unsloth/flux-3-image-klein-GGUF` | `ModularPipeline` | images array | 13.1 GB | 1024×1024, 16 steps | FLUX Kommunity |
-| Text-to-image | `ideogram-ai/Ideogram-4.6-dev-nf4` | `DiffusionPipeline` | `{ images }` | 9.7 GB | 2048×2048, 12 steps | Non-commercial, gated |
+| Text-to-image, image editing | `ideogram-ai/Ideogram-4.6-dev-nf4` | `DiffusionPipeline` | `{ images }` | 9.7 GB | 2048×2048, 12 steps | Non-commercial, gated |
 | Text-to-image | `carlofkl/DreamLite-mobile` | `DiffusionPipeline` | `{ images }` | 3.6 GB | 1024×1024, 4 steps | CC BY-NC 4.0 |
 | Upscaling (1×, 2×, 4×) | `kandinskylab/Kandinsky-ImageSR-2.0-GGUF` | `ModularPipeline` | images array | 4.4 GB | 4×, one step per tile | MIT |
 | Text-to-video | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | `DiffusionPipeline` | `{ frames }` | 6.7 GB | 480×832, 81 frames, 50 steps | Apache 2.0 |
 | Text-to-music | `ACE-Music/acestep-v15-xl-turbo-diffusers` | `DiffusionPipeline` | `{ audios }` | 10.8 GB | 60 s, 8 steps | MIT |
 
 Choosing one:
-- **Images:** Bonsai Image is a good default (Apache 2.0, small download). DreamLite is the smallest and quickest, but non-commercial. Qwen-Image is the only one that edits and combines pictures.
+- **Images:** Bonsai Image is a good default (Apache 2.0, small download). DreamLite is the smallest and quickest, but non-commercial. Qwen-Image and Ideogram also edit and combine pictures.
 - **Variants:** Bonsai Image 1-bit is `prism-ml/bonsai-image-binary-4B-mlx-1bit`. Qwen-Image's base model is `unsloth/Qwen-Image-2.1-GGUF` (40 steps, or 2 with the DMD2 LoRA). For a GGUF repository, `gguf_file` picks a smaller or larger quantization from its list in `SUPPORTED_MODELS`.
 - **Few-step LoRAs:** Wan 2.1 takes 4 steps with the CausVid LoRA (`Kijai/WanVideo_comfy`, non-commercial), and Ideogram 4.6 takes 2 with its DMD2 LoRA (non-commercial). At 1024×1024, Ideogram is much faster than at its 2048×2048 default.
 - **Loading:** `DiffusionPipeline` and `ModularPipeline` pick the right class for the repository. Importing that class directly (for example `QwenImage21Pipeline`) does the same and lets a bundler drop the others. FLUX.3 Klein and Kandinsky ImageSR use `ModularPipeline`. ACE-Step uses `DiffusionPipeline`. The other families support both. See [Memory and speed](#memory-and-speed) for placement choices.
@@ -192,6 +192,77 @@ pipe.set_adapters("dmd2", 0.8); // change its strength
 pipe.unload_lora_weights();      // or remove it
 ```
 
+### Editing LoRAs (Qwen-Image)
+
+These adapt the base model, `unsloth/Qwen-Image-2.1-GGUF`. Guidance (`true_cfg_scale` above 1) needs a `negative_prompt`, which may be empty.
+
+| Repository | Task | `prompt` | Settings |
+| --- | --- | --- | --- |
+| `ausboss/Qwen-Image-2.1-Consistency-LoRA` | Edits that stay aligned with the original | The edit, as usual | 25 steps |
+| `prithivMLmods/Qwen-Image-2.1-Natural-Exposure-LoRA` | Evens out the exposure | `Transform the image with balanced neutral exposure` | Defaults |
+| `gribbliest/qwen-image-2.1-qma-camera-angles` | Moves the camera | `<qma> {azimuth} {elevation} {distance}`, such as `<qma> right side view eye-level shot medium shot` | 30 steps, `true_cfg_scale: 3` |
+| `PrunaAI/P-Q-Image-2.1-Remove-Object` | Removes an object, best outlined in pure red on the picture | `Remove the red car. The area to edit is outlined in red. Remove the red outline as well.` | 40 steps |
+| `PrunaAI/P-Q-Image-2.1-Outpaint` | Extends a picture padded with `#808080` gray | `Outpaint the image: replace the solid gray areas with a seamless continuation of the scene, keeping the existing picture unchanged.` | 40 steps |
+
+```js
+await pipe.load_lora_weights("gribbliest/qwen-image-2.1-qma-camera-angles");
+const { images } = await pipe({
+  prompt: "<qma> back view elevated shot wide shot",
+  negative_prompt: "",
+  image: picture,
+  num_inference_steps: 30,
+  true_cfg_scale: 3,
+  generator: new Generator().manual_seed(0),
+});
+```
+
+`PrunaAI/P-Q-Image-2.1` generates and edits in 6 steps instead of 40, with its own sigmas and no guidance. An editing LoRA made for the same number of steps goes on top:
+
+```js
+pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(pipe.scheduler.config, { use_dynamic_shifting: true, shift_terminal: null });
+await pipe.load_lora_weights("PrunaAI/P-Q-Image-2.1", { adapter_name: "distill" });
+await pipe.load_lora_weights("PrunaAI/P-Q-Image-2.1-Remove-Object", {
+  weight_name: "p_q_image_2.1_remove_object_6_steps_v0.1.safetensors",
+  adapter_name: "removal",
+});
+pipe.set_adapters(["distill", "removal"], [1, 0.7]); // "distill" alone for other pictures and edits
+
+const { images } = await pipe({
+  prompt: "Remove the red car. The area to edit is outlined in red. Remove the red outline as well.",
+  image: outlined,
+  num_inference_steps: 6,
+  sigmas: [1, 0.925, 0.85, 0.625, 0.375, 0.125],
+  generator: new Generator().manual_seed(0),
+});
+```
+
+To extend a picture in 6 steps, load the outpainting adapter instead of the removal one, at strength 1. Place the picture on a larger canvas with hard edges, and generate at the canvas's own area. Sides that are multiples of 32 keep their exact size:
+
+```js
+const canvas = new OffscreenCanvas(1280, 832), context = canvas.getContext("2d");
+if (!context) throw new Error("Could not create a 2D canvas context");
+context.fillStyle = "#808080";
+context.fillRect(0, 0, canvas.width, canvas.height);
+context.drawImage(bitmap, 320, 0); // the position is up to you
+
+await pipe.load_lora_weights("PrunaAI/P-Q-Image-2.1-Outpaint", {
+  weight_name: "p_q_image_2.1_outpaint_6_steps_v0.2.safetensors",
+  adapter_name: "outpaint",
+});
+pipe.set_adapters(["distill", "outpaint"]);
+
+const { images } = await pipe({
+  prompt: "Outpaint the image: replace the solid gray areas with a seamless continuation of the scene, keeping the existing picture unchanged.",
+  image: context.getImageData(0, 0, canvas.width, canvas.height),
+  output_resolution: Math.round(Math.sqrt(canvas.width * canvas.height)),
+  num_inference_steps: 6,
+  sigmas: [1, 0.925, 0.85, 0.625, 0.375, 0.125],
+  generator: new Generator().manual_seed(0),
+});
+```
+
+Adding ` Scene: ` and a description of the whole scene to the prompt steers what is filled in. `p_q_image_2.1_outpaint_turbo_v0.2.safetensors` runs on `unsloth/Qwen-Image-2.1-Turbo-GGUF` instead, without the distillation adapter, `sigmas` or a scheduler change: the checkpoint brings its own 8 steps.
+
 ### FLUX.3 Klein (modular)
 
 ```js
@@ -230,6 +301,34 @@ For 2 steps instead of 12, load the DMD2 LoRA and keep the pipeline's own schedu
 ```js
 await pipe.load_lora_weights("linoyts/Ideogram-4.6-dev-DMD2-2steps");
 const { images: fastImages } = await pipe({ prompt, height: 1024, width: 1024, num_inference_steps: 2 });
+```
+
+To edit, pass one list of pictures per prompt. The result has the first picture's size, and `snapback` (on by default) restores the pixels the edit did not change:
+
+```js
+const { images: edited } = await pipe({
+  prompt: "Make it snow",
+  reference_images: [[picture]], // [[picture, other]] to draw on a second one
+  generator: new Generator().manual_seed(0),
+});
+```
+
+Ideogram follows hex codes, but name the color too (`Paint the wall red-orange (#E4572E)`): an edit with only the code often changes nothing. It also turns a drawing, or something drawn on a photo, into the real thing: ask for a realistic photograph, or it may stay a drawing.
+
+Three LoRAs help with edits. Set their strength with `set_adapters`:
+
+| Repository | Task | `prompt` | Strength |
+| --- | --- | --- | --- |
+| `ausboss/Ideogram-4.6-Dev-Outpaint-LoRA` | Extends a picture padded with `#808080` gray | `Outpaint the image: replace the solid gray areas with a seamless continuation of the scene, keeping the existing picture unchanged.` | 0.5 |
+| `siraxe/FUSION_ideogram_4.6` | Blends in an object pasted onto the picture | `Blend the object into the image seamlessly` | 0.7 to 1.4 |
+| `Mayradai/ID4.6_Upscale_lora` | Sharpens and enlarges a picture | `RSTRX. Restore this image to high quality: make it sharp, remove blur, noise and compression artifacts, and bring back natural fine detail and texture. Keep the content and colors unchanged.` | 0.7 to 1 |
+
+The DMD2 LoRA edits in 2 steps too, alone or under one of these. FUSION blends more cleanly at the default 12 steps.
+
+```js
+await pipe.load_lora_weights("linoyts/Ideogram-4.6-dev-DMD2-2steps", { adapter_name: "dmd2" });
+await pipe.load_lora_weights("ausboss/Ideogram-4.6-Dev-Outpaint-LoRA", { adapter_name: "outpaint" });
+pipe.set_adapters(["dmd2", "outpaint"], [1, 0.5]); // then edit with num_inference_steps: 2
 ```
 
 ### DreamLite

@@ -3,8 +3,8 @@
 //   const pipe = await ModularPipeline.from_pretrained("ideogram-ai/Ideogram-4.6-dev-nf4");
 //   const [image] = await pipe({ prompt, height: 1024, width: 1024, generator: new Generator().manual_seed(0), output: "images" });
 //
-// Diffusers runs Ideogram46AutoBlocks; Ideogram46Pipeline runs the same text-to-image steps.
-import type { RawImage } from "../../utils/raw-image.ts";
+// Diffusers runs Ideogram46AutoBlocks; Ideogram46Pipeline runs the same steps, for text to image and for edits.
+import type { ImageLike, RawImage } from "../../utils/raw-image.ts";
 import { StandardModularPipeline, type ModularOptions } from "../standard-modular-pipeline.ts";
 import {
   Ideogram46Pipeline, type Ideogram46Components as Components, type Ideogram46PipelineCallOptions,
@@ -13,9 +13,12 @@ import {
 
 type LoadOptions = NonNullable<Parameters<typeof Ideogram46Pipeline.from_pretrained>[1]>;
 
-/** The inputs of Ideogram46AutoBlocks for text to image. The blocks run one pass per step: there is no guider. */
+/** The inputs of Ideogram46AutoBlocks. The blocks run one pass per step (there is no guider), and always snap an edit back. */
 export type Ideogram46ModularCallOptions = ModularOptions<Ideogram46ModularPipeline,
-  Omit<Ideogram46PipelineCallOptions, "guidance_scale" | "negative_prompt" | "snapback">>;
+  Omit<Ideogram46PipelineCallOptions, "guidance_scale" | "negative_prompt" | "snapback" | "reference_images"> & {
+    /** The reference images, or one list of them per prompt: see `Ideogram46PipelineCallOptions`. */
+    reference_images?: readonly ImageLike[] | readonly (readonly ImageLike[])[];
+  }>;
 
 /** Diffusers' `Ideogram46ModularPipeline`. */
 export class Ideogram46ModularPipeline extends StandardModularPipeline<
@@ -59,6 +62,8 @@ export class Ideogram46ModularPipeline extends StandardModularPipeline<
   enable_lora(): void { this.pipe.enable_lora(); }
 
   async _call(options: Ideogram46ModularCallOptions): Promise<RawImage[]> {
-    return (await this.pipe(this.callOptions(options))).images;
+    const { reference_images: images, ...call } = this.callOptions(options);
+    const reference_images = images && (Array.isArray(images[0]) ? images : [images]) as readonly (readonly ImageLike[])[];
+    return (await this.pipe({ ...call, reference_images })).images;
   }
 }

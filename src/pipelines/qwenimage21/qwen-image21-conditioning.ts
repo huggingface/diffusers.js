@@ -35,7 +35,7 @@ export class QwenImage21Conditions {
   readonly #resolution: number;
   readonly #context: KernelContext;
   readonly #packed: KernelGpuTensor;
-  #prefixKey?: string;
+  #prefixLora?: string;
   #prompts?: EncodedPrompt[];
 
   constructor(context: KernelContext, images: ConditionImage[], resolution: number, vae: VaeConfig) {
@@ -115,10 +115,10 @@ export class QwenImage21Conditions {
     return { packed: this.#packed, placements: this.#images.map(({ grid }, i) => ({ ...grid, start: imageRuns[i].start - dropIndex })) };
   }
 
-  /** A new graph shape can select different FP32 reductions even with identical LoRA weights. */
-  prefixFor(key: string) {
-    if (this.#prefixKey !== key) this.imagePrefix.release();
-    this.#prefixKey = key;
+  /** The images' keys and values, kept for any prompt and output size while the LoRA weights stay the same. */
+  prefixFor(lora: string) {
+    if (this.#prefixLora !== lora) this.imagePrefix.release();
+    this.#prefixLora = lora;
     return this.imagePrefix;
   }
 

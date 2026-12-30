@@ -18,6 +18,18 @@ interface LoraLayer {
  *  `transformer_blocks.0.attn.to_q`). */
 export type LoraAdapter = ReadonlyMap<string, LoraLayer>;
 
+/** Module names of the original checkpoint that Diffusers splits or renames: the end of a name, and the
+ *  denoiser linears whose output rows it stacks, in order. */
+export type LoraModuleNames = Readonly<Record<string, readonly string[]>>;
+
+/** The denoiser linears a LoRA file's module adapts. */
+export function loraTargets(module: string, names: LoraModuleNames): string[] {
+  for (const [end, targets] of Object.entries(names)) {
+    if (module.endsWith(`.${end}`)) return targets.map((target) => module.slice(0, -end.length) + target);
+  }
+  return [module];
+}
+
 /** One tensor of a LoRA state dict, already widened to f32. */
 export interface LoraTensor {
   readonly shape: readonly number[];
@@ -82,10 +94,13 @@ export function loraFromStateDict(
   tensors: Iterable<readonly [string, LoraTensor]>,
   metadata: Readonly<Record<string, string>> | null,
   baseShapes: Readonly<Record<string, readonly number[]>>,
+  moduleNames: LoraModuleNames = {},
 ): LoraAdapter {
   const peft = peftMetadata(metadata);
   const byModule = new Map<string, { down?: LoraTensor; up?: LoraTensor; alpha?: LoraTensor; format?: typeof PARTS[number][2] }>();
-  for (const [key, tensor] of tensors) {
+  for (const [name, tensor] of tensors) {
+    // A raw PEFT state dict names its adapter, "default" unless told otherwise.
+    const key = name.replace(/\.default\.weight$/, ".weight");
     if (key.includes("dora_scale") || key.includes("lora_magnitude_vector")) throw new Error("DoRA adapters are not supported");
     if (/^(text_encoder|te\d?|lora_te\d?)[._]/.test(key)) {
       throw new Error(`LoRA key ${key} adapts the text encoder; only the denoiser takes adapters`);
@@ -110,15 +125,15 @@ export function loraFromStateDict(
   const layers = new Map<string, LoraLayer>();
   for (const [module, { down, up, alpha, format }] of byModule) {
     if (!down || !up) throw new Error(`LoRA module ${module} needs both its down (A) and up (B) weights`);
-    const base = baseShapes[`${module}.weight`];
-    if (!base || base.length !== 2) {
+    const targets = loraTargets(module, moduleNames), bases = targets.map((target) => baseShapes[`${target}.weight`]);
+    if (bases.some((base) => base?.length !== 2)) {
       throw new Error(`LoRA module ${module} is not a linear of the denoiser`);
     }
-    const [outFeatures, inFeatures] = base;
+    const inFeatures = bases[0]![1]!, outFeatures = bases.reduce((sum, base) => sum + base![0]!, 0);
     const rank = down.shape[0];
     if (down.shape.length !== 2 || up.shape.length !== 2 || down.shape[1] !== inFeatures
       || up.shape[0] !== outFeatures || up.shape[1] !== rank || rank <= 0) {
-      throw new Error(`LoRA module ${module}: down [${down.shape}] and up [${up.shape}] do not adapt a [${base}] weight`);
+      throw new Error(`LoRA module ${module}: down [${down.shape}] and up [${up.shape}] do not adapt a [${outFeatures},${inFeatures}] weight`);
     }
     // Diffusers folds a Kohya alpha into the weights and reads only metadata for PEFT keys.
     let scale = 1;
@@ -131,7 +146,10 @@ export function loraFromStateDict(
       scale = peft.rsLora ? a / Math.sqrt(r) : a / r;
     }
     if (!Number.isFinite(scale)) throw new Error(`LoRA module ${module} has a non-finite scale`);
-    layers.set(module, { down: down.data, up: up.data, rank, scale });
+    let row = 0;
+    targets.forEach((target, i) => {
+      layers.set(target, { down: down.data, up: up.data.subarray(row * rank, (row += bases[i]![0]!) * rank), rank, scale });
+    });
   }
   if (layers.size === 0) throw new Error("LoRA file has no adapter weights");
   return layers;
@@ -164,10 +182,11 @@ Promise<{ tensors: Map<string, LoraTensor>; metadata: Readonly<Record<string, st
 export async function readLora(
   location: { root: string; file: string },
   baseShapes: Readonly<Record<string, readonly number[]>>,
+  moduleNames: LoraModuleNames,
   reads?: ReadCounter,
 ): Promise<LoraAdapter> {
   const { tensors, metadata } = await readLoraStateDict(location, reads);
-  return loraFromStateDict(tensors, metadata, baseShapes);
+  return loraFromStateDict(tensors, metadata, baseShapes, moduleNames);
 }
 
 /** One active adapter layer on the device: `y += scale * up(down(x))`. */
