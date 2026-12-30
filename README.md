@@ -1,4 +1,4 @@
-# Diffusers.js: local image, video and music generation in your browser
+# Diffusers.js: local image, video, music and 3D generation in your browser
 
 Run diffusion models locally with WebGPU. Diffusers.js brings the
 [Hugging Face Diffusers](https://huggingface.co/docs/diffusers/) API to JavaScript,
@@ -47,6 +47,7 @@ You can use the checkpoint defaults or swap compatible components.
 | Text to image | [DreamLiteMobilePipeline](src/pipelines/dreamlite/dreamlite-mobile-pipeline.ts) | [DreamLite Mobile](src/pipelines/dreamlite/checkpoints.ts) |
 | Image generation and editing | [Ideogram46Pipeline](src/pipelines/ideogram4_6/pipeline_ideogram4_6.ts) | [Ideogram 4.6](src/pipelines/ideogram4_6/checkpoints.ts) |
 | Image generation and editing | [QwenImage21Pipeline](src/pipelines/qwenimage21/qwen-image21-pipeline.ts) | [Qwen-Image 2.1 and Turbo](src/pipelines/qwenimage21/checkpoints.ts) |
+| Image to 3D | [FLiToPipeline](src/pipelines/flito/pipeline_flito.ts) | [FLiTo](src/pipelines/flito/checkpoints.ts) |
 | Text to video | [WanPipeline](src/pipelines/wan/wan-pipeline.ts) | [Wan 2.1](src/pipelines/wan/checkpoints.ts) |
 | Text to music | [AceStepPipeline](src/pipelines/ace_step/ace-step-pipeline.ts) | [ACE-Step 1.5](src/pipelines/ace_step/checkpoints.ts) |
 | Text to image | [Flux3DistilledModularPipeline](src/modular_pipelines/flux3/modular_pipeline.ts) | [FLUX.3 Klein](src/modular_pipelines/flux3/checkpoints.ts) |

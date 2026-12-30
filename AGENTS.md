@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents that build apps with Diffusers.js (`@huggingface/diffusers`). It runs diffusion models locally in the browser, on WebGPU, with the API of 🤗 Diffusers: it generates, edits and upscales images, and makes videos and songs.
+Guidance for coding agents that build apps with Diffusers.js (`@huggingface/diffusers`). It runs diffusion models locally in the browser, on WebGPU, with the API of 🤗 Diffusers: it generates, edits and upscales images, makes videos and songs, and turns a picture into a 3D object.
 
 The package's type declarations (`index.d.ts`) are the authoritative reference: they document every option, default and return type. Read them when this file doesn't answer a question. To work on Diffusers.js itself, see the README's Development section instead.
 
@@ -45,6 +45,7 @@ For a page without a bundler, replace `VERSION` with the exact package version y
 | Upscaling (1×, 2×, 4×) | `kandinskylab/Kandinsky-ImageSR-2.0-GGUF` | `ModularPipeline` | images array | 4.4 GB | 4×, one step per tile | MIT |
 | Text-to-video | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | `DiffusionPipeline` | `{ frames }` | 6.7 GB | 480×832, 81 frames, 50 steps | Apache 2.0 |
 | Text-to-music | `ACE-Music/acestep-v15-xl-turbo-diffusers` | `DiffusionPipeline` | `{ audios }` | 10.8 GB | 60 s, 8 steps | MIT |
+| Image-to-3D | `apple/FLiTo` | `DiffusionPipeline` | `{ gaussians }` | 3.4 GB | 1 step | Apple research only |
 
 Choosing one:
 - **Images:** Bonsai Image is a good default (Apache 2.0, small download). DreamLite is the smallest and quickest, but non-commercial. Qwen-Image and Ideogram also edit and combine pictures.
@@ -402,6 +403,28 @@ audio.src = URL.createObjectURL(audios[0].toBlob()); // WAV
 
 Section tags such as `[Verse]` and `[Chorus]` structure the lyrics. `vocal_language` sets the language they're sung in, and `timesignature` the meter.
 
+### Image-to-3D (FLiTo)
+
+FLiTo turns one picture of an object into 3D Gaussians. The image needs a transparent background: remove the background first, since the pipeline does not.
+
+```js
+import { FLiToPipeline, Generator, RawImage } from "@huggingface/diffusers";
+
+const pipe = await FLiToPipeline.from_pretrained("apple/FLiTo");
+const { data, width, height } = context2d.getImageData(0, 0, canvas.width, canvas.height); // RGBA with alpha
+const { gaussians } = await pipe({
+  image: new RawImage(data, width, height, 4),
+  generator: new Generator().manual_seed(0),
+});
+await gaussians[0].save("object.ply"); // opens in 3D Gaussian Splatting viewers
+```
+
+The pipeline crops a square around the opaque part of the object, so the object needs pixels above 80% alpha. An object yields about a million Gaussians and a PLY file of a few hundred megabytes.
+
+The generator is trained for one step, the default. The sides the picture does not show are made up from the noise, so another seed gives other ones. A higher `num_inference_steps`, such as 4, can make them cleaner; each step adds the generator's full time.
+
+The weights are half precision, so the linear layers and the attention of every model compute in float16 where the device has the `shader-f16` feature. Pass `{ dtype: "float32" }` to `from_pretrained` to compute in float32 from the same weights, which is slower and slightly closer to the full-precision model.
+
 ## Coming from Python
 
 | Diffusers (Python) | Diffusers.js |
@@ -424,6 +447,9 @@ Section tags such as `[Verse]` and `[Chorus]` structure the lyrics. `vocal_langu
 - **Video:** `frames[0]` is an array of `RawImage`, one per frame. `await export_to_video(frames[0], filename?, fps)` returns an H.264 MP4 Blob, and downloads it when given a file name. Pass `fps` (16 for Wan 2.1): the default is 10, as in Diffusers.
 - **`RawAudio`**: `audio` (`Float32Array`, channels interleaved), `sampling_rate`, `channels`.
   - `toBlob()` (synchronous) gives a WAV Blob.
+  - `await save(name)` downloads it.
+- **`GaussianSplats`**: `count`, and one `Float32Array` per attribute: `positions`, `rotations`, `scales`, `opacity_logits` and `sh` (spherical-harmonic colors).
+  - `ply()` gives the bytes of a binary PLY file in the layout 3D Gaussian Splatting viewers read, and `await toBlob()` a Blob of it.
   - `await save(name)` downloads it.
 
 ## Progress and cancellation

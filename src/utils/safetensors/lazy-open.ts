@@ -38,6 +38,9 @@ export interface SafeTensorsOpenOptions extends ResourceReadOptions, HttpRangeSo
   onProgress?: (event: ByteProgressEvent) => void;
   /** Told each range read, from the network or the cache, for a download's progress. */
   reads?: ReadCounter;
+  /** Read another container's tensor index in place of a safetensors header. Its tensors may leave
+   *  gaps between them and share bytes. */
+  readHeader?: (source: ByteSource) => Promise<{ header: SafeTensorsHeader; dataStart: number }>;
 }
 
 type OpenSafeTensorsSource = (
@@ -51,7 +54,7 @@ export async function openSafeTensorsLazyWithSource(
   options: SafeTensorsOpenOptions = {},
   openSource: OpenSafeTensorsSource,
 ): Promise<LazySafeTensors> {
-  const { source, reads, headerProbeBytes = DEFAULT_HEADER_PROBE_BYTES } = options;
+  const { source, reads, readHeader, headerProbeBytes = DEFAULT_HEADER_PROBE_BYTES } = options;
   const { cache, cacheKey, meta } = await openWeightCache(url, options, DEFAULT_LAZY_DB_NAME, validateTensorChunkCacheMeta);
   const base = source ?? await openSource(url, options, meta ? {
     requireRangeRequests: options.requireRangeRequests,
@@ -62,16 +65,16 @@ export async function openSafeTensorsLazyWithSource(
   try {
     const cached = cache && /^https?:/i.test(base.url) ? withByteRangeCache(base, { cache, cacheKey }) : base;
     const input = reads ? countReads(cached, reads) : cached;
-    const { header, dataStart } = meta ?? await readSafetensorsHeader(input, headerProbeBytes);
+    const { header, dataStart } = meta ?? await (readHeader ? readHeader(input) : readSafetensorsHeader(input, headerProbeBytes));
     const size = meta?.size ?? input.size;
     const dataLength = size == null ? null : size - dataStart;
-    const index = buildTensorIndex(header, dataLength);
+    const index = buildTensorIndex(header, dataLength, !readHeader);
     if (!meta && cache && size != null) {
       cache.putMeta(cacheKey, {
         size, dataStart, header, acceptsRanges: input.acceptsRanges, resourceIdentity: input.resourceIdentity,
       } satisfies TensorChunkCacheMeta).catch(() => {});
     }
-    return new LazySafeTensors({ source: input, ...index, dataStart, dataLength, headerByteLength: dataStart - HEADER_LEN_BYTES });
+    return new LazySafeTensors({ source: input, ...index, dataStart, dataLength, headerByteLength: Math.max(0, dataStart - HEADER_LEN_BYTES) });
   } catch (error) {
     try { await base.close(); } catch { /* Preserve the initialization error. */ }
     throw error;

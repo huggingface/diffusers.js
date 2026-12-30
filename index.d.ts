@@ -1,7 +1,7 @@
 /**
  * Public API of `@huggingface/diffusers`.
  *
- * Image, video and audio generation on WebGPU with the API of Hugging Face Diffusers: load a pipeline
+ * Image, video, audio and 3D generation on WebGPU with the API of Hugging Face Diffusers: load a pipeline
  * with `from_pretrained`, swap its components, and call it with Diffusers' argument names.
  * The supported checkpoints are listed in `SUPPORTED_MODELS`.
  */
@@ -77,6 +77,42 @@ export declare class RawAudio {
   /** The audio as a 32-bit float WAV Blob. */
   toBlob(): Blob;
   /** Download the audio as a WAV named after `path`. */
+  save(path: string): Promise<void>;
+}
+
+// ── 3D Gaussians ──────────────────────────────────────────────────────────────
+
+/** A set of 3D Gaussians, in the conventions of 3D Gaussian Splatting. */
+export interface GaussianSplatsData {
+  /** Centers, `[count, 3]` xyz. */
+  readonly positions: Float32Array;
+  /** Unit quaternions, `[count, 4]`, real part first. */
+  readonly rotations: Float32Array;
+  /** Standard deviations along each Gaussian's own axes, `[count, 3]`. */
+  readonly scales: Float32Array;
+  /** Opacities before the sigmoid, `[count]`. */
+  readonly opacity_logits: Float32Array;
+  /** Spherical-harmonic color coefficients, `[count, coefficients, 3]` RGB: the constant term, then higher degrees. */
+  readonly sh: Float32Array;
+}
+
+/** A 3D pipeline's output: the Gaussians, and their PLY file for splat viewers. */
+export declare class GaussianSplats implements GaussianSplatsData {
+  constructor(data: GaussianSplatsData);
+  readonly positions: Float32Array;
+  readonly rotations: Float32Array;
+  readonly scales: Float32Array;
+  readonly opacity_logits: Float32Array;
+  readonly sh: Float32Array;
+  /** Number of Gaussians. */
+  readonly count: number;
+  /** Spherical-harmonic coefficients per color channel: `(degree + 1)^2`. */
+  readonly sh_coefficients: number;
+  /** The Gaussians as a binary PLY file in the layout 3D Gaussian Splatting viewers read. */
+  ply(): Uint8Array;
+  /** The PLY file as a Blob. */
+  toBlob(): Promise<Blob>;
+  /** Download the PLY file named after `path`. */
   save(path: string): Promise<void>;
 }
 
@@ -199,7 +235,7 @@ export interface GpuResidency {
  */
 export interface LoadProgressEvent {
   phase: "init" | "open" | "download" | "loaded" | "support-check" | "tokenizer";
-  /** `text_encoder`, `transformer` or `vae` (and ACE-Step's `condition_encoder`, DreamLite's `unet`); `lora` for `load_lora_weights`. */
+  /** `text_encoder`, `transformer` or `vae` (and ACE-Step's `condition_encoder`, DreamLite's `unet`, FLiTo's `image_encoder`); `lora` for `load_lora_weights`. */
   component?: string;
   /** Bytes read so far. */
   loaded?: number;
@@ -221,7 +257,7 @@ export interface LoadProgressEvent {
   hostMs?: number;
 }
 
-export type PipelineStage = "vae_encoder" | "vision_encoder" | "text_encoder" | "condition_encoder" | "transformer" | "unet" | "denoise" | "vae";
+export type PipelineStage = "vae_encoder" | "vision_encoder" | "text_encoder" | "image_encoder" | "condition_encoder" | "transformer" | "unet" | "denoise" | "vae";
 
 /**
  * Not in Diffusers: a call's `progress_callback`, called as each stage starts and after each
@@ -327,7 +363,7 @@ export interface SupportedPipelineModel {
   /** A single-file denoiser in this repo: the allowed files, the first being the default. */
   readonly gguf?: readonly [string, ...string[]];
   /** Components read from another repo than `base` because their weights are the same there. */
-  readonly components?: Readonly<Partial<Record<"text_encoder" | "vae" | "processor", string>>>;
+  readonly components?: Readonly<Partial<Record<"text_encoder" | "vae" | "processor" | "image_encoder" | "structure_decoder", string>>>;
   /** The text encoder's language model from a GGUF instead of the snapshot's weights: the repos
    *  and their allowed files, the first file of the first repo being the default. Its vision tower
    *  still comes from the snapshot. */
@@ -381,6 +417,7 @@ export interface SupportedPipelineOf {
   "ACE-Music/acestep-v15-xl-turbo-diffusers": "AceStepPipeline";
   "carlofkl/DreamLite-mobile": "DreamLiteMobilePipeline";
   "ideogram-ai/Ideogram-4.6-dev-nf4": "Ideogram46Pipeline";
+  "apple/FLiTo": "FLiToPipeline";
 }
 
 // ── Qwen-Image 2.1 ────────────────────────────────────────────────────────────
@@ -1236,6 +1273,104 @@ export declare class Ideogram46Pipeline {
   enable_lora(): void;
 }
 
+// ── FLiTo (image to 3D) ───────────────────────────────────────────────────────
+
+/** Transformers' `Dinov2WithRegistersModel`: FLiTo's image backbone. */
+export declare class Dinov2WithRegistersModel {
+  private constructor();
+  readonly config: object;
+}
+
+/** FLiTo's learned RGBA patch embedding, which carries the object's silhouette. */
+export declare class FLiToPatchEncoder {
+  private constructor();
+  readonly config: object;
+}
+
+/** `FLiToTransformerModel`: the generator, from the checkpoint's `hyper_parameters`. */
+export declare class FLiToTransformerModel {
+  private constructor();
+  readonly config: object;
+}
+
+/** FLiTo's latent decoders: to a coarse structure latent, and to the Gaussians of the occupied cells. */
+export declare class FLiToVoxelDecoder {
+  private constructor();
+  readonly config: object;
+}
+export declare class FLiToGaussianDecoder {
+  private constructor();
+  readonly config: object;
+}
+
+/** TRELLIS's `SparseStructureDecoder`: from a structure latent to occupancy. */
+export declare class TrellisSparseStructureDecoder {
+  private constructor();
+  readonly config: object;
+}
+
+export interface FLiToPipelineCallOptions {
+  /** The object on a transparent background: RGBA pixels with straight alpha. Nothing removes a background here. */
+  image: ImageLike;
+  /** How much of the square crop's side the object spans (default 0.8). */
+  fill_ratio?: number;
+  /** Default true: crop a square around the object, centered on the image. False keeps the whole image. */
+  crop?: boolean;
+  /** Default 1, the number of steps the generator is trained for. More steps take proportionally longer to generate. */
+  num_inference_steps?: number;
+  generator?: Generator;
+  /** `[8192, 32]` noise, overriding the generator's. */
+  latents?: Float32Array;
+  /** `"latent"` returns the object's latent tokens, `[8192, 32]`. */
+  output_type?: "gaussians" | "latent";
+  progress_callback?: PipelineProgressCallback;
+  /** Stops the call between stages and generator steps, rejecting with the signal's reason. */
+  signal?: AbortSignal;
+}
+
+export interface FLiToPipelineOutput<TGaussians = GaussianSplats[]> {
+  gaussians: TGaussians;
+}
+
+export interface FLiToPipeline extends PipelineOffload<"image_encoder" | "transformer" | "vae"> {
+  (options: FLiToPipelineCallOptions & { output_type: "latent" }): Promise<FLiToPipelineOutput<Float32Array>>;
+  (options: FLiToPipelineCallOptions & { output_type?: "gaussians" }): Promise<FLiToPipelineOutput>;
+  (options: FLiToPipelineCallOptions): Promise<FLiToPipelineOutput<GaussianSplats[] | Float32Array>>;
+}
+
+/** Apple's FLiTo: one image of an object to 3D Gaussians, with the component
+ *  names of its reference pipeline. The `"vae"` component is the three decoders together. */
+export declare class FLiToPipeline {
+  private constructor();
+  readonly image_encoder: Dinov2WithRegistersModel;
+  readonly patch_encoder: FLiToPatchEncoder;
+  readonly transformer: FLiToTransformerModel;
+  readonly voxel_decoder: FLiToVoxelDecoder;
+  readonly structure_decoder: TrellisSparseStructureDecoder;
+  readonly gaussian_decoder: FLiToGaussianDecoder;
+  /** Whether this device can try the checkpoint (a supported repo id and a WebGPU device), without reading weights. Never throws. */
+  static checkAvailability(pretrained_model_name_or_path: string, options?: { revision?: string }): Promise<{ ok: boolean; reason?: string }>;
+  /** A supported repo id. The image backbone and the structure decoder load from their own repositories
+   *  (`SUPPORTED_MODELS`' `components`). All required weights load before this promise resolves. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: PipelineLoadOptions & {
+    /** A Hugging Face access token, sent to the Hub and nowhere else. */
+    token?: string;
+    /** Diffusers' `dtype` (`torch_dtype`): `"float16"` or `"bfloat16"` runs the linear layers and the attention
+     *  of every model in float16 (WebGPU lacks bfloat16 arithmetic) and needs the `shader-f16` feature. Without
+     *  it they compute in the precision their file stores: float32, or float16 for half-precision weights where
+     *  the device has `shader-f16`. Norms, sums and convolutions always compute in float32. */
+    dtype?: ComputeDtype;
+    image_encoder?: Dinov2WithRegistersModel;
+    patch_encoder?: FLiToPatchEncoder;
+    transformer?: FLiToTransformerModel;
+    voxel_decoder?: FLiToVoxelDecoder;
+    structure_decoder?: TrellisSparseStructureDecoder;
+    gaussian_decoder?: FLiToGaussianDecoder;
+  }): Promise<FLiToPipeline>;
+  /** Free the resident weights and release the GPU device this pipeline created. */
+  dispose(): Promise<void>;
+}
+
 // ── modular pipelines of the standard checkpoints ────────────────────────────
 
 /** Diffusers' `ClassifierFreeGuidance`, the guider of the modular Qwen-Image 2.1 and Wan pipelines: each
@@ -1433,6 +1568,37 @@ export declare class Ideogram46ModularPipeline {
   enable_lora: Ideogram46Pipeline["enable_lora"];
 }
 
+export interface FLiToModularCallOptions extends Omit<FLiToPipelineCallOptions, "output_type"> {
+  /** What to return; this release returns the Gaussians. */
+  output?: "gaussians";
+}
+
+export interface FLiToModularPipeline extends PipelineOffload<"image_encoder" | "transformer" | "vae"> {
+  (options: FLiToModularCallOptions): Promise<GaussianSplats[]>;
+}
+
+/** `FLiToPipeline` as a modular pipeline. */
+export declare class FLiToModularPipeline {
+  private constructor();
+  static checkAvailability: typeof FLiToPipeline.checkAvailability;
+  /** Accepts the same load options and component overrides as `FLiToPipeline.from_pretrained`. */
+  static from_pretrained(pretrained_model_name_or_path: string, options?: NonNullable<Parameters<typeof FLiToPipeline.from_pretrained>[1]>): Promise<FLiToModularPipeline>;
+  /** Reuse loaded components and load any missing ones. */
+  load_components(): Promise<void>;
+  /** Components are replaced before they load: dispose the pipeline first. */
+  update_components(components: { image_encoder?: Dinov2WithRegistersModel; patch_encoder?: FLiToPatchEncoder; transformer?: FLiToTransformerModel;
+    voxel_decoder?: FLiToVoxelDecoder; structure_decoder?: TrellisSparseStructureDecoder; gaussian_decoder?: FLiToGaussianDecoder }): void;
+  /** Components are populated by `from_pretrained`. */
+  readonly image_encoder: Dinov2WithRegistersModel | null;
+  readonly patch_encoder: FLiToPatchEncoder | null;
+  readonly transformer: FLiToTransformerModel | null;
+  readonly voxel_decoder: FLiToVoxelDecoder | null;
+  readonly structure_decoder: TrellisSparseStructureDecoder | null;
+  readonly gaussian_decoder: FLiToGaussianDecoder | null;
+  /** Free the resident weights and release the GPU device; `load_components` loads again. */
+  dispose(): Promise<void>;
+}
+
 // ── any pipeline ──────────────────────────────────────────────────────────────
 
 type ForCheckpoint<Id extends string, ByClass> = Id extends keyof SupportedPipelineOf
@@ -1446,6 +1612,7 @@ interface PipelineConstructors {
   AceStepPipeline: typeof AceStepPipeline;
   DreamLiteMobilePipeline: typeof DreamLiteMobilePipeline;
   Ideogram46Pipeline: typeof Ideogram46Pipeline;
+  FLiToPipeline: typeof FLiToPipeline;
 }
 type PipelineClasses = { [K in keyof PipelineConstructors]: PipelineConstructors[K]["prototype"] };
 type PipelineOptions = { [K in keyof PipelineConstructors]: NonNullable<Parameters<PipelineConstructors[K]["from_pretrained"]>[1]> };
@@ -1479,6 +1646,7 @@ interface ModularConstructors {
   WanPipeline: typeof WanModularPipeline;
   DreamLiteMobilePipeline: typeof DreamLiteMobileModularPipeline;
   Ideogram46Pipeline: typeof Ideogram46ModularPipeline;
+  FLiToPipeline: typeof FLiToModularPipeline;
   Flux3DistilledModularPipeline: typeof Flux3DistilledModularPipeline;
   KandinskyImageSRModularPipeline: typeof KandinskyImageSRModularPipeline;
 }

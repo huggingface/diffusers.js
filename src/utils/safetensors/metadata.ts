@@ -102,8 +102,9 @@ export function parseHeader(bytes: Uint8Array): ParsedSafeTensorsHeader {
 
 // Validates the parsed header object against the data section size and returns
 // `{ metadata, tensors }`. `tensors` is a Map keyed by name with entries sorted
-// by data offset.
-export function buildTensorIndex(header: SafeTensorsHeader, dataLength: number | null): TensorIndex {
+// by data offset. A safetensors file is `packed`: its tensors tile the data section.
+// Another container's tensors only have to lie inside it.
+export function buildTensorIndex(header: SafeTensorsHeader, dataLength: number | null, packed = true): TensorIndex {
   const rawMetadata = header.__metadata__;
   if (rawMetadata !== undefined && !isStringMap(rawMetadata)) {
     throw new SafeTensorsError("__metadata__ must be a {string: string} map");
@@ -119,7 +120,7 @@ export function buildTensorIndex(header: SafeTensorsHeader, dataLength: number |
   let cursor = 0;
   for (const [name, info] of infos) {
     const [begin, end] = info.dataOffsets;
-    if (begin !== cursor) {
+    if (packed && begin !== cursor) {
       throw new SafeTensorsError(`Invalid offset for tensor ${name}: expected ${cursor}, got ${begin}`);
     }
     const nbits = info.elementCount * safeTensorDtypeBitSize(info.dtype);
@@ -129,9 +130,9 @@ export function buildTensorIndex(header: SafeTensorsHeader, dataLength: number |
     if (end - begin !== nbits / 8) {
       throw new SafeTensorsError(`Tensor ${name} byte length ${end - begin} does not match shape*dtype ${nbits / 8}`);
     }
-    cursor = end;
+    cursor = Math.max(cursor, end);
   }
-  if (dataLength !== null && cursor !== dataLength) {
+  if (dataLength !== null && (packed ? cursor !== dataLength : cursor > dataLength)) {
     throw new SafeTensorsError(`Data length mismatch: header expects ${cursor} bytes, got ${dataLength}`);
   }
 

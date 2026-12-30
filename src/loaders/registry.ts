@@ -9,6 +9,7 @@ import { checkpoints as kandinskyImageSR } from "../modular_pipelines/kandinsky_
 import { checkpoints as aceStep } from "../pipelines/ace_step/checkpoints.ts";
 import { checkpoints as dreamLite } from "../pipelines/dreamlite/checkpoints.ts";
 import { checkpoints as ideogram46 } from "../pipelines/ideogram4_6/checkpoints.ts";
+import { checkpoints as flito } from "../pipelines/flito/checkpoints.ts";
 
 const MODELS = {
   ...wan,
@@ -19,6 +20,7 @@ const MODELS = {
   ...aceStep,
   ...dreamLite,
   ...ideogram46,
+  ...flito,
 };
 
 export type SupportedPipeline = SupportedPipelineOf[keyof SupportedPipelineOf];
@@ -38,7 +40,7 @@ export interface SupportedPipelineModel {
   /** A single-file denoiser in this repo: the allowed files, the first being the default. */
   readonly gguf?: readonly [string, ...string[]];
   /** Components read from another repo than `base` because their weights are the same there. */
-  readonly components?: Readonly<Partial<Record<"text_encoder" | "vae" | "processor", string>>>;
+  readonly components?: Readonly<Partial<Record<"text_encoder" | "vae" | "processor" | "image_encoder" | "structure_decoder", string>>>;
   /** The text encoder's language model from a GGUF instead of the snapshot's weights: the repos
    *  and their allowed files, the first file of the first repo being the default. Its vision tower
    *  still comes from the snapshot. */
