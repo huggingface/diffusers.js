@@ -1,4 +1,4 @@
-// Ideogram 4.6 denoises a single sequence of text and image tokens. The NF4 checkpoint
+// Ideogram 4.6 denoises a single sequence of text, reference-image and image tokens. The NF4 checkpoint
 // fuses the three attention projections into qkv and stores the output projection as o.
 import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGraphBuilder, type KernelSymbolicTensor } from "@huggingface/kernels";
 import { loadKernels, type KernelGroup, type LoadedKernels } from "../../kernels/pinned-kernel.ts";
@@ -11,6 +11,7 @@ import { nf4Projection } from "../projections.ts";
 /** `transformer/config.json`. */
 interface Ideogram46TransformerConfig {
   in_channels: number;
+  ref_in_channels: number;
   num_layers: number;
   attention_head_dim: number;
   num_attention_heads: number;
@@ -54,27 +55,37 @@ export function ideogram46TimestepEmbedding(t: number, dim: number): Float32Arra
   return out;
 }
 
+/** Reference images' latent tokens, `[tokens, ref_in_channels]` in image order, and each image's grid of them. */
+export interface Ideogram46References {
+  readonly latents: KernelGpuTensor;
+  readonly grids: readonly (readonly [height: number, width: number])[];
+}
+
 /**
- * Ideogram46MRoPE's cosine and sine for each row of `[text; image]`, one per rotated pair
+ * Ideogram46MRoPE's cosine and sine for each row of `[text; references; image]`, one per rotated pair
  * (`[rows, headDim / 2]`): text token i sits at (i, i, i), image token (y, x) at
- * (0, y, x) + IMAGE_POSITION_OFFSET. Frequency j reads the row axis when `j % 3 == 1` and the column
+ * (0, y, x) + IMAGE_POSITION_OFFSET. A reference's tokens count from the position after the text, or one
+ * past the longer side of the reference before it. Frequency j reads the row axis when `j % 3 == 1` and the column
  * axis when `j % 3 == 2`, within three times that axis's section; the frame axis otherwise. Angles
  * are float32 products, as the model computes them with autocast off.
  */
 export function ideogram46RopeTables(c: Pick<Ideogram46TransformerConfig, "attention_head_dim" | "rope_theta" | "mrope_section">,
-  textTokens: number, gridH: number, gridW: number): { cos: Float32Array; sin: Float32Array } {
-  const hd = c.attention_head_dim, half = hd / 2, rows = textTokens + gridH * gridW, [, sectionH, sectionW] = c.mrope_section;
+  textTokens: number, gridH: number, gridW: number, references: Ideogram46References["grids"] = []): { cos: Float32Array; sin: Float32Array } {
+  const hd = c.attention_head_dim, half = hd / 2, [, sectionH, sectionW] = c.mrope_section;
+  const positions = Array.from({ length: textTokens }, (_, i) => [i, i, i]);
+  const grid = (height: number, width: number, start: number) => {
+    for (let i = 0; i < height * width; ++i) positions.push([start, start + Math.floor(i / width), start + i % width]);
+  };
+  let start = textTokens;
+  for (const [height, width] of references) {
+    grid(height, width, start);
+    start += Math.max(height, width) + 1;
+  }
+  grid(gridH, gridW, IDEOGRAM46_IMAGE_POSITION_OFFSET);
   const invFreq = Float32Array.from({ length: half }, (_, j) => f32(1 / f32(Math.pow(c.rope_theta, f32((2 * j) / hd)))));
   const axisOf = Int32Array.from({ length: half }, (_, j) => j % 3 === 1 && j < 3 * sectionH! ? 1 : j % 3 === 2 && j < 3 * sectionW! ? 2 : 0);
-  const cos = new Float32Array(rows * half), sin = new Float32Array(rows * half), position = [0, 0, 0];
-  for (let row = 0; row < rows; ++row) {
-    if (row < textTokens) position.fill(row);
-    else {
-      const token = row - textTokens;
-      position[0] = IDEOGRAM46_IMAGE_POSITION_OFFSET;
-      position[1] = IDEOGRAM46_IMAGE_POSITION_OFFSET + Math.floor(token / gridW);
-      position[2] = IDEOGRAM46_IMAGE_POSITION_OFFSET + token % gridW;
-    }
+  const cos = new Float32Array(positions.length * half), sin = new Float32Array(positions.length * half);
+  for (const [row, position] of positions.entries()) {
     for (let j = 0; j < half; ++j) {
       const angle = f32(invFreq[j]! * position[axisOf[j]!]!);
       cos[row * half + j] = Math.cos(angle);
@@ -84,7 +95,7 @@ export function ideogram46RopeTables(c: Pick<Ideogram46TransformerConfig, "atten
   return { cos, sin };
 }
 
-/** The text-to-image weights, by checkpoint name (the reference-image projection is left out). */
+/** The weights, by checkpoint name. */
 export function transformerPlan(c: Ideogram46TransformerConfig): Nf4LoadPlan {
   const inner = c.num_attention_heads * c.attention_head_dim, hd = c.attention_head_dim, inter = c.intermediate_size;
   const quant: Record<string, readonly [number, number]> = {};
@@ -98,6 +109,7 @@ export function transformerPlan(c: Ideogram46TransformerConfig): Nf4LoadPlan {
     dense[`${name}.bias`] = { shape: [out] };
   }
   linear("input_proj", inner, c.in_channels);
+  linear("ref_latent_proj", inner, c.ref_in_channels);
   linear("llm_cond_proj", inner, c.llm_features_dim);
   linear("t_embedding.mlp_in", inner, inner);
   linear("t_embedding.mlp_out", inner, inner);
@@ -179,12 +191,13 @@ function layers(g: KernelGraphBuilder, ops: Ops, weights: Nf4Weights, lora: Lora
   return { dense, add, mul, silu, adapt, project, linear, rms, indicator };
 }
 
-/** Compile one step over [text; image]. The text conditioning is constant across timesteps. */
+/** Compile one step over [conditioning; image], the conditioning being the text's rows and then the references', constant across timesteps. */
 function compileDenoiser(context: KernelContext, ops: Ops, c: Ideogram46TransformerConfig, weights: Nf4Weights,
-  text: KernelGpuTensor, sample: KernelGpuTensor, gridH: number, gridW: number, lora: LoraGpuLayers) {
+  conditioning: KernelGpuTensor, textTokens: number, grids: Ideogram46References["grids"] | undefined,
+  sample: KernelGpuTensor, gridH: number, gridW: number, lora: LoraGpuLayers) {
   const { num_attention_heads: heads, attention_head_dim: hd, norm_eps: eps } = c;
-  const inner = heads * hd, imageTokens = gridH * gridW, textTokens = text.shape[0]!, rows = textTokens + imageTokens;
-  const { cos, sin } = ideogram46RopeTables(c, textTokens, gridH, gridW);
+  const inner = heads * hd, imageTokens = gridH * gridW, leading = conditioning.shape[0]!, rows = leading + imageTokens;
+  const { cos, sin } = ideogram46RopeTables(c, textTokens, gridH, gridW, grids);
   const shape = [rows, hd / 2];
   const cosT = { data: cos, shape }, sinT = { data: sin, shape };
   return compileGraph({ context, inputs: {
@@ -235,27 +248,28 @@ function compileDenoiser(context: KernelContext, ops: Ops, c: Ideogram46Transfor
     const adaln = silu(linear(timestep, "adaln_proj"));
     const image = add(add(linear(sample, "input_proj"), indicator("embed_image_indicator", 1)),
       indicator("reference_latent_indicator", 0));
-    let h = g.op(ops.concat, { inputs: [text, image] }, { attrs: { axis: 0 } }).concat_result;
+    let h = g.op(ops.concat, { inputs: [conditioning, image] }, { attrs: { axis: 0 } }).concat_result;
     for (let i = 0; i < c.num_layers; ++i) h = transformerBlock(h, adaln, `layers.${i}`);
 
     const scale = add(linear(silu(adaln), "final_layer.adaln_modulation"), one).view({ shape: [inner] });
-    const x = h.view({ elementOffset: textTokens * inner, shape: [imageTokens, inner] });
+    const x = h.view({ elementOffset: leading * inner, shape: [imageTokens, inner] });
     const normed = g.op(ops.layerNorm, { x, scale }, { attrs: { axis: -1, epsilon: 1e-6 } }).y;
     const velocity = linear(normed, "final_layer.linear");
     return g.op(ops.euler, { sampleT: sample, velocityT: velocity, sigmasT: inputs.sigmas });
   });
 }
 
-/** Compute prompt conditioning once, then reuse one compiled graph for all denoising steps. `lora` holds
+/** Project the prompt and reference images once, then reuse one compiled graph for all denoising steps. `lora` holds
  *  the active adapters' layers by Diffusers module name (see `ideogram46LoraShapes`). */
 export async function createIdeogram46Transformer(context: KernelContext, c: Ideogram46TransformerConfig, weights: Nf4Weights,
-  textStates: KernelGpuTensor, tapped: number, sample: KernelGpuTensor, gridH: number, gridW: number, lora: LoraGpuLayers = {}) {
+  textStates: KernelGpuTensor, tapped: number, sample: KernelGpuTensor, gridH: number, gridW: number, lora: LoraGpuLayers = {},
+  references?: Ideogram46References) {
   const ops = await loadKernels(ideogram46Ops);
   const inner = c.num_attention_heads * c.attention_head_dim, llm = c.llm_features_dim, tokens = textStates.shape[0]!;
   if (textStates.dtype !== "float32" || textStates.shape.length !== 2 || textStates.shape[1] !== llm || llm % tapped !== 0) {
     throw new Error(`Ideogram 4.6 text states must be float32 [tokens, ${llm}], a whole number of hidden states per token`);
   }
-  const text = context.zeros({ dtype: "float32", shape: [tokens, inner] });
+  const conditioning = context.zeros({ dtype: "float32", shape: [tokens + (references?.latents.shape[0] ?? 0), inner] });
   try {
     const condition = await compileGraph({ context }, (g) => {
       const { add, linear, rms, indicator, dense } = layers(g, ops, weights, lora);
@@ -263,27 +277,29 @@ export async function createIdeogram46Transformer(context: KernelContext, c: Ide
       const features = g.op(ops.transpose, { data: textStates.view({ shape: [tokens, tapped, llm / tapped] }) },
         { attrs: { perm: [0, 2, 1] } }).transposed.view({ shape: [tokens, llm] });
       const embedded = linear(rms(features, dense("llm_cond_norm.weight"), 1e-6), "llm_cond_proj");
-      const a = add(embedded, indicator("embed_image_indicator", 0));
-      const b = indicator("reference_latent_indicator", 0);
-      return { rows: g.op(ops.add, { a, b }, { outputs: { c: text } }).c };
+      /** Diffusers' two indicator embeddings, written as rows of the conditioning from `first`. */
+      const rows = (x: Tensor, reference: 0 | 1, first: number) => g.op(ops.add, {
+        a: add(x, indicator("embed_image_indicator", 0)), b: indicator("reference_latent_indicator", reference),
+      }, { outputs: { c: conditioning.view({ elementOffset: first * inner, shape: x.shape }) } }).c;
+      return { text: rows(embedded, 0, 0), ...(references && { references: rows(linear(references.latents, "ref_latent_proj"), 1, tokens) }) };
     });
     try {
       await condition.run();
     } finally {
       condition.destroy();
     }
-    const graph = await compileDenoiser(context, ops, c, weights, text, sample, gridH, gridW, lora);
+    const graph = await compileDenoiser(context, ops, c, weights, conditioning, tokens, references?.grids, sample, gridH, gridW, lora);
     return {
       step(t: number, sigmas: Float32Array): Promise<void> {
         return graph.run({ sigmas, time: ideogram46TimestepEmbedding(t, inner) });
       },
       dispose(): void {
         graph.destroy();
-        text.destroy();
+        conditioning.destroy();
       },
     };
   } catch (error) {
-    text.destroy();
+    conditioning.destroy();
     throw error;
   }
 }

@@ -1,5 +1,5 @@
-// GPU AutoencoderKLFlux2 decoder, and FLUX.1's AutoencoderKL (no quant convs, no latent batch norm),
-// with its encoder when asked for. Reads BF16 checkpoint weights. F16-capable adapters use f16
+// GPU AutoencoderKLFlux2 and FLUX.1's AutoencoderKL (no quant convs, no latent batch norm): the
+// decoder, and the encoder when asked for. Reads BF16 checkpoint weights. F16-capable adapters use f16
 // weights/activations; otherwise it runs in float32.
 
 import {
@@ -30,7 +30,7 @@ export interface FromBf16SafeTensorsOptions extends WeightOptions {
   /** Filled with the weights and then owned by the autoencoder: a failed load destroys it. */
   context: KernelContext;
   config: AutoencoderKLFlux2Config;
-  /** Also load the encoder, for `encode`. */
+  /** Also load the encoder, for `encode` and `encodeReference`. */
   encoder?: boolean;
   /** Order within each 2x2 patch. Ideogram stores [y, x, channel] with float32 statistics. */
   patchLayout?: "channels_first" | "channels_last";
@@ -100,7 +100,7 @@ export class AutoencoderKLFlux2Gpu {
       const table = lookup.declare();
       return (count: number) => [...table, { dtype: "uint32", shape: [Math.ceil(count / 2)] }];
     }
-    // The encoder uses only the mean half of the final convolution.
+    // The encoder uses only the mean half of its final convolution.
     function planParam(name: string, assign: TensorAssign, prefix?: number) {
       weightSpecs.push({
         name, sourceDtype: "BF16",
@@ -280,15 +280,20 @@ export class AutoencoderKLFlux2Gpu {
         inC = outC;
       }
       const C = widths[widths.length - 1];
-      const mean = {} as Flux2ConvWeights;
-      planParam("encoder.conv_out.weight", t => { mean.weight = t; }, latentC * C * 9);
-      planParam("encoder.conv_out.bias", t => { mean.bias = t; }, latentC);
+      const planMean = (base: string, inC: number, k: number) => {
+        const mean = {} as Flux2ConvWeights;
+        planParam(`${base}.weight`, t => { mean.weight = t; }, latentC * inC * k * k);
+        planParam(`${base}.bias`, t => { mean.bias = t; }, latentC);
+        return mean;
+      };
+      const quantized = safeTensors.has("quant_conv.weight");
       w.encoder = {
         conv_in: planConv("encoder.conv_in"),
         down_blocks,
         mid_block: planMidBlock("encoder.mid_block", C),
         conv_norm_out: planNorm("encoder.conv_norm_out"),
-        conv_out: mean,
+        conv_out: quantized ? planConv("encoder.conv_out") : planMean("encoder.conv_out", C, 3),
+        quant_conv: quantized ? planMean("quant_conv", 2 * latentC, 1) : null,
       };
     }
 
@@ -354,7 +359,7 @@ export class AutoencoderKLFlux2Gpu {
   }
 
   /** Run `output` and copy its float32 result into `destination`, caller-owned storage on this device. */
-  #runInto(source: KernelGpuTensor, destination: KernelGpuTensor, h: number, w: number, output: "mean" | "image"): Promise<void> {
+  #runInto(source: KernelGpuTensor, destination: KernelGpuTensor, h: number, w: number, output: "mean" | "reference" | "image"): Promise<void> {
     return this.#run(source, h, w, output, (tensor) => {
       if (destination.byteLength !== tensor.byteLength) throw new Error(`FLUX VAE ${output}: the destination holds ${destination.byteLength} bytes, not ${tensor.byteLength}`);
       const encoder = this.context.device.createCommandEncoder();
@@ -367,6 +372,12 @@ export class AutoencoderKLFlux2Gpu {
    *  CHW image `[3, H, W]` in [-1, 1], written to `destination`. Needs the encoder (`fromBf16SafeTensors({ encoder: true })`). */
   encode(image: KernelGpuTensor, destination: KernelGpuTensor): Promise<void> {
     return this.#runInto(image, destination, image.shape[1]!, image.shape[2]!, "mean");
+  }
+
+  /** `encode`'s latents as Ideogram conditions on them: batch-normalized, in `[H / 32 * W / 32, 16 * latent_channels]`
+   *  tokens of 4x4 patches, each [y, x, channel]. */
+  encodeReference(image: KernelGpuTensor, destination: KernelGpuTensor): Promise<void> {
+    return this.#runInto(image, destination, image.shape[1]!, image.shape[2]!, "reference");
   }
 
   /** The float32 CHW image latents `[latent_channels, h, w]` decode to, written to `destination`. */

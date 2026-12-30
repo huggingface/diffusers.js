@@ -1146,11 +1146,15 @@ export declare class Qwen3VLModel {
   static from_pretrained(pretrained_model_name_or_path: string, options?: { subfolder?: "text_encoder"; revision?: string; token?: string }): Promise<Qwen3VLModel>;
 }
 
-/** The arguments of Diffusers' `Ideogram46Pipeline.__call__` this pipeline takes, for text-to-image. */
+/** The arguments of Diffusers' `Ideogram46Pipeline.__call__` this pipeline takes. */
 export interface Ideogram46PipelineCallOptions extends DenoisingOptions<Ideogram46Pipeline> {
   prompt: string;
-  /** Default 2048 each; pass both or neither. Multiples of 16, each side 256 to 8192, at most 4096x4096
-   *  pixels, and an aspect ratio of at most 6:1. */
+  /** One list of images per prompt, so `[[image]]` edits an image and `[[image, other]]` adds a second one to
+   *  draw on. Each is resized down to multiples of 32, and must then have sides of 256 to 8192 pixels and an
+   *  aspect ratio of at most 6:1. Alpha is ignored. */
+  reference_images?: readonly (readonly ImageLike[])[];
+  /** Default 2048 each, or the size of the first reference image. Pass both or neither: multiples of 16, each
+   *  side 256 to 8192, at most 4096x4096 pixels, and an aspect ratio of at most 6:1. */
   height?: number;
   width?: number;
   /** Default 12. */
@@ -1164,10 +1168,9 @@ export interface Ideogram46PipelineCallOptions extends DenoisingOptions<Ideogram
   negative_prompt?: string;
   /** `"latent"` returns the final latents, `[height / 16 * width / 16, 128]`. */
   output_type?: "pil" | "latent";
-  /** Default true. Restores unedited pixels from a reference image, so it does nothing for text-to-image. */
+  /** Default true: when the output has the first reference image's size, restore the pixels the edit did not
+   *  change from it. */
   snapback?: boolean;
-  /** Not supported yet: this release generates from text only. */
-  reference_images?: undefined;
   /** `scale` multiplies every active LoRA adapter for this call. */
   attention_kwargs?: { scale?: number };
 }
@@ -1183,8 +1186,8 @@ export interface Ideogram46Pipeline extends PipelineOffload {
   (options: Ideogram46PipelineCallOptions): Promise<Ideogram46PipelineOutput<RawImage[] | Float32Array>>;
 }
 
-/** Diffusers' `Ideogram46Pipeline`, for text-to-image from the NF4 checkpoint (reference images are not
- *  supported yet). The prompt is encoded as written: Diffusers' pipeline has no prompt upsampler. */
+/** Diffusers' `Ideogram46Pipeline`, for text-to-image and edits of reference images, from the NF4 checkpoint.
+ *  The prompt is encoded as written: Diffusers' pipeline has no prompt upsampler. */
 export declare class Ideogram46Pipeline {
   private constructor();
   readonly transformer: Ideogram46Transformer2DModel;
@@ -1384,9 +1387,12 @@ export declare class DreamLiteMobileModularPipeline {
   readonly scheduler: FlowMatchEulerDiscreteScheduler | null;
 }
 
-/** The inputs of Ideogram46AutoBlocks for text to image. The blocks run one pass per step: there is no guider. */
+/** The inputs of Ideogram46AutoBlocks. The blocks run one pass per step (there is no guider), and always snap an edit back. */
 export interface Ideogram46ModularCallOptions extends ModularCall<Ideogram46ModularPipeline,
-  Omit<Ideogram46PipelineCallOptions, "guidance_scale" | "negative_prompt" | "snapback">> {}
+  Omit<Ideogram46PipelineCallOptions, "guidance_scale" | "negative_prompt" | "snapback" | "reference_images"> & {
+    /** The reference images, or one list of them per prompt: see `Ideogram46PipelineCallOptions`. */
+    reference_images?: readonly ImageLike[] | readonly (readonly ImageLike[])[];
+  }> {}
 
 export interface Ideogram46ModularPipeline extends PipelineOffload {
   (options: Ideogram46ModularCallOptions): Promise<RawImage[]>;

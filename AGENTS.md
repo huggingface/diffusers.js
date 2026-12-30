@@ -40,14 +40,14 @@ For a page without a bundler, replace `VERSION` with the exact package version y
 | Text-to-image | `prism-ml/bonsai-image-ternary-4B-mlx-2bit` | `DiffusionPipeline` | `{ images }` | 3.9 GB | 1024×1024, 4 steps | Apache 2.0 |
 | Text-to-image, image editing | `unsloth/Qwen-Image-2.1-Turbo-GGUF` | `DiffusionPipeline` | `{ images }` | 9.3 GB | 1024×1024, 8 steps | Qwen research |
 | Text-to-image | `unsloth/flux-3-image-klein-GGUF` | `ModularPipeline` | images array | 13.1 GB | 1024×1024, 16 steps | FLUX Kommunity |
-| Text-to-image | `ideogram-ai/Ideogram-4.6-dev-nf4` | `DiffusionPipeline` | `{ images }` | 9.7 GB | 2048×2048, 12 steps | Non-commercial, gated |
+| Text-to-image, image editing | `ideogram-ai/Ideogram-4.6-dev-nf4` | `DiffusionPipeline` | `{ images }` | 9.7 GB | 2048×2048, 12 steps | Non-commercial, gated |
 | Text-to-image | `carlofkl/DreamLite-mobile` | `DiffusionPipeline` | `{ images }` | 3.6 GB | 1024×1024, 4 steps | CC BY-NC 4.0 |
 | Upscaling (1×, 2×, 4×) | `kandinskylab/Kandinsky-ImageSR-2.0-GGUF` | `ModularPipeline` | images array | 4.4 GB | 4×, one step per tile | MIT |
 | Text-to-video | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | `DiffusionPipeline` | `{ frames }` | 6.7 GB | 480×832, 81 frames, 50 steps | Apache 2.0 |
 | Text-to-music | `ACE-Music/acestep-v15-xl-turbo-diffusers` | `DiffusionPipeline` | `{ audios }` | 10.8 GB | 60 s, 8 steps | MIT |
 
 Choosing one:
-- **Images:** Bonsai Image is a good default (Apache 2.0, small download). DreamLite is the smallest and quickest, but non-commercial. Qwen-Image is the only one that edits and combines pictures.
+- **Images:** Bonsai Image is a good default (Apache 2.0, small download). DreamLite is the smallest and quickest, but non-commercial. Qwen-Image and Ideogram also edit and combine pictures.
 - **Variants:** Bonsai Image 1-bit is `prism-ml/bonsai-image-binary-4B-mlx-1bit`. Qwen-Image's base model is `unsloth/Qwen-Image-2.1-GGUF` (40 steps, or 2 with the DMD2 LoRA). For a GGUF repository, `gguf_file` picks a smaller or larger quantization from its list in `SUPPORTED_MODELS`.
 - **Few-step LoRAs:** Wan 2.1 takes 4 steps with the CausVid LoRA (`Kijai/WanVideo_comfy`, non-commercial), and Ideogram 4.6 takes 2 with its DMD2 LoRA (non-commercial). At 1024×1024, Ideogram is much faster than at its 2048×2048 default.
 - **Loading:** `DiffusionPipeline` and `ModularPipeline` pick the right class for the repository. Importing that class directly (for example `QwenImage21Pipeline`) does the same and lets a bundler drop the others. FLUX.3 Klein and Kandinsky ImageSR use `ModularPipeline`. ACE-Step uses `DiffusionPipeline`. The other families support both. See [Memory and speed](#memory-and-speed) for placement choices.
@@ -230,6 +230,20 @@ For 2 steps instead of 12, load the DMD2 LoRA and keep the pipeline's own schedu
 ```js
 await pipe.load_lora_weights("linoyts/Ideogram-4.6-dev-DMD2-2steps");
 const { images: fastImages } = await pipe({ prompt, height: 1024, width: 1024, num_inference_steps: 2 });
+```
+
+To edit, pass one list of pictures per prompt. The result has the first picture's size, and `snapback` (on by default) restores the pixels the edit did not change:
+
+```js
+const { images: edited } = await pipe({
+  prompt: "Make it snow",
+  reference_images: [[picture]], // [[picture, other]] to draw on a second one
+  generator: new Generator().manual_seed(0),
+});
+```
+
+Ideogram follows hex codes, but name the color too (`Paint the wall red-orange (#E4572E)`): an edit with only the code often changes nothing. It also turns a drawing, or something drawn on a photo, into the real thing: ask for a realistic photograph, or it may stay a drawing.
+
 ```
 
 ### DreamLite
