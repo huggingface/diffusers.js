@@ -192,6 +192,77 @@ pipe.set_adapters("dmd2", 0.8); // change its strength
 pipe.unload_lora_weights();      // or remove it
 ```
 
+### Editing LoRAs (Qwen-Image)
+
+These adapt the base model, `unsloth/Qwen-Image-2.1-GGUF`. Guidance (`true_cfg_scale` above 1) needs a `negative_prompt`, which may be empty.
+
+| Repository | Task | `prompt` | Settings |
+| --- | --- | --- | --- |
+| `ausboss/Qwen-Image-2.1-Consistency-LoRA` | Edits that stay aligned with the original | The edit, as usual | 25 steps |
+| `prithivMLmods/Qwen-Image-2.1-Natural-Exposure-LoRA` | Evens out the exposure | `Transform the image with balanced neutral exposure` | Defaults |
+| `gribbliest/qwen-image-2.1-qma-camera-angles` | Moves the camera | `<qma> {azimuth} {elevation} {distance}`, such as `<qma> right side view eye-level shot medium shot` | 30 steps, `true_cfg_scale: 3` |
+| `PrunaAI/P-Q-Image-2.1-Remove-Object` | Removes an object, best outlined in pure red on the picture | `Remove the red car. The area to edit is outlined in red. Remove the red outline as well.` | 40 steps |
+| `PrunaAI/P-Q-Image-2.1-Outpaint` | Extends a picture padded with `#808080` gray | `Outpaint the image: replace the solid gray areas with a seamless continuation of the scene, keeping the existing picture unchanged.` | 40 steps |
+
+```js
+await pipe.load_lora_weights("gribbliest/qwen-image-2.1-qma-camera-angles");
+const { images } = await pipe({
+  prompt: "<qma> back view elevated shot wide shot",
+  negative_prompt: "",
+  image: picture,
+  num_inference_steps: 30,
+  true_cfg_scale: 3,
+  generator: new Generator().manual_seed(0),
+});
+```
+
+`PrunaAI/P-Q-Image-2.1` generates and edits in 6 steps instead of 40, with its own sigmas and no guidance. An editing LoRA made for the same number of steps goes on top:
+
+```js
+pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(pipe.scheduler.config, { use_dynamic_shifting: true, shift_terminal: null });
+await pipe.load_lora_weights("PrunaAI/P-Q-Image-2.1", { adapter_name: "distill" });
+await pipe.load_lora_weights("PrunaAI/P-Q-Image-2.1-Remove-Object", {
+  weight_name: "p_q_image_2.1_remove_object_6_steps_v0.1.safetensors",
+  adapter_name: "removal",
+});
+pipe.set_adapters(["distill", "removal"], [1, 0.7]); // "distill" alone for other pictures and edits
+
+const { images } = await pipe({
+  prompt: "Remove the red car. The area to edit is outlined in red. Remove the red outline as well.",
+  image: outlined,
+  num_inference_steps: 6,
+  sigmas: [1, 0.925, 0.85, 0.625, 0.375, 0.125],
+  generator: new Generator().manual_seed(0),
+});
+```
+
+To extend a picture in 6 steps, load the outpainting adapter instead of the removal one, at strength 1. Place the picture on a larger canvas with hard edges, and generate at the canvas's own area. Sides that are multiples of 32 keep their exact size:
+
+```js
+const canvas = new OffscreenCanvas(1280, 832), context = canvas.getContext("2d");
+if (!context) throw new Error("Could not create a 2D canvas context");
+context.fillStyle = "#808080";
+context.fillRect(0, 0, canvas.width, canvas.height);
+context.drawImage(bitmap, 320, 0); // the position is up to you
+
+await pipe.load_lora_weights("PrunaAI/P-Q-Image-2.1-Outpaint", {
+  weight_name: "p_q_image_2.1_outpaint_6_steps_v0.2.safetensors",
+  adapter_name: "outpaint",
+});
+pipe.set_adapters(["distill", "outpaint"]);
+
+const { images } = await pipe({
+  prompt: "Outpaint the image: replace the solid gray areas with a seamless continuation of the scene, keeping the existing picture unchanged.",
+  image: context.getImageData(0, 0, canvas.width, canvas.height),
+  output_resolution: Math.round(Math.sqrt(canvas.width * canvas.height)),
+  num_inference_steps: 6,
+  sigmas: [1, 0.925, 0.85, 0.625, 0.375, 0.125],
+  generator: new Generator().manual_seed(0),
+});
+```
+
+Adding ` Scene: ` and a description of the whole scene to the prompt steers what is filled in. `p_q_image_2.1_outpaint_turbo_v0.2.safetensors` runs on `unsloth/Qwen-Image-2.1-Turbo-GGUF` instead, without the distillation adapter, `sigmas` or a scheduler change: the checkpoint brings its own 8 steps.
+
 ### FLUX.3 Klein (modular)
 
 ```js
@@ -244,6 +315,20 @@ const { images: edited } = await pipe({
 
 Ideogram follows hex codes, but name the color too (`Paint the wall red-orange (#E4572E)`): an edit with only the code often changes nothing. It also turns a drawing, or something drawn on a photo, into the real thing: ask for a realistic photograph, or it may stay a drawing.
 
+Three LoRAs help with edits. Set their strength with `set_adapters`:
+
+| Repository | Task | `prompt` | Strength |
+| --- | --- | --- | --- |
+| `ausboss/Ideogram-4.6-Dev-Outpaint-LoRA` | Extends a picture padded with `#808080` gray | `Outpaint the image: replace the solid gray areas with a seamless continuation of the scene, keeping the existing picture unchanged.` | 0.5 |
+| `siraxe/FUSION_ideogram_4.6` | Blends in an object pasted onto the picture | `Blend the object into the image seamlessly` | 0.7 to 1.4 |
+| `Mayradai/ID4.6_Upscale_lora` | Sharpens and enlarges a picture | `RSTRX. Restore this image to high quality: make it sharp, remove blur, noise and compression artifacts, and bring back natural fine detail and texture. Keep the content and colors unchanged.` | 0.7 to 1 |
+
+The DMD2 LoRA edits in 2 steps too, alone or under one of these. FUSION blends more cleanly at the default 12 steps.
+
+```js
+await pipe.load_lora_weights("linoyts/Ideogram-4.6-dev-DMD2-2steps", { adapter_name: "dmd2" });
+await pipe.load_lora_weights("ausboss/Ideogram-4.6-Dev-Outpaint-LoRA", { adapter_name: "outpaint" });
+pipe.set_adapters(["dmd2", "outpaint"], [1, 0.5]); // then edit with num_inference_steps: 2
 ```
 
 ### DreamLite

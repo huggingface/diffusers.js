@@ -4,7 +4,7 @@ import { compileGraph, type KernelContext, type KernelGpuTensor, type KernelGrap
 import { loadKernels, type KernelGroup, type LoadedKernels } from "../../kernels/pinned-kernel.ts";
 import { ComponentBase, type FromPretrainedOptions } from "../../loaders/hub.ts";
 import { readComponentFiles, readComponentWeights, requireWeight, type ComponentWeightFiles } from "../../loaders/component-weights.ts";
-import type { LoraGpuLayers } from "../../loaders/lora-weights.ts";
+import { loraTargets, type LoraGpuLayers } from "../../loaders/lora-weights.ts";
 import { loadNf4Weights, type Nf4LoadPlan, type Nf4Weights } from "../../quantizers/bnb/nf4.ts";
 import { nf4Projection } from "../projections.ts";
 
@@ -134,19 +134,21 @@ export function transformerPlan(c: Ideogram46TransformerConfig): Nf4LoadPlan {
   return { quant, dense };
 }
 
-/** A checkpoint projection's Diffusers module name, which LoRA files use: the fused `attention.qkv` is
- *  `to_q`, `to_k` and `to_v` (parts 0 to 2), and `attention.o` is `to_out.0`. */
-function diffusersModule(name: string, part?: 0 | 1 | 2): string {
-  return part === undefined ? name.replace(/\.attention\.o$/, ".attention.to_out.0") : name.replace(/qkv$/, ["to_q", "to_k", "to_v"][part]!);
-}
+/** The original checkpoint fuses the query, key and value projections, in that order. */
+export const IDEOGRAM46_LORA_NAMES = {
+  "attention.qkv": ["attention.to_q", "attention.to_k", "attention.to_v"], "attention.o": ["attention.to_out.0"],
+};
+
+/** A checkpoint projection's Diffusers module name; `part` picks one of a fused projection's. */
+const diffusersModule = (name: string, part = 0): string => loraTargets(name, IDEOGRAM46_LORA_NAMES)[part]!;
 
 /** The denoiser's linears by Diffusers' module names, the weight shapes a LoRA file is checked against. */
 export function ideogram46LoraShapes(c: Ideogram46TransformerConfig): Record<string, readonly number[]> {
   const { quant, dense } = transformerPlan(c), shapes: Record<string, readonly number[]> = {};
   for (const [weight, [out, input]] of Object.entries(quant)) {
     const name = weight.slice(0, -".weight".length);
-    if (name.endsWith(".qkv")) for (const part of [0, 1, 2] as const) shapes[`${diffusersModule(name, part)}.weight`] = [out / 3, input];
-    else shapes[`${diffusersModule(name)}.weight`] = [out, input];
+    const modules = loraTargets(name, IDEOGRAM46_LORA_NAMES);
+    for (const module of modules) shapes[`${module}.weight`] = [out / modules.length, input];
   }
   for (const [name, { shape }] of Object.entries(dense)) if (name.endsWith(".adaln_modulation.weight")) shapes[name] = shape;
   return shapes;

@@ -55,6 +55,9 @@ export function qwenImage21TransformerWeightShapes(c: QwenImage21TransformerConf
   return out;
 }
 
+/** The original checkpoint fuses the gate and up projections, gate rows first. */
+export const QWEN_IMAGE21_LORA_NAMES = { "img_mlp.gate_up": ["img_mlp.gate_layer", "img_mlp.proj"] };
+
 /** One run of the joint sequence: text rows, or an image block of `[height, width]` latent tokens. */
 export type QwenImage21RopeBlock = { readonly text: number } | { readonly image: readonly [number, number] };
 

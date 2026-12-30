@@ -1223,9 +1223,9 @@ export declare class Ideogram46Pipeline {
   }): Promise<Ideogram46Pipeline>;
   /** Diffusers' `load_lora_weights`: `path` is a supported LoRA repo id (`SUPPORTED_MODELS`, its
    *  first file by default), a `.safetensors` file URL, or a snapshot URL holding `weight_name`
-   *  (default `pytorch_lora_weights.safetensors`), in PEFT or Kohya key layout under Diffusers' module
-   *  names. The adapter is named `adapter_name` (default `default_<n>`), becomes the only active
-   *  adapter at weight 1, and stays unfused. */
+   *  (default `pytorch_lora_weights.safetensors`), in PEFT or Kohya key layout under Diffusers' or the
+   *  original checkpoint's module names. The adapter is named `adapter_name` (default `default_<n>`),
+   *  becomes the only active adapter at weight 1, and stays unfused. */
   load_lora_weights(path: string, options?: { weight_name?: string; adapter_name?: string; revision?: string }): Promise<void>;
   set_adapters(adapter_names: string | readonly string[], adapter_weights?: number | readonly number[]): void;
   get_active_adapters(): string[];

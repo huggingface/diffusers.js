@@ -18,7 +18,7 @@ import { QWEN3_VL_BASE_EMBEDDING } from "../../models/text_encoders/qwen3.ts";
 import { nf4WeightNames } from "../../quantizers/bnb/nf4.ts";
 import { loadQwen3VLNf4, qwen3VLNf4Plan, Qwen3VLModel } from "../../models/text_encoders/qwen3_vl.ts";
 import {
-  createIdeogram46Transformer, ideogram46LoraShapes, Ideogram46Transformer2DModel, loadIdeogram46Transformer, transformerPlan,
+  createIdeogram46Transformer, IDEOGRAM46_LORA_NAMES, ideogram46LoraShapes, Ideogram46Transformer2DModel, loadIdeogram46Transformer, transformerPlan,
   type Ideogram46References,
 } from "../../models/transformers/transformer_ideogram4_6.ts";
 import { AutoencoderKLFlux2Gpu } from "../../models/autoencoders/autoencoder_kl_flux2_gpu.ts";
@@ -291,7 +291,7 @@ export class Ideogram46Pipeline extends LoraPipeline<[Ideogram46PipelineCallOpti
   async load_lora_weights(path: string, options: { weight_name?: string; adapter_name?: string; revision?: string } = {}): Promise<void> {
     await this[loraAdapters].load(options.adapter_name, async () => {
       const location = await resolveLora(path, "Ideogram46Pipeline", options);
-      return this.stream("lora", (reads) => readLora(location, ideogram46LoraShapes(this.transformer.config), reads));
+      return this.stream("lora", (reads) => readLora(location, ideogram46LoraShapes(this.transformer.config), IDEOGRAM46_LORA_NAMES, reads));
     });
   }
 
