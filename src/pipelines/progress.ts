@@ -18,7 +18,7 @@ export interface GpuResidency {
  */
 export interface LoadProgressEvent {
   phase: "init" | "open" | "download" | "loaded" | "support-check" | "tokenizer";
-  /** `text_encoder`, `transformer` or `vae` (and ACE-Step's `condition_encoder`, DreamLite's `unet`); `lora` for `load_lora_weights`. */
+  /** `text_encoder`, `transformer` or `vae` (and ACE-Step's `condition_encoder`, DreamLite's `unet`, FLiTo's `image_encoder`); `lora` for `load_lora_weights`. */
   component?: string;
   /** Bytes read so far. */
   loaded?: number;
@@ -40,7 +40,7 @@ export interface LoadProgressEvent {
   hostMs?: number;
 }
 
-export type PipelineStage = "vae_encoder" | "vision_encoder" | "text_encoder" | "condition_encoder" | "transformer" | "unet" | "denoise" | "vae";
+export type PipelineStage = "vae_encoder" | "vision_encoder" | "text_encoder" | "image_encoder" | "condition_encoder" | "transformer" | "unet" | "denoise" | "vae";
 
 /**
  * A call's `progress_callback`: called as each stage starts, and after each denoising step as

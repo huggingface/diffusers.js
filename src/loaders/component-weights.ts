@@ -158,12 +158,12 @@ export async function withVaeSafeTensors<T>({ root, fetch }: { readonly root: Re
 }
 
 export type ComponentSource = ComponentWeightFiles | { readonly gguf: string; readonly selectGguf?: GgufSelection }
-  | { readonly root: ResourceRoot; readonly file: string; readonly select?: ComponentWeightFiles["select"] };
+  | { readonly root: ResourceRoot; readonly file: string; readonly fetch?: ResourceReadOptions["fetch"]; readonly select?: ComponentWeightFiles["select"] };
 
 /** Open exactly the selected checkpoint. A CPU placement prepares each file before returning its reader. */
 export async function prepareComponent(component: Component, source: ComponentSource, reads: ReadCounter): Promise<void> {
   const file = "gguf" in source ? await openGguf(source.gguf, reads, source.selectGguf)
-    : "file" in source ? await openPipelineSafe(source.root, source.file, reads, reads.signal, undefined, selectFromHeader(source.select))
+    : "file" in source ? await openPipelineSafe(source.root, source.file, reads, reads.signal, source.fetch, selectFromHeader(source.select))
     : await openComponentWeights({ ...source, reads }, component);
   await file.close();
 }

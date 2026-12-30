@@ -84,6 +84,17 @@ export {
   Ideogram46ModularPipeline,
   type Ideogram46ModularCallOptions,
 } from "./modular_pipelines/ideogram4_6/modular_pipeline.ts";
+export { FLiToTransformerModel } from "./models/transformers/transformer_flito.ts";
+export { Dinov2WithRegistersModel } from "./models/image_encoders/dinov2_with_registers.ts";
+export { FLiToPatchEncoder } from "./models/image_encoders/flito_patch_encoder.ts";
+export { FLiToGaussianDecoder, FLiToVoxelDecoder } from "./models/autoencoders/flito_decoders.ts";
+export { TrellisSparseStructureDecoder } from "./models/autoencoders/trellis_sparse_structure_decoder.ts";
+export {
+  FLiToPipeline,
+  type FLiToPipelineCallOptions,
+  type FLiToPipelineOutput,
+} from "./pipelines/flito/pipeline_flito.ts";
+export { FLiToModularPipeline, type FLiToModularCallOptions } from "./modular_pipelines/flito/modular_pipeline.ts";
 export { UniPCMultistepScheduler } from "./schedulers/scheduling_unipc_multistep.ts";
 export { FlowMatchEulerDiscreteScheduler } from "./schedulers/scheduling_flow_match_euler_discrete.ts";
 export type { GpuResidency, LoadProgressEvent, PipelineProgressCallback, PipelineStage } from "./pipelines/progress.ts";
@@ -92,6 +103,7 @@ export { GGUFQuantizationConfig, type ComputeDtype } from "./quantizers/quantiza
 export { FirstBlockCacheConfig } from "./hooks/cache.ts";
 export { Generator } from "./utils/generator.ts";
 export { RawImage, type ImageLike } from "./utils/raw-image.ts";
+export { GaussianSplats, type GaussianSplatsData } from "./utils/gaussian-splats.ts";
 export { RawAudio } from "./utils/raw-audio.ts";
 export { export_to_video } from "./utils/export-video.ts";
 export { SUPPORTED_MODELS, type SupportedModel, type SupportedPipelineOf } from "./loaders/registry.ts";

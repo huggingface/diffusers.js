@@ -39,7 +39,7 @@ export function deviceContext(device: GPUDevice, source: { readonly adapter?: GP
 }
 
 /** The components whose weights these pipelines stream, as Diffusers names them. */
-export type StreamedComponent = "text_encoder" | "condition_encoder" | "transformer" | "unet" | "vae";
+export type StreamedComponent = "text_encoder" | "image_encoder" | "condition_encoder" | "transformer" | "unet" | "vae";
 
 type LocalWeights = ComponentSource | ((reads: ReadCounter) => Promise<void>);
 type Embeddings = (prompts: readonly Uint32Array[], signal?: AbortSignal) => Promise<Float32Array[]>;
