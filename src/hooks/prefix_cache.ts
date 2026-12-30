@@ -6,8 +6,6 @@ import type { KernelGpuTensor } from "@huggingface/kernels";
  *  call's prompt) start after them. The text encoder also keeps its output rows. */
 export class PrefixCache {
   rows = 0;
-  /** The full text sequence length that selected the recording's FP32 reductions. */
-  sequenceLength = 0;
   recorded = false;
   keys: KernelGpuTensor[] = [];
   values: KernelGpuTensor[] = [];
@@ -33,6 +31,6 @@ export class PrefixCache {
   release(): void {
     for (const tensor of [...this.keys, ...this.values]) tensor.destroy();
     this.hidden?.destroy();
-    this.rows = 0; this.sequenceLength = 0; this.recorded = false; this.keys = []; this.values = []; this.hidden = undefined;
+    this.rows = 0; this.recorded = false; this.keys = []; this.values = []; this.hidden = undefined;
   }
 }

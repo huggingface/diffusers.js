@@ -145,7 +145,7 @@ export interface Qwen3VLTextPrompt {
   /** Keys each row may attend to, when fewer than the sequence: right padding past it is never
    *  attended, while its own rows still attend to every real token (Hugging Face's padding mask). */
   readonly keyLimit?: number;
-  /** Reuse the leading image rows for GPU output when the recording used the same full sequence shape. */
+  /** For GPU output, the first prompt records its leading image rows and later ones start after them. */
   readonly prefix?: { readonly cache: PrefixCache; readonly rows: number };
 }
 
@@ -364,19 +364,12 @@ export class Qwen3VLTextEncoder {
         throw new Error("A recorded prefix needs GPU output for the last layer, no keyLimit and rows in (dropIndex, seq)");
       }
     }
-    // A different sequence length can select different reductions on the prefix itself.
-    // The first prompt refreshes an incompatible recording. A second prompt can share
-    // a compatible one or run in full without overwriting the first prompt's cache.
     let recording: PrefixCache | undefined;
-    const plans = prompts.map(({ prefix, inputIds }, index) => {
-      if (prefix?.cache.recorded && prefix.cache.rows === prefix.rows && prefix.cache.sequenceLength === inputIds.length) {
-        return { start: prefix.rows, cache: prefix.cache, record: false };
-      }
-      if (!prefix || recording || (index > 0 && prefix.cache.recorded)) return { start: 0, cache: undefined, record: false };
+    const plans = prompts.map(({ prefix }) => {
+      if (prefix?.cache.recorded && prefix.cache.rows === prefix.rows) return { start: prefix.rows, cache: prefix.cache, record: false };
+      if (!prefix || recording) return { start: 0, cache: undefined, record: false };
       recording = prefix.cache;
       recording.reserve(prefix.rows, layers, () => context.zeros({ dtype: "float32", shape: [prefix.rows, c.num_key_value_heads * hd] }));
-      recording.recorded = false;
-      recording.sequenceLength = inputIds.length;
       recording.hidden ??= context.zeros({ dtype: "float32", shape: [prefix.rows, h] });
       return { start: 0, cache: recording, record: true };
     });

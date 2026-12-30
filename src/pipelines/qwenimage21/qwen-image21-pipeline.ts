@@ -487,9 +487,7 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
       const adapters = this[loraAdapters];
       uploaded = uploadLora(context, adapters.active, loraScale);
       const { lora } = uploaded;
-      const imagePrefix = edit?.prefixFor(JSON.stringify([
-        positive.states.shape[0], latentH, latentW, adapters.enabled, adapters.activeEntries, loraScale, this.#adapterRevision,
-      ]));
+      const imagePrefix = edit?.prefixFor(JSON.stringify([adapters.enabled, adapters.activeEntries, loraScale, this.#adapterRevision]));
       const create = (prompt: EncodedPrompt, sampling: SamplingBuffers) => new QwenImage21Transformer(
         context, this.transformer.config, dense, context.fromGpuBuffer(prompt.states.buffer, prompt.states), latentH, latentW,
         { quant, lora, imagePrefix, images: edit?.transformerInputs(prompt), sampling });
