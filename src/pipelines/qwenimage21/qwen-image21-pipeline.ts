@@ -577,9 +577,13 @@ export class QwenImage21Pipeline extends LoraPipeline<[QwenImage21PipelineCallOp
     height: number; width: number; vae?: AutoencoderTiny;
   }): Promise<RawImage> {
     const decoder = vae && vae !== this.vae ? this.#configureVae(vae) : this.#vae;
-    const c = decoder.model.config, scale = c.scale_factor_spatial, latentH = height / scale, latentW = width / scale;
+    const c = decoder.model.config, scale = c.scale_factor_spatial, divisor = scale * 2;
+    if (!Number.isInteger(height) || !Number.isInteger(width) || height < divisor || width < divisor) {
+      throw new Error(`height and width must be integers of at least ${divisor}`);
+    }
+    const latentH = Math.floor(height / divisor) * 2, latentW = Math.floor(width / divisor) * 2;
     const tokens = latentH * latentW;
-    if (!Number.isInteger(latentH) || !Number.isInteger(latentW) || latents.length !== tokens * c.z_dim) {
+    if (latents.length !== tokens * c.z_dim) {
       throw new Error(`latents must hold (height / ${scale}) x (width / ${scale}) x ${c.z_dim} values`);
     }
     return this.#decode(decoder, unpackAndDenormalize(latents, c, tokens), latentH, latentW, false);
